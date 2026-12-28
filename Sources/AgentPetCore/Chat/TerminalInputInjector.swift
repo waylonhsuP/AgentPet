@@ -12,6 +12,7 @@ public struct TmuxPaneInfo: Equatable, Hashable, Sendable {
 }
 
 public enum ChatDeliveryChannel: Equatable, Hashable, Sendable {
+    case managedPTY(pid: Int32, sessionId: String)
     case tmux(paneId: String, sessionName: String)
     case iTerm2(tty: String)
     case appleTerminal(tty: String)
@@ -19,9 +20,11 @@ public enum ChatDeliveryChannel: Equatable, Hashable, Sendable {
 
     public var isLiveOriginalProcess: Bool { self != .resumeFallback }
     public var supportsQuickKeys: Bool { self != .resumeFallback }
+    public var isManagedPTY: Bool { if case .managedPTY = self { return true }; return false }
 
     public var badgeLabel: String {
         switch self {
+        case .managedPTY: return "內建終端 · 免 tmux 即時互動"
         case .tmux(let paneId, _): return "tmux \(paneId) · 即時同步原視窗"
         case .iTerm2(let tty): return "iTerm2 \(URL(fileURLWithPath: tty).lastPathComponent) · 即時同步原視窗"
         case .appleTerminal(let tty): return "Terminal \(URL(fileURLWithPath: tty).lastPathComponent) · 即時同步原視窗"
@@ -161,13 +164,18 @@ public struct LivePaneActivity: Equatable, Sendable {
     }
 }
 
-/// Resolves the live terminal channel (`tmux` -> `iTerm2` -> `Terminal.app` -> `--resume`)
+/// Resolves the live terminal channel (`managedPTY` -> `tmux` -> `iTerm2` -> `Terminal.app` -> `--resume`)
 /// and injects text or quick keys safely into the running CLI process.
 public enum TerminalInputInjector {
     private static let injectionLock = NSLock()
 
     public static func detectChannel(for agentPid: Int32) -> ChatDeliveryChannel {
         let table = ProcessTreeResolver.captureTable()
+
+        if let ptySession = ManagedPTYManager.shared.sessionMatching(pid: agentPid, processTable: table) {
+            return .managedPTY(pid: ptySession.pid, sessionId: ptySession.sessionId)
+        }
+
         let agentTty = resolveTty(for: agentPid)
 
         if let tmuxURL = ShellRunner.resolveExecutable(named: "tmux"),
@@ -189,7 +197,12 @@ public enum TerminalInputInjector {
     public static func sendText(_ text: String, via channel: ChatDeliveryChannel) -> String? {
         injectionLock.lock(); defer { injectionLock.unlock() }
         switch channel {
-        case .tmux(let paneId, _): return sendTextToTmux(paneId: paneId, text: text)
+        case .managedPTY(let pid, _):
+            guard let backend = makePTYBackend(pid: pid) else { return "目標內建終端進程已結束，訊息未送出" }
+            return sendTextToBackend(backend, text: text)
+        case .tmux(let paneId, _):
+            guard let backend = makeTmuxBackend(paneId: paneId) else { return "找不到 tmux 指令" }
+            return sendTextToBackend(backend, text: text)
         case .iTerm2(let tty): return sendToITerm2(tty: tty, text: text)
         case .appleTerminal(let tty): return sendToAppleTerminal(tty: tty, text: text)
         case .resumeFallback: return "目前為 --resume 模式"
@@ -199,7 +212,12 @@ public enum TerminalInputInjector {
     public static func sendQuickKey(_ key: QuickTerminalKey, via channel: ChatDeliveryChannel) -> String? {
         injectionLock.lock(); defer { injectionLock.unlock() }
         switch channel {
-        case .tmux(let paneId, _): return sendQuickKeyToTmux(paneId: paneId, key: key)
+        case .managedPTY(let pid, _):
+            guard let backend = makePTYBackend(pid: pid) else { return "目標內建終端進程已結束" }
+            return sendQuickKeyToBackend(backend, key: key)
+        case .tmux(let paneId, _):
+            guard let backend = makeTmuxBackend(paneId: paneId) else { return "找不到 tmux 指令" }
+            return sendQuickKeyToBackend(backend, key: key)
         case .iTerm2(let tty):
             switch key {
             case .confirmEnter: return sendToITerm2(tty: tty, text: "")
@@ -215,7 +233,7 @@ public enum TerminalInputInjector {
             case .escape: return "Terminal.app 不支援背景送出 Esc"
             }
         case .resumeFallback:
-            return "僅支援在 tmux / iTerm2 / Terminal 即時模式使用快捷鍵"
+            return "僅支援在內建終端／外部即時終端模式使用快捷鍵"
         }
     }
 
@@ -227,14 +245,18 @@ public enum TerminalInputInjector {
     ) -> String? {
         injectionLock.lock(); defer { injectionLock.unlock() }
         switch channel {
+        case .managedPTY(let pid, _):
+            guard let backend = makePTYBackend(pid: pid) else { return "目標內建終端進程已結束" }
+            return selectOptionInBackend(backend, targetIndex: targetIndex, submit: submit)
         case .tmux(let paneId, _):
-            return selectOptionInTmux(paneId: paneId, targetIndex: targetIndex, submit: submit)
+            guard let backend = makeTmuxBackend(paneId: paneId) else { return "找不到 tmux 指令" }
+            return selectOptionInBackend(backend, targetIndex: targetIndex, submit: submit)
         case .iTerm2(let tty):
             return sendToITerm2(tty: tty, text: "\(targetIndex + 1)")
         case .appleTerminal(let tty):
             return sendToAppleTerminal(tty: tty, text: "\(targetIndex + 1)")
         case .resumeFallback:
-            return "僅支援在 tmux / iTerm2 / Terminal 即時模式操作互動選單"
+            return "僅支援在內建終端／外部即時終端模式操作互動選單"
         }
     }
 
@@ -248,14 +270,18 @@ public enum TerminalInputInjector {
         guard !trimmed.isEmpty else { return "請先輸入回覆內容" }
         injectionLock.lock(); defer { injectionLock.unlock() }
         switch channel {
+        case .managedPTY(let pid, _):
+            guard let backend = makePTYBackend(pid: pid) else { return "目標內建終端進程已結束" }
+            return submitFreeTextInBackend(backend, targetIndex: targetIndex, text: trimmed)
         case .tmux(let paneId, _):
-            return submitFreeTextInTmux(paneId: paneId, targetIndex: targetIndex, text: trimmed)
+            guard let backend = makeTmuxBackend(paneId: paneId) else { return "找不到 tmux 指令" }
+            return submitFreeTextInBackend(backend, targetIndex: targetIndex, text: trimmed)
         case .iTerm2(let tty):
             return sendToITerm2(tty: tty, text: trimmed)
         case .appleTerminal(let tty):
             return sendToAppleTerminal(tty: tty, text: trimmed)
         case .resumeFallback:
-            return "僅支援在 tmux / iTerm2 / Terminal 即時模式送出自訂回答"
+            return "僅支援在內建終端／外部即時終端模式送出自訂回答"
         }
     }
 
@@ -263,25 +289,18 @@ public enum TerminalInputInjector {
     public static func submitInteractivePrompt(via channel: ChatDeliveryChannel) -> String? {
         injectionLock.lock(); defer { injectionLock.unlock() }
         switch channel {
+        case .managedPTY(let pid, _):
+            guard let backend = makePTYBackend(pid: pid) else { return "目標內建終端進程已結束" }
+            return submitInteractivePromptInBackend(backend)
         case .tmux(let paneId, _):
-            guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return "找不到 tmux 指令" }
-            guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else { return "目標終端機進程已結束" }
-            if let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
-               let prompt = parseInteractivePrompt(paneTail: visible),
-               let submitOpt = prompt.options.firstIndex(where: { opt in
-                   guard opt.isChecked == nil else { return false }
-                   let lower = opt.label.lowercased()
-                   return lower == "submit" || lower == "submit answers" || lower == "next" || lower == "confirm"
-               }) {
-                return selectOptionInTmux(paneId: paneId, targetIndex: submitOpt, submit: true)
-            }
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+            guard let backend = makeTmuxBackend(paneId: paneId) else { return "找不到 tmux 指令" }
+            return submitInteractivePromptInBackend(backend)
         case .iTerm2(let tty):
             return sendToITerm2(tty: tty, text: "")
         case .appleTerminal(let tty):
             return sendToAppleTerminal(tty: tty, text: "")
         case .resumeFallback:
-            return "僅支援在 tmux / iTerm2 / Terminal 即時模式操作互動選單"
+            return "僅支援在內建終端／外部即時終端模式操作互動選單"
         }
     }
 
@@ -291,12 +310,21 @@ public enum TerminalInputInjector {
     }
 
     public static func inspectLivePaneActivity(via channel: ChatDeliveryChannel, now: Date = Date()) -> LivePaneActivity {
-        guard case .tmux(let paneId, _) = channel,
-              let tmuxURL = ShellRunner.resolveExecutable(named: "tmux"),
-              let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId) else {
+        switch channel {
+        case .managedPTY(let pid, _):
+            guard let visible = ManagedPTYManager.shared.captureVisibleScreen(for: pid) else {
+                return LivePaneActivity(kind: .unknown, capturedAt: now)
+            }
+            return parsePaneActivity(paneTail: visible, now: now)
+        case .tmux(let paneId, _):
+            guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux"),
+                  let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId) else {
+                return LivePaneActivity(kind: .unknown, capturedAt: now)
+            }
+            return parsePaneActivity(paneTail: visible, now: now)
+        case .iTerm2, .appleTerminal, .resumeFallback:
             return LivePaneActivity(kind: .unknown, capturedAt: now)
         }
-        return parsePaneActivity(paneTail: visible, now: now)
     }
 
     // MARK: - Pane Activity & Interactive Prompt Parsing (Unit-Testable)
@@ -951,8 +979,48 @@ public enum TerminalInputInjector {
         return text.count > 52 ? String(text.prefix(52)) + "…" : text
     }
 
-    private static func moveCursorInTmux(tmuxURL: URL, paneId: String, to targetIndex: Int) -> (prompt: InteractivePromptSnapshot?, error: String?) {
-        guard let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
+    // MARK: - Unified Live Terminal Backend (Built-in PTY + Tmux)
+
+    private struct LiveTerminalBackend {
+        let isAlive: () -> Bool
+        let captureVisible: () -> String?
+        let sendKey: (String) -> String?
+        let sendLiteral: (String) -> String?
+        let pasteText: (String) -> String?
+    }
+
+    private static func makePTYBackend(pid: Int32) -> LiveTerminalBackend? {
+        guard let session = ManagedPTYManager.shared.session(for: pid) else { return nil }
+        return LiveTerminalBackend(
+            isAlive: { session.isAlive },
+            captureVisible: { session.captureVisibleScreen() },
+            sendKey: { session.sendNamedKey($0) },
+            sendLiteral: { session.writeLiteralText($0) },
+            pasteText: { session.pasteText($0) }
+        )
+    }
+
+    private static func makeTmuxBackend(paneId: String) -> LiveTerminalBackend? {
+        guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return nil }
+        return LiveTerminalBackend(
+            isAlive: { isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) },
+            captureVisible: { captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId) },
+            sendKey: { runTmux(tmuxURL, args: ["send-keys", "-t", paneId, $0]) },
+            sendLiteral: { runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", $0]) },
+            pasteText: { singleLine in
+                let buf = "ap-\(UUID().uuidString.prefix(8))"
+                let pasted = runTmux(tmuxURL, args: ["load-buffer", "-b", buf, "-"], stdinData: Data(singleLine.utf8))
+                    ?? runTmux(tmuxURL, args: ["paste-buffer", "-d", "-p", "-b", buf, "-t", paneId])
+                if pasted != nil {
+                    return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", singleLine])
+                }
+                return nil
+            }
+        )
+    }
+
+    private static func moveCursorInBackend(_ backend: LiveTerminalBackend, to targetIndex: Int) -> (prompt: InteractivePromptSnapshot?, error: String?) {
+        guard let visible = backend.captureVisible(),
               let initial = parseInteractivePrompt(paneTail: visible),
               targetIndex >= 0, targetIndex < initial.options.count else {
             return (nil, "互動選單已變更或關閉，請稍候再試")
@@ -963,14 +1031,14 @@ public enum TerminalInputInjector {
         if delta != 0 {
             let navKey = delta > 0 ? "Down" : "Up"
             for step in 0..<abs(delta) {
-                if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, navKey]) { return (nil, err) }
+                if let err = backend.sendKey(navKey) { return (nil, err) }
                 if step + 1 < abs(delta) { Thread.sleep(forTimeInterval: 0.09) }
             }
             Thread.sleep(forTimeInterval: 0.16)
         }
 
         // Verify live cursor landed on targetIndex; nudge once if off by 1-2 rows.
-        guard let afterVisible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
+        guard let afterVisible = backend.captureVisible(),
               var current = parseInteractivePrompt(paneTail: afterVisible) else {
             return (initial, nil)
         }
@@ -980,11 +1048,11 @@ public enum TerminalInputInjector {
             if abs(fixDelta) <= 2 {
                 let navKey = fixDelta > 0 ? "Down" : "Up"
                 for step in 0..<abs(fixDelta) {
-                    _ = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, navKey])
+                    _ = backend.sendKey(navKey)
                     if step + 1 < abs(fixDelta) { Thread.sleep(forTimeInterval: 0.09) }
                 }
                 Thread.sleep(forTimeInterval: 0.16)
-                if let retryVisible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
+                if let retryVisible = backend.captureVisible(),
                    let retryPrompt = parseInteractivePrompt(paneTail: retryVisible) {
                     current = retryPrompt
                 }
@@ -992,27 +1060,21 @@ public enum TerminalInputInjector {
         }
 
         if let finalIdx = current.selectedIndex, finalIdx != targetIndex {
-            return (current, "游標未能移至第 \(targetIndex + 1) 項（目前在第 \(finalIdx + 1) 項），未送出確認；請重試或點「跳轉」。")
+            return (current, "游標未能移至第 \(targetIndex + 1) 項（目前在第 \(finalIdx + 1) 項），未送出確認；請重試。")
         }
         return (current, nil)
     }
 
-    private static func selectOptionInTmux(paneId: String, targetIndex: Int, submit: Bool) -> String? {
-        guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return "找不到 tmux 指令" }
-        guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else { return "目標終端機進程已結束" }
-
-        let moved = moveCursorInTmux(tmuxURL: tmuxURL, paneId: paneId, to: targetIndex)
+    private static func selectOptionInBackend(_ backend: LiveTerminalBackend, targetIndex: Int, submit: Bool) -> String? {
+        guard backend.isAlive() else { return "目標終端進程已結束" }
+        let moved = moveCursorInBackend(backend, to: targetIndex)
         if let err = moved.error { return err }
-
-        let actionKey = submit ? "C-m" : "Space"
-        return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, actionKey])
+        return backend.sendKey(submit ? "C-m" : "Space")
     }
 
-    private static func submitFreeTextInTmux(paneId: String, targetIndex: Int, text: String) -> String? {
-        guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return "找不到 tmux 指令" }
-        guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else { return "目標終端機進程已結束" }
-
-        let moved = moveCursorInTmux(tmuxURL: tmuxURL, paneId: paneId, to: targetIndex)
+    private static func submitFreeTextInBackend(_ backend: LiveTerminalBackend, targetIndex: Int, text: String) -> String? {
+        guard backend.isAlive() else { return "目標終端進程已結束" }
+        let moved = moveCursorInBackend(backend, to: targetIndex)
         if let err = moved.error { return err }
 
         let targetLabel = (moved.prompt?.options.indices.contains(targetIndex) == true)
@@ -1023,38 +1085,46 @@ public enum TerminalInputInjector {
             || targetLabel.contains("tell claude")
 
         if needsEnterToActivate {
-            if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"]) { return err }
+            if let err = backend.sendKey("C-m") { return err }
             Thread.sleep(forTimeInterval: 0.20)
         }
 
         let singleLine = text.replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ")
-        let buf = "ap-ft-\(UUID().uuidString.prefix(8))"
-        let pasted = runTmux(tmuxURL, args: ["load-buffer", "-b", buf, "-"], stdinData: Data(singleLine.utf8))
-            ?? runTmux(tmuxURL, args: ["paste-buffer", "-d", "-p", "-b", buf, "-t", paneId])
-        if pasted != nil, let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", singleLine]) {
-            return err
-        }
+        if let err = backend.pasteText(singleLine) { return err }
 
         Thread.sleep(forTimeInterval: 0.24)
-        if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"]) { return err }
+        if let err = backend.sendKey("C-m") { return err }
 
         Thread.sleep(forTimeInterval: 0.22)
-        if let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
+        if let visible = backend.captureVisible(),
            let stillPrompt = parseInteractivePrompt(paneTail: visible),
            stillPrompt.selectedIndex == targetIndex {
             let probe = String(singleLine.suffix(min(18, singleLine.count)))
             if visible.contains(probe) {
-                _ = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+                _ = backend.sendKey("C-m")
             }
         }
         return nil
     }
 
-    private static func sendTextToTmux(paneId: String, text: String) -> String? {
-        guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return "找不到 tmux 指令" }
-        guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else { return "目標終端機進程已結束，訊息未送出" }
+    private static func submitInteractivePromptInBackend(_ backend: LiveTerminalBackend) -> String? {
+        guard backend.isAlive() else { return "目標終端進程已結束" }
+        if let visible = backend.captureVisible(),
+           let prompt = parseInteractivePrompt(paneTail: visible),
+           let submitOpt = prompt.options.firstIndex(where: { opt in
+               guard opt.isChecked == nil else { return false }
+               let lower = opt.label.lowercased()
+               return lower == "submit" || lower == "submit answers" || lower == "next" || lower == "confirm"
+           }) {
+            return selectOptionInBackend(backend, targetIndex: submitOpt, submit: true)
+        }
+        return backend.sendKey("C-m")
+    }
 
-        if let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId) {
+    private static func sendTextToBackend(_ backend: LiveTerminalBackend, text: String) -> String? {
+        guard backend.isAlive() else { return "目標終端進程已結束，訊息未送出" }
+
+        if let visible = backend.captureVisible() {
             let activity = parsePaneActivity(paneTail: visible)
             if activity.isWaitingApproval {
                 if activity.interactivePrompt?.kind == .question {
@@ -1068,79 +1138,73 @@ public enum TerminalInputInjector {
         let isSlash = singleLine.trimmingCharacters(in: .whitespaces).hasPrefix("/")
 
         if isSlash {
-            if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", singleLine]) { return err }
+            if let err = backend.sendLiteral(singleLine) { return err }
         } else {
-            let buf = "ap-\(UUID().uuidString.prefix(8))"
-            let pasted = runTmux(tmuxURL, args: ["load-buffer", "-b", buf, "-"], stdinData: Data(singleLine.utf8))
-                ?? runTmux(tmuxURL, args: ["paste-buffer", "-d", "-p", "-b", buf, "-t", paneId])
-            if pasted != nil, let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", singleLine]) {
-                return err
-            }
+            if let err = backend.pasteText(singleLine) { return err }
         }
 
         Thread.sleep(forTimeInterval: (singleLine.count > 180 || isSlash) ? 0.34 : 0.25)
-        if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"]) { return err }
+        if let err = backend.sendKey("C-m") { return err }
 
         Thread.sleep(forTimeInterval: 0.22)
-        if let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
+        if let visible = backend.captureVisible(),
            isTextStillUnsubmitted(sentText: singleLine, paneTail: visible) {
-            _ = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+            _ = backend.sendKey("C-m")
             Thread.sleep(forTimeInterval: 0.20)
         }
         return nil
     }
 
-    private static func confirmApprovalInTmux(tmuxURL: URL, paneId: String) -> String? {
-        let initial = analyzeApprovalMenu(paneTail: captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId) ?? "")
+    private static func confirmApprovalInBackend(_ backend: LiveTerminalBackend) -> String? {
+        let initial = analyzeApprovalMenu(paneTail: backend.captureVisible() ?? "")
 
         if !initial.moveKeys.isEmpty {
             for (idx, navKey) in initial.moveKeys.enumerated() {
-                if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, navKey]) { return err }
+                if let err = backend.sendKey(navKey) { return err }
                 if idx + 1 < initial.moveKeys.count { Thread.sleep(forTimeInterval: 0.14) }
             }
             Thread.sleep(forTimeInterval: 0.22)
 
-            var current = analyzeApprovalMenu(paneTail: captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId) ?? "")
+            var current = analyzeApprovalMenu(paneTail: backend.captureVisible() ?? "")
             if current.selectedIsNegative {
                 let triedDown = initial.moveKeys.first == "Down"
-                let fallbacks: [[String]] = triedDown
-                    ? [["send-keys", "-t", paneId, "Down"], ["send-keys", "-t", paneId, "Up"], ["send-keys", "-t", paneId, "-l", "j"], ["send-keys", "-t", paneId, "Tab"]]
-                    : [["send-keys", "-t", paneId, "Up"], ["send-keys", "-t", paneId, "Down"], ["send-keys", "-t", paneId, "-l", "k"], ["send-keys", "-t", paneId, "Tab"]]
-                for args in fallbacks {
-                    _ = runTmux(tmuxURL, args: args)
+                let fallbacks: [(isLiteral: Bool, value: String)] = triedDown
+                    ? [(false, "Down"), (false, "Up"), (true, "j"), (false, "Tab")]
+                    : [(false, "Up"), (false, "Down"), (true, "k"), (false, "Tab")]
+                for step in fallbacks {
+                    _ = step.isLiteral ? backend.sendLiteral(step.value) : backend.sendKey(step.value)
                     Thread.sleep(forTimeInterval: 0.20)
-                    current = analyzeApprovalMenu(paneTail: captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId) ?? "")
+                    current = analyzeApprovalMenu(paneTail: backend.captureVisible() ?? "")
                     if current.selectedIsPositive || !current.selectedIsNegative { break }
                 }
             }
             if current.selectedIsNegative {
-                return "安全攔截：游標仍停留在「No, exit」，未送出 Enter 以免關閉進程；請點右上角「跳轉」手動確認。"
+                return "安全攔截：游標仍停留在「No, exit」，未送出 Enter 以免關閉進程；請直接點選目標選項。"
             }
         } else if initial.selectedIsNegative {
-            return "安全攔截：游標目前在取消／退出選項上，未送出 Enter；請點右上角「跳轉」手動確認。"
+            return "安全攔截：游標目前在取消／退出選項上，未送出 Enter；請直接點選目標選項。"
         }
-        return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+        return backend.sendKey("C-m")
     }
 
-    private static func sendQuickKeyToTmux(paneId: String, key: QuickTerminalKey) -> String? {
-        guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return "找不到 tmux 指令" }
-        guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else { return "目標終端機進程已結束" }
+    private static func sendQuickKeyToBackend(_ backend: LiveTerminalBackend, key: QuickTerminalKey) -> String? {
+        guard backend.isAlive() else { return "目標終端進程已結束" }
 
         switch key {
         case .confirmEnter:
-            return confirmApprovalInTmux(tmuxURL: tmuxURL, paneId: paneId)
+            return confirmApprovalInBackend(backend)
         case .yes:
-            let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId) ?? ""
-            if analyzeApprovalMenu(paneTail: visible).hasMenu { return confirmApprovalInTmux(tmuxURL: tmuxURL, paneId: paneId) }
-            if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "y"]) { return err }
+            let visible = backend.captureVisible() ?? ""
+            if analyzeApprovalMenu(paneTail: visible).hasMenu { return confirmApprovalInBackend(backend) }
+            if let err = backend.sendLiteral("y") { return err }
             Thread.sleep(forTimeInterval: 0.08)
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+            return backend.sendKey("C-m")
         case .no:
-            if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "n"]) { return err }
+            if let err = backend.sendLiteral("n") { return err }
             Thread.sleep(forTimeInterval: 0.08)
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+            return backend.sendKey("C-m")
         case .escape:
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Escape"])
+            return backend.sendKey("Escape")
         }
     }
 

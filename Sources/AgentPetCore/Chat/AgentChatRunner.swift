@@ -109,10 +109,15 @@ public final class AgentChatSessionStore: ObservableObject {
     public var activeInteractivePrompt: InteractivePromptSnapshot? { livePaneActivity.interactivePrompt }
     public var livePaneExcerpt: String? { livePaneActivity.rawPaneTail }
 
-    public var isBackgroundManagedTmux: Bool {
-        if case .tmux(_, let name) = deliveryChannel { return name.hasPrefix("ap-gui-") }
-        return false
+    public var isBackgroundManaged: Bool {
+        switch deliveryChannel {
+        case .managedPTY: return true
+        case .tmux(_, let name): return name.hasPrefix("ap-gui-")
+        default: return false
+        }
     }
+
+    public var isBackgroundManagedTmux: Bool { isBackgroundManaged }
 
     public var isWaitingApproval: Bool {
         livePaneActivity.isWaitingApproval
@@ -154,7 +159,7 @@ public final class AgentChatSessionStore: ObservableObject {
             self.messages = demo.messages
             self.sessionId = demo.sessionId
             self.detectedModel = demo.currentModel
-            self.deliveryChannel = .tmux(paneId: "%demo", sessionName: "demo")
+            self.deliveryChannel = .managedPTY(pid: agent.pid, sessionId: "demo")
             self.hasLoadedInitialHistory = true
         } else {
             detectDeliveryChannel()
@@ -355,25 +360,46 @@ public final class AgentChatSessionStore: ObservableObject {
             return
         }
 
-        if case .tmux(_, let sessionName) = deliveryChannel, sessionName.hasPrefix("ap-gui-"), let cwd = agent.cwd, !cwd.isEmpty {
-            let (providerId, currentSid) = (agent.providerId, sessionId)
-            showQuickFeedback("正以 \(display) 安全重啟背景會話...")
-            Task.detached(priority: .userInitiated) { [weak self] in
-                let result = AgentLauncher.relaunchBackgroundTmux(
-                    oldSessionName: sessionName, providerId: providerId, directoryPath: cwd, sessionId: currentSid, model: normalized
-                )
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    if result.success {
-                        self.showQuickFeedback("已切換至 \(display)（接續對話中）")
-                        self.onBackgroundRelaunched?(cwd, providerId, normalized)
-                        self.onTurnActivity?()
+        if let cwd = agent.cwd, !cwd.isEmpty {
+            let channel = deliveryChannel
+            let isManagedPTY: Int32?
+            let legacyTmuxSession: String?
+            switch channel {
+            case .managedPTY(let oldPid, _):
+                isManagedPTY = oldPid; legacyTmuxSession = nil
+            case .tmux(_, let name) where name.hasPrefix("ap-gui-"):
+                isManagedPTY = nil; legacyTmuxSession = name
+            default:
+                isManagedPTY = nil; legacyTmuxSession = nil
+            }
+
+            if isManagedPTY != nil || legacyTmuxSession != nil {
+                let (providerId, currentSid) = (agent.providerId, sessionId)
+                showQuickFeedback("正以 \(display) 安全重啟背景會話...")
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    let result: AgentLaunchResult
+                    if let oldPid = isManagedPTY {
+                        result = AgentLauncher.relaunchBackgroundManaged(
+                            oldPid: oldPid, providerId: providerId, directoryPath: cwd, sessionId: currentSid, model: normalized
+                        )
                     } else {
-                        self.errorMessage = result.errorMessage ?? "無法以新模型重啟背景會話"
+                        result = AgentLauncher.relaunchBackgroundTmux(
+                            oldSessionName: legacyTmuxSession ?? "", providerId: providerId, directoryPath: cwd, sessionId: currentSid, model: normalized
+                        )
+                    }
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        if result.success {
+                            self.showQuickFeedback("已切換至 \(display)（接續對話中）")
+                            self.onBackgroundRelaunched?(cwd, providerId, normalized)
+                            self.onTurnActivity?()
+                        } else {
+                            self.errorMessage = result.errorMessage ?? "無法以新模型重啟背景會話"
+                        }
                     }
                 }
+                return
             }
-            return
         }
 
         if deliveryChannel.isLiveOriginalProcess {
@@ -388,7 +414,7 @@ public final class AgentChatSessionStore: ObservableObject {
         if agent.isDemo { showQuickFeedback("已送出「\(key.label)」"); return }
         let channel = deliveryChannel
         guard channel.supportsQuickKeys else {
-            errorMessage = "僅支援在 tmux / iTerm2 / Terminal 即時模式使用快捷鍵"; return
+            errorMessage = "僅支援在內建終端／外部即時終端模式使用快捷鍵"; return
         }
         Task.detached(priority: .userInitiated) { [weak self] in
             let err = TerminalInputInjector.sendQuickKey(key, via: channel)
@@ -414,7 +440,7 @@ public final class AgentChatSessionStore: ObservableObject {
         }
         let channel = deliveryChannel
         guard channel.supportsQuickKeys else {
-            errorMessage = "僅支援在 tmux / iTerm2 / Terminal 即時模式操作互動選單"; return
+            errorMessage = "僅支援在內建終端／外部即時終端模式操作互動選單"; return
         }
         isSubmittingPromptAction = true
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -442,7 +468,7 @@ public final class AgentChatSessionStore: ObservableObject {
         if agent.isDemo { showQuickFeedback("（Demo）已送出自訂回答"); return }
         let channel = deliveryChannel
         guard channel.supportsQuickKeys else {
-            errorMessage = "僅支援在 tmux / iTerm2 / Terminal 即時模式送出自訂回答"; return
+            errorMessage = "僅支援在內建終端／外部即時終端模式送出自訂回答"; return
         }
         isSubmittingPromptAction = true
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -469,7 +495,7 @@ public final class AgentChatSessionStore: ObservableObject {
         if agent.isDemo { showQuickFeedback("（Demo）已確認送出選項"); return }
         let channel = deliveryChannel
         guard channel.supportsQuickKeys else {
-            errorMessage = "僅支援在 tmux / iTerm2 / Terminal 即時模式操作互動選單"; return
+            errorMessage = "僅支援在內建終端／外部即時終端模式操作互動選單"; return
         }
         isSubmittingPromptAction = true
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -549,7 +575,7 @@ public final class AgentChatSessionStore: ObservableObject {
                             self.reconcileSentPendingMessages(with: self.messages)
                         }
                         self.lastDeliveredAt = now
-                        self.showQuickFeedback("已送進原視窗")
+                        self.showQuickFeedback(channel.isManagedPTY ? "已送出" : "已送進原視窗")
                         self.refreshHistory()
                         self.onTurnActivity?()
                     }

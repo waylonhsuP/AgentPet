@@ -7,9 +7,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelController: FloatingPanelController?
     private var statusBarController: StatusBarController?
     private var hookServer: LocalHookServer?
+    private var signalSources: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
+        installShutdownSignalHandlers()
 
         let args = Set(CommandLine.arguments)
         if args.contains("--demo") {
@@ -44,6 +46,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         monitor.stop()
         hookServer?.stop()
+        ManagedPTYManager.shared.terminateAll()
+    }
+
+    private func installShutdownSignalHandlers() {
+        for sig in [SIGINT, SIGTERM] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler {
+                ManagedPTYManager.shared.terminateAll()
+                Task { @MainActor in
+                    NSApp.terminate(nil)
+                }
+            }
+            source.resume()
+            signalSources.append(source)
+        }
     }
 
     /// Registers a standard hidden macOS mainMenu with an Edit menu so keyboard shortcuts

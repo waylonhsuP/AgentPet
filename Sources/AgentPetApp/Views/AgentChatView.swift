@@ -134,7 +134,7 @@ struct AgentChatView: View {
             }
 
             ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                Text(store.livePaneExcerpt ?? "（目前無可讀取的 tmux 終端畫面）")
+                Text(store.livePaneExcerpt ?? "（目前無可讀取的終端畫面）")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.white.opacity(0.86))
                     .textSelection(.enabled)
@@ -183,7 +183,7 @@ struct AgentChatView: View {
 
                 Spacer(minLength: 4)
 
-                Text(store.isBackgroundManagedTmux ? "安全重啟切換" : (store.deliveryChannel.isLiveOriginalProcess ? "外部終端執行中" : "續聊指定模型"))
+                Text(store.isBackgroundManaged ? "安全重啟切換" : (store.deliveryChannel.isLiveOriginalProcess ? "外部終端執行中" : "續聊指定模型"))
                     .font(.system(size: 9.5, design: .rounded)).foregroundColor(.white.opacity(0.45))
             }
 
@@ -339,7 +339,9 @@ struct AgentChatView: View {
         VStack(spacing: 5) {
             HStack(alignment: .bottom, spacing: 8) {
                 TextField(
-                    store.deliveryChannel.isLiveOriginalProcess ? "輸入訊息（Enter 直接送進原視窗）..." : "輸入訊息（Enter 透過 --resume 送出）...",
+                    store.deliveryChannel.isManagedPTY
+                        ? "輸入訊息（Enter 直接送出）..."
+                        : (store.deliveryChannel.isLiveOriginalProcess ? "輸入訊息（Enter 直接送進原視窗）..." : "輸入訊息（Enter 透過 --resume 送出）..."),
                     text: $draftText, axis: .vertical
                 )
                 .textFieldStyle(.plain).font(.system(size: 12)).foregroundColor(.white).lineLimit(1...4)

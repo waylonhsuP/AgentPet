@@ -12,11 +12,10 @@ struct NewAgentView: View {
     @State private var selectedModelId = ""
     @State private var customModelInput = ""
     @State private var selectedFolderPath = ""
-    @State private var selectedMode: AgentLaunchMode = .backgroundTmux
+    @State private var selectedMode: AgentLaunchMode = .backgroundBuiltIn
     @State private var claudeAvailable = true
     @State private var codexAvailable = true
     @State private var agyAvailable = true
-    @State private var tmuxAvailable = true
     @State private var recentFolders: [String] = []
     @State private var isLaunching = false
     @State private var errorMessage: String?
@@ -183,7 +182,7 @@ struct NewAgentView: View {
         VStack(alignment: .leading, spacing: 6) {
             sectionLabel("啟動方式")
             HStack(spacing: 8) {
-                modeChip(.backgroundTmux, title: "背景免終端", icon: "sparkles", subtitle: tmuxAvailable ? "直接從迷你視窗對話" : "需先安裝 tmux")
+                modeChip(.backgroundBuiltIn, title: "背景直接啟動", icon: "sparkles", subtitle: "免裝 tmux · 關閉即回收")
                 modeChip(.terminalWindow, title: "開終端機視窗", icon: "terminal", subtitle: "另開 Terminal 分頁")
             }
         }
@@ -235,11 +234,9 @@ struct NewAgentView: View {
             let hasClaude = AgentLauncher.isCommandAvailable("claude")
             let hasCodex = AgentLauncher.isCommandAvailable("codex")
             let hasAgy = AgentLauncher.isCommandAvailable("agy")
-            let hasTmux = AgentLauncher.isCommandAvailable("tmux")
             await MainActor.run {
-                claudeAvailable = hasClaude; codexAvailable = hasCodex; agyAvailable = hasAgy; tmuxAvailable = hasTmux
+                claudeAvailable = hasClaude; codexAvailable = hasCodex; agyAvailable = hasAgy
                 if !hasClaude { selectedProviderId = hasCodex ? "codex" : (hasAgy ? "agy" : "claude") }
-                if !hasTmux { selectedMode = .terminalWindow }
             }
         }
     }

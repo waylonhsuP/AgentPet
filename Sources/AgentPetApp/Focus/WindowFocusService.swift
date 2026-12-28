@@ -18,8 +18,12 @@ enum WindowFocusService {
 
         if !agent.isDemo {
             let table = ProcessTreeResolver.captureTable()
+            let channel = TerminalInputInjector.detectChannel(for: agent.pid)
+            if channel.isManagedPTY {
+                IDEService.openOrFocusProjectInIDE(cwd: agent.cwd); return
+            }
             var tmuxSession: String?
-            if case .tmux(_, let name) = TerminalInputInjector.detectChannel(for: agent.pid) {
+            if case .tmux(_, let name) = channel {
                 tmuxSession = name
             }
             if let hostPid = ProcessTreeResolver.findHostAppPid(for: agent.pid, guiAppPids: Set(appByPid.keys), in: table, preferredTmuxSession: tmuxSession),

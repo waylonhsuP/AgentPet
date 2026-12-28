@@ -1111,4 +1111,80 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertTrue(parsed.messages[0].text.contains("你想測試哪一種？"))
         XCTAssertTrue(parsed.messages[0].text.contains("三個都看得到 / 只看到文字"))
     }
+
+    func testVirtualTerminalScreenEmulationAndPromptIntegration() {
+        let screen = VirtualTerminalScreen(cols: 80, rows: 24)
+
+        // 1. Bracketed paste + DSR cursor query + OSC 11 background query
+        let replies = screen.feed("\u{1B}[?2004h\u{1B}[3;5H\u{1B}[6n\u{1B}]11;?\u{07}")
+        XCTAssertTrue(screen.bracketedPasteEnabled)
+        XCTAssertEqual(replies.count, 2)
+        XCTAssertEqual(String(decoding: replies[0], as: UTF8.self), "\u{1B}[3;5R")
+        XCTAssertTrue(String(decoding: replies[1], as: UTF8.self).contains("]11;rgb:"))
+
+        // 2. Alternate screen buffer with colored ANSI AskUserQuestion + split UTF-8 chunk
+        let coloredMenu = "\u{1B}[?1049h\u{1B}[2J\u{1B}[H"
+            + "\u{1B}[90m────────────────────────────────────────\u{1B}[0m\r\n"
+            + " \u{1B}[1m你要測試哪個功能？\u{1B}[0m\r\n"
+            + " \u{1B}[36m❯ 1. 內建終端\u{1B}[0m\r\n"
+            + "   2. 傳統終端\r\n"
+            + " \u{1B}[2mEnter to select · ↑/↓ to navigate · Esc to cancel\u{1B}[0m\r\n"
+        let rawBytes = Array(coloredMenu.utf8)
+        let splitAt = rawBytes.count / 2
+        screen.feed(Data(rawBytes[0..<splitAt]))
+        screen.feed(Data(rawBytes[splitAt..<rawBytes.count]))
+
+        let rendered = screen.visibleText()
+        let prompt = TerminalInputInjector.parseInteractivePrompt(paneTail: rendered)
+        XCTAssertEqual(prompt?.kind, .question)
+        XCTAssertEqual(prompt?.question, "你要測試哪個功能？")
+        XCTAssertEqual(prompt?.options.count, 2)
+        XCTAssertEqual(prompt?.options[0].label, "內建終端")
+        XCTAssertEqual(prompt?.options[0].isSelected, true)
+        XCTAssertEqual(prompt?.options[1].label, "傳統終端")
+
+        // Leaving alt screen restores main buffer cleanly.
+        screen.feed("\u{1B}[?1049l")
+        XCTAssertFalse(screen.visibleText().contains("你要測試哪個功能"))
+    }
+
+    func testManagedPTYSpawnIOAndCleanTermination() {
+        let spawned = ManagedPTYManager.shared.spawn(
+            providerId: "test",
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "echo PTY_READY; read line; echo GOT:$line; sleep 30"],
+            directoryPath: FileManager.default.temporaryDirectory.path
+        )
+        XCTAssertNil(spawned.errorMessage)
+        guard let session = spawned.session else {
+            XCTFail("Expected ManagedPTYSession to spawn")
+            return
+        }
+        defer { ManagedPTYManager.shared.terminate(pid: session.pid, force: true) }
+
+        XCTAssertTrue(session.isAlive)
+        let deadline1 = Date().addingTimeInterval(3.0)
+        while Date() < deadline1 && !session.captureVisibleScreen().contains("PTY_READY") {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertTrue(session.captureVisibleScreen().contains("PTY_READY"))
+
+        XCTAssertNil(session.writeLiteralText("agentpet-ok"))
+        XCTAssertNil(session.sendNamedKey("C-m"))
+
+        let deadline2 = Date().addingTimeInterval(3.0)
+        while Date() < deadline2 && !session.captureVisibleScreen().contains("GOT:agentpet-ok") {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertTrue(session.captureVisibleScreen().contains("GOT:agentpet-ok"))
+
+        // Clean termination must end the child process group and unregister the session.
+        XCTAssertTrue(ManagedPTYManager.shared.terminate(pid: session.pid, force: false))
+        let deadline3 = Date().addingTimeInterval(2.5)
+        while Date() < deadline3 && session.isAlive {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertFalse(session.isAlive)
+        XCTAssertNil(ManagedPTYManager.shared.session(for: session.pid))
+    }
 }

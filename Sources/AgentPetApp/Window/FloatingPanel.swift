@@ -136,17 +136,27 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         guard !agent.isDemo else { return }
 
         Task.detached(priority: .userInitiated) { [weak monitor] in
-            if case .tmux(_, let sessionName) = TerminalInputInjector.detectChannel(for: agent.pid),
-               sessionName.hasPrefix("ap-gui-"), let cwd = agent.cwd, !cwd.isEmpty {
+            guard let cwd = agent.cwd, !cwd.isEmpty else { return }
+            let channel = TerminalInputInjector.detectChannel(for: agent.pid)
+            let res: AgentLaunchResult?
+            switch channel {
+            case .managedPTY(let oldPid, _):
                 let sid = ChatTranscriptReader.loadHistory(for: agent, maxMessages: 10).sessionId
-                let res = AgentLauncher.relaunchBackgroundTmux(
+                res = AgentLauncher.relaunchBackgroundManaged(
+                    oldPid: oldPid, providerId: agent.providerId, directoryPath: cwd, sessionId: sid, model: normalized
+                )
+            case .tmux(_, let sessionName) where sessionName.hasPrefix("ap-gui-"):
+                let sid = ChatTranscriptReader.loadHistory(for: agent, maxMessages: 10).sessionId
+                res = AgentLauncher.relaunchBackgroundTmux(
                     oldSessionName: sessionName, providerId: agent.providerId, directoryPath: cwd, sessionId: sid, model: normalized
                 )
-                if res.success {
-                    for delay in [500_000_000 as UInt64, 900_000_000] {
-                        try? await Task.sleep(nanoseconds: delay)
-                        await MainActor.run { [weak monitor] in monitor?.scanOnce() }
-                    }
+            default:
+                res = nil
+            }
+            if res?.success == true {
+                for delay in [500_000_000 as UInt64, 900_000_000] {
+                    try? await Task.sleep(nanoseconds: delay)
+                    await MainActor.run { [weak monitor] in monitor?.scanOnce() }
                 }
             }
         }

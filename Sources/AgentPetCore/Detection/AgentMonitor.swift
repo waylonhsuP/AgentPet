@@ -179,7 +179,10 @@ public final class AgentMonitor: ObservableObject {
     @discardableResult
     public func terminateAgent(_ agent: AgentInstance, force: Bool = false) -> Bool {
         guard !agent.isDemo, agent.pid > 1, agent.pid != ProcessInfo.processInfo.processIdentifier else { return false }
-        guard Darwin.kill(agent.pid, force ? SIGKILL : SIGTERM) == 0 else { return false }
+        let terminatedManaged = ManagedPTYManager.shared.terminate(pid: agent.pid, force: force)
+        if !terminatedManaged {
+            guard Darwin.kill(agent.pid, force ? SIGKILL : SIGTERM) == 0 else { return false }
+        }
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
             self?.scanOnce()

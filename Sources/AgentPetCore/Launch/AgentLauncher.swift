@@ -2,12 +2,15 @@ import Foundation
 
 /// How a newly spawned agent should be hosted.
 public enum AgentLaunchMode: String, CaseIterable, Sendable {
-    case backgroundTmux
+    case backgroundBuiltIn
     case terminalWindow
+
+    /// Backwards-compatible alias for older callers.
+    public static let backgroundTmux: AgentLaunchMode = .backgroundBuiltIn
 
     public var displayName: String {
         switch self {
-        case .backgroundTmux: return "背景無終端啟動（推薦，直接從迷你視窗對話）"
+        case .backgroundBuiltIn: return "背景直接啟動（免裝 tmux，直接從迷你視窗對話）"
         case .terminalWindow: return "開啟 Terminal 視窗啟動"
         }
     }
@@ -19,7 +22,7 @@ public struct AgentLaunchRequest: Equatable, Sendable {
     public let mode: AgentLaunchMode
     public let model: String?
 
-    public init(providerId: String, directoryPath: String, mode: AgentLaunchMode = .backgroundTmux, model: String? = nil) {
+    public init(providerId: String, directoryPath: String, mode: AgentLaunchMode = .backgroundBuiltIn, model: String? = nil) {
         self.providerId = providerId
         self.directoryPath = directoryPath
         self.mode = mode
@@ -31,11 +34,13 @@ public struct AgentLaunchRequest: Equatable, Sendable {
 public struct AgentLaunchResult: Equatable, Sendable {
     public let success: Bool
     public let sessionName: String?
+    public let launchedPid: Int32?
     public let errorMessage: String?
 
-    public init(success: Bool, sessionName: String? = nil, errorMessage: String? = nil) {
+    public init(success: Bool, sessionName: String? = nil, launchedPid: Int32? = nil, errorMessage: String? = nil) {
         self.success = success
         self.sessionName = sessionName
+        self.launchedPid = launchedPid
         self.errorMessage = errorMessage
     }
 }
@@ -63,8 +68,8 @@ public enum AgentLauncher {
         if let model = request.model { AgentModelCatalog.recordCustomModel(model, for: commandName) }
 
         switch request.mode {
-        case .backgroundTmux:
-            return launchInDetachedTmux(cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
+        case .backgroundBuiltIn:
+            return launchInManagedPTY(providerId: commandName, cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
         case .terminalWindow:
             return launchInTerminalWindow(cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
         }
@@ -87,6 +92,32 @@ public enum AgentLauncher {
             args.append(contentsOf: ["--", cliPath] + cliArguments)
         }
         return args + [";", "set-option", "-t", sessionName, "status", "off", ";", "set-option", "-t", sessionName, "mouse", "on"]
+    }
+
+    /// Relaunches an AgentPet-owned built-in PTY session with the newly chosen model while resuming the same session,
+    /// then cleanly terminates the old PTY process group.
+    public static func relaunchBackgroundManaged(
+        oldPid: Int32,
+        providerId: String,
+        directoryPath: String,
+        sessionId: String?,
+        model: String?
+    ) -> AgentLaunchResult {
+        let commandName = providerId.lowercased()
+        guard let cliURL = ShellRunner.resolveExecutable(named: commandName) else {
+            return AgentLaunchResult(success: false, errorMessage: "找不到 `\(commandName)` 指令，無法重啟切換模型。")
+        }
+
+        let cliArgs = AgentModelCatalog.interactiveResumeLaunchArguments(for: commandName, sessionId: sessionId, model: model)
+        if let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            AgentModelCatalog.recordCustomModel(model, for: commandName)
+        }
+
+        let result = launchInManagedPTY(providerId: commandName, cliURL: cliURL, cliArguments: cliArgs, directoryPath: directoryPath)
+        if result.success {
+            ManagedPTYManager.shared.terminate(pid: oldPid)
+        }
+        return result
     }
 
     public static func relaunchBackgroundTmux(
@@ -115,9 +146,27 @@ public enum AgentLauncher {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    private static func launchInManagedPTY(
+        providerId: String,
+        cliURL: URL,
+        cliArguments: [String],
+        directoryPath: String
+    ) -> AgentLaunchResult {
+        let spawned = ManagedPTYManager.shared.spawn(
+            providerId: providerId,
+            executableURL: cliURL,
+            arguments: cliArguments,
+            directoryPath: directoryPath
+        )
+        guard let session = spawned.session else {
+            return AgentLaunchResult(success: false, errorMessage: spawned.errorMessage ?? "內建終端啟動失敗")
+        }
+        return AgentLaunchResult(success: true, sessionName: session.sessionId, launchedPid: session.pid)
+    }
+
     private static func launchInDetachedTmux(cliURL: URL, cliArguments: [String], directoryPath: String) -> AgentLaunchResult {
         guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else {
-            return AgentLaunchResult(success: false, errorMessage: "背景啟動需要 `tmux`（可用 `brew install tmux` 安裝），或改選「開啟 Terminal 視窗啟動」。")
+            return AgentLaunchResult(success: false, errorMessage: "找不到 `tmux` 指令。")
         }
 
         let sessionName = "ap-gui-\(Int.random(in: 10000...99999))"

@@ -12,8 +12,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CMacPTY",
+            path: "Sources/CMacPTY",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "AgentPetCore",
-            dependencies: [],
+            dependencies: ["CMacPTY"],
             path: "Sources/AgentPetCore"
         ),
         .executableTarget(
