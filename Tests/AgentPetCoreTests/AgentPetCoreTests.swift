@@ -1655,7 +1655,7 @@ final class AgentPetCoreTests: XCTestCase {
             "pids": [Int(workerPid)],
             "timeoutSeconds": 10,
             "mode": "any"
-        ])
+        ] as [String: Any])
         let idleRes = try sendLocalHTTPRequest(
             port: server.boundHTTPPort,
             method: "POST",
