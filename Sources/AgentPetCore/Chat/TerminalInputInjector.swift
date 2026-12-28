@@ -248,43 +248,56 @@ public enum TerminalInputInjector {
             return LivePaneActivity(kind: .waitingApproval(detail: "等待權限確認（點下方「✓ 同意」或 y / n）"), capturedAt: now)
         }
 
-        // 2. Detect active generation / tool execution (`esc to interrupt`, spinner glyphs, or busy verbs).
-        let spinnerPrefixes: [Character] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✶", "✻", "✽", "✢", "✳", "✹", "◐", "◓", "◑", "◒"]
+        // 2. Detect active generation / tool execution:
+        //    - Claude Code & Codex CLI reliably display `esc to interrupt` / `ctrl+c to interrupt`
+        //      ONLY while actively working. Completed turns leave static `✻ Baked for 12s` lines in
+        //      scrollback WITHOUT `esc to interrupt`, so NEVER treat `✻`/`✽`/`✶` alone as busy!
+        let hasInterruptHint = recentJoinedLower.contains("esc to interrupt")
+            || recentJoinedLower.contains("ctrl+c to interrupt")
+            || recentJoinedLower.contains("esc to cancel")
+
+        let activeGlyphs: [Character] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✶", "✻", "✽", "✢", "✳", "✹", "◐", "◓", "◑", "◒", "•", "·"]
+        let brailleSpinners: [Character] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
         let busyKeywords = [
             "thinking", "working", "pondering", "running", "reading", "searching",
             "editing", "writing", "planning", "analyzing", "compacting", "reasoning",
             "synthesizing", "fetching", "executing", "generating", "brewing", "crunching"
         ]
 
-        let hasInterruptHint = recentJoinedLower.contains("esc to interrupt")
-            || recentJoinedLower.contains("ctrl+c to interrupt")
-            || recentJoinedLower.contains("esc to cancel")
+        if hasInterruptHint {
+            for line in recentLines.reversed() {
+                let lower = line.lowercased()
+                let startsWithGlyph = line.first.map { activeGlyphs.contains($0) } ?? false
+                let hasBusyKeyword = busyKeywords.contains { lower.contains($0) }
+                let isInterruptLine = lower.contains("esc to interrupt") || lower.contains("ctrl+c to interrupt")
 
-        // Prefer the most descriptive active status line near the bottom.
-        for line in recentLines.reversed() {
-            let lower = line.lowercased()
-            let startsWithSpinner = line.first.map { spinnerPrefixes.contains($0) } ?? false
-            let hasBusyKeyword = busyKeywords.contains { lower.contains($0) }
-            let isInterruptLine = lower.contains("esc to interrupt") || lower.contains("ctrl+c to interrupt")
+                if startsWithGlyph || hasBusyKeyword || (isInterruptLine && line.count > 18) {
+                    let cleaned = cleanActivityLine(line)
+                    return LivePaneActivity(
+                        kind: .working(detail: cleaned.isEmpty ? "正在思考與回覆中..." : cleaned),
+                        capturedAt: now
+                    )
+                }
+            }
+            return LivePaneActivity(kind: .working(detail: "正在思考與回覆中..."), capturedAt: now)
+        }
 
-            if startsWithSpinner || (isInterruptLine && line.count > 16) || (hasInterruptHint && hasBusyKeyword) {
+        // 3. Without `esc to interrupt`, check if an idle input prompt (`❯` / `›` / `>`) is present near the bottom.
+        for line in recentLines.suffix(4) {
+            if line == "❯" || line == "›" || line == ">"
+                || line.hasPrefix("❯ ") || line.hasPrefix("› ") {
+                return LivePaneActivity(kind: .idlePrompt, capturedAt: now)
+            }
+        }
+
+        // 4. Fallback for CLIs using a live Braille spinner on the very bottom lines without an interrupt hint.
+        for line in recentLines.suffix(3).reversed() {
+            if let first = line.first, brailleSpinners.contains(first) {
                 let cleaned = cleanActivityLine(line)
                 return LivePaneActivity(
                     kind: .working(detail: cleaned.isEmpty ? "正在思考與回覆中..." : cleaned),
                     capturedAt: now
                 )
-            }
-        }
-
-        if hasInterruptHint {
-            return LivePaneActivity(kind: .working(detail: "正在思考與回覆中..."), capturedAt: now)
-        }
-
-        // 3. Otherwise, if a bare prompt cursor is at the bottom, the CLI is idle and ready.
-        for line in recentLines.suffix(3) {
-            if line == "❯" || line == "›" || line == ">"
-                || line.hasPrefix("❯ ") || line.hasPrefix("› ") {
-                return LivePaneActivity(kind: .idlePrompt, capturedAt: now)
             }
         }
 

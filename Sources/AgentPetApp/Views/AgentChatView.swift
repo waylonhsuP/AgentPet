@@ -207,7 +207,9 @@ struct AgentChatView: View {
                         .foregroundColor(.white)
                         .lineLimit(1)
 
-                    headerStatusPill
+                    Circle()
+                        .fill(store.isAgentReplying ? Color(red: 0.28, green: 0.90, blue: 0.56) : statusColor)
+                        .frame(width: 6, height: 6)
                 }
 
                 HStack(spacing: 5) {
@@ -270,49 +272,6 @@ struct AgentChatView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(Color.white.opacity(0.03))
-    }
-
-    @ViewBuilder
-    private var headerStatusPill: some View {
-        if store.isAgentReplying {
-            HStack(spacing: 3.5) {
-                PulsingStatusDot(color: Color(red: 0.28, green: 0.92, blue: 0.58))
-                Text("回覆中")
-                    .font(.system(size: 9, weight: .bold, design: .rounded))
-                    .foregroundColor(Color(red: 0.56, green: 0.98, blue: 0.74))
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                Capsule()
-                    .fill(Color(red: 0.12, green: 0.36, blue: 0.22).opacity(0.85))
-                    .overlay(
-                        Capsule().strokeBorder(Color(red: 0.28, green: 0.92, blue: 0.58).opacity(0.65), lineWidth: 0.8)
-                    )
-            )
-        } else if store.isWaitingApproval {
-            HStack(spacing: 3.5) {
-                Circle()
-                    .fill(Color(red: 1.0, green: 0.78, blue: 0.22))
-                    .frame(width: 5.5, height: 5.5)
-                Text("待確認")
-                    .font(.system(size: 9, weight: .bold, design: .rounded))
-                    .foregroundColor(Color(red: 1.0, green: 0.86, blue: 0.48))
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                Capsule()
-                    .fill(Color(red: 0.38, green: 0.28, blue: 0.08).opacity(0.85))
-                    .overlay(
-                        Capsule().strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.22).opacity(0.65), lineWidth: 0.8)
-                    )
-            )
-        } else {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 6, height: 6)
-        }
     }
 
     // MARK: - Message List
@@ -735,28 +694,6 @@ private struct ChatBubbleRow: View {
                 .font(.system(size: 10))
                 .foregroundColor(.white.opacity(0.50))
                 .frame(maxWidth: .infinity, alignment: .center)
-        }
-    }
-}
-
-private struct PulsingStatusDot: View {
-    let color: Color
-    @State private var pulse = false
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(color.opacity(pulse ? 0.15 : 0.45))
-                .frame(width: pulse ? 10 : 6, height: pulse ? 10 : 6)
-            Circle()
-                .fill(color)
-                .frame(width: 5.5, height: 5.5)
-        }
-        .frame(width: 10, height: 10)
-        .onAppear {
-            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                pulse = true
-            }
         }
     }
 }

@@ -607,7 +607,7 @@ public final class AgentChatSessionStore: ObservableObject {
                 let err = TerminalInputInjector.sendText(item.text, via: channel)
                 // Give the TUI a clean inter-message breathing gap before draining the next queued message.
                 if err == nil {
-                    Thread.sleep(forTimeInterval: 0.35)
+                    try? await Task.sleep(nanoseconds: 350_000_000)
                 }
                 await MainActor.run { [weak self] in
                     guard let self else { return }

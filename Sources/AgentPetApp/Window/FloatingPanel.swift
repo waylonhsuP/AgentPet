@@ -227,11 +227,11 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                 )
                 if result.success {
                     try? await Task.sleep(nanoseconds: 500_000_000)
-                    await MainActor.run {
+                    await MainActor.run { [weak monitor] in
                         monitor?.scanOnce()
                     }
                     try? await Task.sleep(nanoseconds: 900_000_000)
-                    await MainActor.run {
+                    await MainActor.run { [weak monitor] in
                         monitor?.scanOnce()
                     }
                 }

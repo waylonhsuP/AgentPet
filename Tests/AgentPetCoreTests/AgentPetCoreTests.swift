@@ -794,11 +794,23 @@ final class AgentPetCoreTests: XCTestCase {
         let idlePane = TerminalInputInjector.parsePaneActivity(
             paneTail: """
             Done! All tests pass.
+            ✻ Baked for 12s
+            ────────────────────────
             ❯ 
+              ? for shortcuts
             """
         )
         XCTAssertEqual(idlePane.kind, .idlePrompt)
         XCTAssertFalse(idlePane.isBusy)
         XCTAssertFalse(idlePane.isWaitingApproval)
+
+        let idleCodexPane = TerminalInputInjector.parsePaneActivity(
+            paneTail: """
+            • Updated README.md cleanly.
+            › 
+            """
+        )
+        XCTAssertEqual(idleCodexPane.kind, .idlePrompt)
+        XCTAssertFalse(idleCodexPane.isBusy)
     }
 }
