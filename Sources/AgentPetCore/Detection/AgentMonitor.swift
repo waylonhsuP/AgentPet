@@ -16,8 +16,16 @@ public final class AgentMonitor: ObservableObject {
     private let cwdResolver: CwdResolver
     private let pollInterval: TimeInterval
 
+    private struct TrackedProcess: Sendable {
+        let process: ProcessEntry
+        let provider: any AgentProvider
+        let cwd: String?
+    }
+
     private var timer: Timer?
+    private var tickCount: Int = 0
     private var isScanning = false
+    private var lastMatchedProcesses: [TrackedProcess] = []
     private var liveAgents: [AgentInstance] = []
     private var hookOverrides: [HookOverride] = []
     private var avatarByAgentId: [String: MinecraftAvatar] = [:]
@@ -42,10 +50,19 @@ public final class AgentMonitor: ObservableObject {
 
     public func start() {
         stop()
+        tickCount = 0
         scanOnce()
-        timer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
+        // Tick at half the process poll interval (~1s): full ps+lsof every 2s, lightweight log re-check in between.
+        let fastInterval = max(0.5, pollInterval / 2.0)
+        timer = Timer.scheduledTimer(withTimeInterval: fastInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.scanOnce()
+                guard let self else { return }
+                self.tickCount += 1
+                if self.tickCount % 2 == 0 || self.lastMatchedProcesses.isEmpty {
+                    self.scanOnce()
+                } else {
+                    self.refreshStatusesOnly()
+                }
             }
         }
     }
@@ -78,6 +95,25 @@ public final class AgentMonitor: ObservableObject {
         refreshDisplayList(now: now)
     }
 
+    /// Re-inspects local read-only logs for already-discovered processes without invoking `ps` or `lsof`.
+    private func refreshStatusesOnly() {
+        guard !isScanning, !lastMatchedProcesses.isEmpty else { return }
+        isScanning = true
+
+        let tracked = lastMatchedProcesses
+        Task.detached(priority: .utility) {
+            let now = Date()
+            let instances = Self.buildInstances(from: tracked, now: now)
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.liveAgents = instances
+                self.isScanning = false
+                self.refreshDisplayList(now: now)
+            }
+        }
+    }
+
     /// Triggers an asynchronous background scan of `ps`, `lsof`, and local read-only logs.
     public func scanOnce() {
         guard !isScanning else { return }
@@ -99,49 +135,57 @@ public final class AgentMonitor: ObservableObject {
             }
 
             let cwds = cwdResolver.resolveCwds(for: matched.map { $0.process.pid })
-
-            var instances: [AgentInstance] = []
-            instances.reserveCapacity(matched.count)
-
-            for (proc, provider) in matched {
-                let cwd = cwds[proc.pid]
-                let label = CwdResolver.projectLabel(for: cwd, fallbackPid: proc.pid)
-                let snapshot = provider.inspectStatus(process: proc, cwd: cwd, now: now)
-
-                instances.append(
-                    AgentInstance(
-                        pid: proc.pid,
-                        providerId: provider.id,
-                        cliDisplayName: provider.displayName,
-                        theme: provider.theme,
-                        cwd: cwd,
-                        projectLabel: label,
-                        state: snapshot.state,
-                        statusDetail: snapshot.detail,
-                        statusSource: snapshot.source,
-                        lastActivity: snapshot.lastActivity,
-                        isDemo: false
-                    )
-                )
+            let tracked: [TrackedProcess] = matched.map { item in
+                TrackedProcess(process: item.process, provider: item.provider, cwd: cwds[item.process.pid])
             }
-
-            // Stable ordering so characters don't jump around between refreshes.
-            instances.sort { lhs, rhs in
-                if lhs.providerId != rhs.providerId {
-                    return lhs.providerId < rhs.providerId
-                }
-                return lhs.pid < rhs.pid
-            }
-
-            let finalInstances = instances
+            let finalInstances = Self.buildInstances(from: tracked, now: now)
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                self.lastMatchedProcesses = tracked
                 self.liveAgents = finalInstances
                 self.isScanning = false
                 self.refreshDisplayList(now: now)
             }
         }
+    }
+
+    private nonisolated static func buildInstances(
+        from tracked: [TrackedProcess],
+        now: Date
+    ) -> [AgentInstance] {
+        var instances: [AgentInstance] = []
+        instances.reserveCapacity(tracked.count)
+
+        for item in tracked {
+            let label = CwdResolver.projectLabel(for: item.cwd, fallbackPid: item.process.pid)
+            let snapshot = item.provider.inspectStatus(process: item.process, cwd: item.cwd, now: now)
+
+            instances.append(
+                AgentInstance(
+                    pid: item.process.pid,
+                    providerId: item.provider.id,
+                    cliDisplayName: item.provider.displayName,
+                    theme: item.provider.theme,
+                    cwd: item.cwd,
+                    projectLabel: label,
+                    state: snapshot.state,
+                    statusDetail: snapshot.detail,
+                    statusSource: snapshot.source,
+                    lastActivity: snapshot.lastActivity,
+                    isDemo: false
+                )
+            )
+        }
+
+        // Stable ordering so characters don't jump around between refreshes.
+        instances.sort { lhs, rhs in
+            if lhs.providerId != rhs.providerId {
+                return lhs.providerId < rhs.providerId
+            }
+            return lhs.pid < rhs.pid
+        }
+        return instances
     }
 
     /// Rerolls a single agent's Minecraft face (new random hairstyle × skin tone).

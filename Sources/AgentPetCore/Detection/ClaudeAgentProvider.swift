@@ -115,10 +115,14 @@ public struct ClaudeAgentProvider: AgentProvider {
         guard fm.fileExists(atPath: projectsRootURL.path) else { return nil }
 
         if let cwd, !cwd.isEmpty {
-            let candidates = [
-                Self.encodeProjectPath(cwd),
-                Self.relaxedEncodeProjectPath(cwd)
-            ]
+            let resolved = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path
+            let paths = resolved == cwd ? [cwd] : [cwd, resolved]
+
+            var candidates: [String] = []
+            for path in paths {
+                candidates.append(Self.encodeProjectPath(path))
+                candidates.append(Self.relaxedEncodeProjectPath(path))
+            }
 
             for name in candidates {
                 let dir = projectsRootURL.appendingPathComponent(name, isDirectory: true)
@@ -176,6 +180,10 @@ public struct ClaudeAgentProvider: AgentProvider {
 
     // MARK: - Transcript State Evaluation
 
+    /// Thresholds tuned for snappy real-time feel without getting stuck in `.working`.
+    private static let waitingAfterTurnSeconds: TimeInterval = 30
+    private static let waitingForApprovalSeconds: TimeInterval = 180
+
     /// Pure heuristic evaluator for Claude Code JSONL tail lines + file mtime.
     public static func evaluateTranscript(
         lines: [String],
@@ -197,10 +205,17 @@ public struct ClaudeAgentProvider: AgentProvider {
 
             // Explicit streaming progress event from Claude Code.
             if type == "progress" {
-                if age < 30 {
+                if age < 8 {
                     return AgentStatusSnapshot(
                         state: .working,
                         detail: "執行中（\(ageText)）",
+                        source: "claude-log",
+                        lastActivity: mtime
+                    )
+                } else if age < Self.waitingAfterTurnSeconds {
+                    return AgentStatusSnapshot(
+                        state: .waiting,
+                        detail: "等待更新（\(ageText)）",
                         source: "claude-log",
                         lastActivity: mtime
                     )
@@ -214,11 +229,11 @@ public struct ClaudeAgentProvider: AgentProvider {
                 }
             }
 
-            // System turn completion summary.
+            // System turn completion summary -> immediately NOT working.
             if type == "system" {
                 let subtype = (json["subtype"] as? String)?.lowercased() ?? ""
-                if subtype == "turn_duration" || subtype == "stop_hook_summary" {
-                    if age < 120 {
+                if subtype == "turn_duration" || subtype == "stop_hook_summary" || subtype == "local_command" {
+                    if age < Self.waitingAfterTurnSeconds {
                         return AgentStatusSnapshot(
                             state: .waiting,
                             detail: "回合完成，等待輸入（\(ageText)）",
@@ -237,9 +252,19 @@ public struct ClaudeAgentProvider: AgentProvider {
                 continue
             }
 
-            // User prompt or tool_result sent back to the model -> model is actively working.
+            // User prompt or tool_result sent back to the model.
             if type == "user" {
-                if age < 90 {
+                // Local slash-commands, meta entries, or Ctrl+C / Esc interrupts are NOT active work!
+                if isNonWorkingUserEvent(json) {
+                    return AgentStatusSnapshot(
+                        state: .idle,
+                        detail: "已中斷或待機（\(ageText)）",
+                        source: "claude-log",
+                        lastActivity: mtime
+                    )
+                }
+
+                if age < 30 {
                     let isToolResult = containsContentType("tool_result", in: json)
                     let label = isToolResult ? "處理工具結果中" : "思考回覆中"
                     return AgentStatusSnapshot(
@@ -251,41 +276,43 @@ public struct ClaudeAgentProvider: AgentProvider {
                 } else {
                     return AgentStatusSnapshot(
                         state: .idle,
-                        detail: "無近期更新（\(ageText)）",
+                        detail: "已閒置（\(ageText)）",
                         source: "claude-log",
                         lastActivity: mtime
                     )
                 }
             }
 
-            // Assistant message: inspect stop_reason and content blocks.
+            // Assistant message: inspect stop_reason and content blocks carefully.
             if type == "assistant" {
                 let message = json["message"] as? [String: Any]
                 let stopReason = (message?["stop_reason"] as? String)?.lowercased()
                 let toolNames = extractToolUseNames(in: json)
+                let hasText = containsContentType("text", in: json)
+                let hasThinking = containsContentType("thinking", in: json)
 
-                // Interactive question tool -> immediately waiting for user answer.
+                // 1. Interactive question tool -> immediately waiting for user answer.
                 if toolNames.contains(where: { $0.lowercased().contains("askuser") || $0.lowercased().contains("question") }) {
-                    let state: AgentState = age < 300 ? .waiting : .idle
+                    let state: AgentState = age < Self.waitingForApprovalSeconds ? .waiting : .idle
                     return AgentStatusSnapshot(
                         state: state,
-                        detail: state == .waiting ? "等待使用者回答問題（\(ageText)）" : "等待逾時已閒置（\(ageText)）",
+                        detail: state == .waiting ? "等待使用者回答問題（\(ageText)）" : "已閒置（\(ageText)）",
                         source: "claude-log",
                         lastActivity: mtime
                     )
                 }
 
-                // Assistant requested tool_use (may be executing or awaiting permission approval).
+                // 2. Assistant requested tool_use (executing or awaiting permission approval).
                 if stopReason == "tool_use" || !toolNames.isEmpty {
                     let toolLabel = toolNames.last ?? "工具"
-                    if age < 8 {
+                    if age < 6 {
                         return AgentStatusSnapshot(
                             state: .working,
                             detail: "呼叫 \(toolLabel)（\(ageText)）",
                             source: "claude-log",
                             lastActivity: mtime
                         )
-                    } else if age < 300 {
+                    } else if age < Self.waitingForApprovalSeconds {
                         return AgentStatusSnapshot(
                             state: .waiting,
                             detail: "等待確認或執行 \(toolLabel)（\(ageText)）",
@@ -302,19 +329,12 @@ public struct ClaudeAgentProvider: AgentProvider {
                     }
                 }
 
-                // Streaming / thinking block with no stop_reason yet.
-                if stopReason == nil || stopReason == "null" {
-                    if age < 45 {
-                        return AgentStatusSnapshot(
-                            state: .working,
-                            detail: "生成回應中（\(ageText)）",
-                            source: "claude-log",
-                            lastActivity: mtime
-                        )
-                    } else if age < 120 {
+                // 3. Completed assistant turn (`end_turn`, `max_tokens`, `stop_sequence`) -> IMMEDIATELY done working.
+                if let stopReason, !stopReason.isEmpty, stopReason != "null" {
+                    if age < Self.waitingAfterTurnSeconds {
                         return AgentStatusSnapshot(
                             state: .waiting,
-                            detail: "等待輸入（\(ageText)）",
+                            detail: "等待下一步指示（\(ageText)）",
                             source: "claude-log",
                             lastActivity: mtime
                         )
@@ -328,40 +348,102 @@ public struct ClaudeAgentProvider: AgentProvider {
                     }
                 }
 
-                // Completed assistant turn (`end_turn`, `max_tokens`, `stop_sequence`).
+                // 4. Claude Code often logs the final text block with `stop_reason: null`.
+                // Treat text output as working ONLY while the file is actively being written (< 3s).
+                if hasText {
+                    if age < 3 {
+                        return AgentStatusSnapshot(
+                            state: .working,
+                            detail: "輸出回應中（\(ageText)）",
+                            source: "claude-log",
+                            lastActivity: mtime
+                        )
+                    } else if age < Self.waitingAfterTurnSeconds {
+                        return AgentStatusSnapshot(
+                            state: .waiting,
+                            detail: "等待下一步指示（\(ageText)）",
+                            source: "claude-log",
+                            lastActivity: mtime
+                        )
+                    } else {
+                        return AgentStatusSnapshot(
+                            state: .idle,
+                            detail: "已閒置（\(ageText)）",
+                            source: "claude-log",
+                            lastActivity: mtime
+                        )
+                    }
+                }
+
+                // 5. Pure thinking block without text/tool_use yet.
+                if hasThinking {
+                    if age < 20 {
+                        return AgentStatusSnapshot(
+                            state: .working,
+                            detail: "深度思考中（\(ageText)）",
+                            source: "claude-log",
+                            lastActivity: mtime
+                        )
+                    } else {
+                        return AgentStatusSnapshot(
+                            state: .idle,
+                            detail: "已閒置（\(ageText)）",
+                            source: "claude-log",
+                            lastActivity: mtime
+                        )
+                    }
+                }
+
+                // 6. Unknown assistant entry with null stop_reason.
                 if age < 3 {
-                    return AgentStatusSnapshot(
-                        state: .working,
-                        detail: "輸出剛完成（\(ageText)）",
-                        source: "claude-log",
-                        lastActivity: mtime
-                    )
-                } else if age < 120 {
-                    return AgentStatusSnapshot(
-                        state: .waiting,
-                        detail: "等待下一步指示（\(ageText)）",
-                        source: "claude-log",
-                        lastActivity: mtime
-                    )
+                    return AgentStatusSnapshot(state: .working, detail: "生成回應中（\(ageText)）", source: "claude-log", lastActivity: mtime)
+                } else if age < Self.waitingAfterTurnSeconds {
+                    return AgentStatusSnapshot(state: .waiting, detail: "等待輸入（\(ageText)）", source: "claude-log", lastActivity: mtime)
                 } else {
-                    return AgentStatusSnapshot(
-                        state: .idle,
-                        detail: "已閒置（\(ageText)）",
-                        source: "claude-log",
-                        lastActivity: mtime
-                    )
+                    return AgentStatusSnapshot(state: .idle, detail: "已閒置（\(ageText)）", source: "claude-log", lastActivity: mtime)
                 }
             }
         }
 
         // Fallback purely based on file modification time.
-        if age < 6 {
+        if age < 4 {
             return AgentStatusSnapshot(state: .working, detail: "紀錄寫入中（\(ageText)）", source: "claude-mtime", lastActivity: mtime)
-        } else if age < 120 {
+        } else if age < Self.waitingAfterTurnSeconds {
             return AgentStatusSnapshot(state: .waiting, detail: "等待輸入（\(ageText)）", source: "claude-mtime", lastActivity: mtime)
         } else {
             return AgentStatusSnapshot(state: .idle, detail: "已閒置（\(ageText)）", source: "claude-mtime", lastActivity: mtime)
         }
+    }
+
+    private static func isNonWorkingUserEvent(_ json: [String: Any]) -> Bool {
+        if (json["isMeta"] as? Bool) == true {
+            return true
+        }
+        if let message = json["message"] as? [String: Any] {
+            if let text = message["content"] as? String {
+                return isInterruptOrLocalCommand(text)
+            }
+            if let blocks = message["content"] as? [[String: Any]] {
+                for block in blocks {
+                    if let text = block["text"] as? String, isInterruptOrLocalCommand(text) {
+                        return true
+                    }
+                    if let content = block["content"] as? String, isInterruptOrLocalCommand(content) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isInterruptOrLocalCommand(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("request interrupted by user")
+            || lower.contains("interrupted by user")
+            || lower.contains("<local-command-")
+            || lower.contains("<command-name>")
+            || lower.contains("caveat: the messages below were generated by the user while running local commands")
     }
 
     private static func containsContentType(_ targetType: String, in json: [String: Any]) -> Bool {

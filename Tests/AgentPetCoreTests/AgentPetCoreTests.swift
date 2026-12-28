@@ -72,24 +72,46 @@ final class AgentPetCoreTests: XCTestCase {
         )
         XCTAssertEqual(s2.state, .waiting)
 
-        // 3. Assistant ended turn 25s ago -> waiting for next user prompt
+        // 3. Assistant ended turn 1s ago -> immediately waiting (NOT stuck working)
         let endTurnLines = [
             #"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Done!"}]}}"#
         ]
         let s3 = ClaudeAgentProvider.evaluateTranscript(
             lines: endTurnLines,
-            mtime: now.addingTimeInterval(-25),
+            mtime: now.addingTimeInterval(-1),
             now: now
         )
         XCTAssertEqual(s3.state, .waiting)
 
-        // 4. Assistant ended turn 5 minutes ago -> idle
+        // 4. Assistant text block with stop_reason: null 5s ago -> waiting (NOT stuck working for 45s!)
+        let nullStopTextLines = [
+            #"{"type":"assistant","message":{"role":"assistant","stop_reason":null,"content":[{"type":"text","text":"Finished response"}]}}"#
+        ]
         let s4 = ClaudeAgentProvider.evaluateTranscript(
-            lines: endTurnLines,
-            mtime: now.addingTimeInterval(-300),
+            lines: nullStopTextLines,
+            mtime: now.addingTimeInterval(-5),
             now: now
         )
-        XCTAssertEqual(s4.state, .idle)
+        XCTAssertEqual(s4.state, .waiting)
+
+        // 5. Assistant ended turn 45s ago -> idle
+        let s5 = ClaudeAgentProvider.evaluateTranscript(
+            lines: endTurnLines,
+            mtime: now.addingTimeInterval(-45),
+            now: now
+        )
+        XCTAssertEqual(s5.state, .idle)
+
+        // 6. Interrupted user prompt 2s ago -> immediately idle (NOT stuck typing)
+        let interruptedLines = [
+            #"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#
+        ]
+        let s6 = ClaudeAgentProvider.evaluateTranscript(
+            lines: interruptedLines,
+            mtime: now.addingTimeInterval(-2),
+            now: now
+        )
+        XCTAssertEqual(s6.state, .idle)
     }
 
     func testAgyTranscriptStateDetection() {
@@ -117,13 +139,13 @@ final class AgentPetCoreTests: XCTestCase {
         )
         XCTAssertEqual(s2.state, .waiting)
 
-        // 3. Old model output 6 minutes ago -> idle
-        let idleLines = [
-            #"{"role":"model","content":"All finished."}"#
+        // 3. Model prose mentioning "tool_use" 45s ago -> idle (must NOT falsely trigger tool_call!)
+        let proseLines = [
+            #"{"role":"model","content":"The log checks \"tool_use\" events."}"#
         ]
         let s3 = AgyAgentProvider.evaluateTranscript(
-            lines: idleLines,
-            mtime: now.addingTimeInterval(-360),
+            lines: proseLines,
+            mtime: now.addingTimeInterval(-45),
             now: now
         )
         XCTAssertEqual(s3.state, .idle)

@@ -17,6 +17,9 @@ public struct AgyAgentProvider: AgentProvider {
 
     private static let scriptRuntimes: Set<String> = ["node", "bun", "deno", "python", "python3"]
 
+    private static let waitingAfterTurnSeconds: TimeInterval = 30
+    private static let waitingForApprovalSeconds: TimeInterval = 180
+
     public init(brainRootURL: URL? = nil) {
         if let brainRootURL {
             self.brainRootURL = brainRootURL
@@ -98,9 +101,19 @@ public struct AgyAgentProvider: AgentProvider {
         guard fm.fileExists(atPath: brainRootURL.path) else { return nil }
 
         // Collect candidate transcript files up to 4 directory levels deep.
-        var candidates: [(url: URL, mtime: Date)] = []
-        collectTranscriptFiles(in: brainRootURL, depth: 0, maxDepth: 4, into: &candidates)
+        var jsonlCandidates: [(url: URL, mtime: Date)] = []
+        var fallbackLogCandidates: [(url: URL, mtime: Date)] = []
+        collectTranscriptFiles(
+            in: brainRootURL,
+            depth: 0,
+            maxDepth: 4,
+            jsonlResults: &jsonlCandidates,
+            logResults: &fallbackLogCandidates
+        )
 
+        // Prefer structured `.jsonl` transcripts over generic `.log` files so background
+        // heartbeat/debug logs do not keep the agent stuck in `.working`.
+        var candidates = jsonlCandidates.isEmpty ? fallbackLogCandidates : jsonlCandidates
         guard !candidates.isEmpty else { return nil }
         candidates.sort { $0.mtime > $1.mtime }
 
@@ -118,7 +131,6 @@ public struct AgyAgentProvider: AgentProvider {
             }
         }
 
-        // Default to the most recently modified transcript in brain/.
         return candidates.first?.url
     }
 
@@ -126,7 +138,8 @@ public struct AgyAgentProvider: AgentProvider {
         in directory: URL,
         depth: Int,
         maxDepth: Int,
-        into results: inout [(url: URL, mtime: Date)]
+        jsonlResults: inout [(url: URL, mtime: Date)],
+        logResults: inout [(url: URL, mtime: Date)]
     ) {
         guard depth <= maxDepth else { return }
         let fm = FileManager.default
@@ -144,14 +157,20 @@ public struct AgyAgentProvider: AgentProvider {
 
             let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey])
             if values?.isDirectory == true {
-                collectTranscriptFiles(in: url, depth: depth + 1, maxDepth: maxDepth, into: &results)
+                collectTranscriptFiles(
+                    in: url,
+                    depth: depth + 1,
+                    maxDepth: maxDepth,
+                    jsonlResults: &jsonlResults,
+                    logResults: &logResults
+                )
             } else if values?.isRegularFile == true {
                 let lower = name.lowercased()
-                let isTranscript = lower.hasSuffix(".jsonl") || lower.contains("transcript") || lower.hasSuffix(".log")
-                // Prefer compact `transcript.jsonl` over `transcript_full.jsonl` when both exist, but accept both.
-                if isTranscript {
-                    let mtime = values?.contentModificationDate ?? Date.distantPast
-                    results.append((url: url, mtime: mtime))
+                let mtime = values?.contentModificationDate ?? Date.distantPast
+                if lower.hasSuffix(".jsonl") {
+                    jsonlResults.append((url: url, mtime: mtime))
+                } else if lower.contains("transcript") || lower.hasSuffix(".log") {
+                    logResults.append((url: url, mtime: mtime))
                 }
             }
         }
@@ -174,29 +193,45 @@ public struct AgyAgentProvider: AgentProvider {
             let role = stringValue(in: json, keys: ["role", "author", "sender"]).lowercased()
             let type = stringValue(in: json, keys: ["type", "event", "kind"]).lowercased()
             let stateHint = stringValue(in: json, keys: ["state", "status"]).lowercased()
-            let lowerLine = line.lowercased()
+            let finishReason = stringValue(in: json, keys: ["finish_reason", "stop_reason"]).lowercased()
 
-            // 1. Explicit waiting / approval / interactive prompt signals.
-            if stateHint == "waiting_for_input"
-                || stateHint == "waiting"
-                || type.contains("ask_question")
-                || type.contains("approval")
-                || lowerLine.contains("\"ask_question\"")
-                || lowerLine.contains("\"waiting_for_input\"")
-                || lowerLine.contains("\"request_feedback\":true")
-                || lowerLine.contains("\"requestfeedback\":true") {
-                let state: AgentState = age < 300 ? .waiting : .idle
+            // 1. Explicit idle / done / turn-complete signals -> immediately NOT working.
+            if stateHint == "idle"
+                || stateHint == "completed"
+                || stateHint == "done"
+                || type == "turn_complete"
+                || type == "turn_end"
+                || type == "idle" {
+                let state: AgentState = age < Self.waitingAfterTurnSeconds && stateHint != "idle" && type != "idle"
+                    ? .waiting
+                    : .idle
                 return AgentStatusSnapshot(
                     state: state,
-                    detail: state == .waiting ? "等待確認或回覆（\(ageText)）" : "等待逾時已閒置（\(ageText)）",
+                    detail: state == .waiting ? "回合完成，等待輸入（\(ageText)）" : "已閒置（\(ageText)）",
                     source: "agy-log",
                     lastActivity: mtime
                 )
             }
 
-            // 2. Explicit running/working state hint.
+            // 2. Explicit waiting / approval / interactive prompt signals.
+            if stateHint == "waiting_for_input"
+                || stateHint == "waiting"
+                || type.contains("ask_question")
+                || type.contains("approval")
+                || (json["request_feedback"] as? Bool) == true
+                || (json["requestFeedback"] as? Bool) == true {
+                let state: AgentState = age < Self.waitingForApprovalSeconds ? .waiting : .idle
+                return AgentStatusSnapshot(
+                    state: state,
+                    detail: state == .waiting ? "等待確認或回覆（\(ageText)）" : "已閒置（\(ageText)）",
+                    source: "agy-log",
+                    lastActivity: mtime
+                )
+            }
+
+            // 3. Explicit running/working state hint (only while recently updated).
             if stateHint == "running" || stateHint == "working" || type == "progress" || type == "thinking" {
-                let state: AgentState = age < 45 ? .working : .idle
+                let state: AgentState = age < 12 ? .working : .idle
                 return AgentStatusSnapshot(
                     state: state,
                     detail: state == .working ? "思考與執行中（\(ageText)）" : "已閒置（\(ageText)）",
@@ -205,16 +240,20 @@ public struct AgyAgentProvider: AgentProvider {
                 )
             }
 
-            // 3. Tool call emitted by model/assistant.
-            if hasToolCall(in: json, lowerLine: lowerLine) && role != "tool" && type != "tool_result" && type != "tool_response" {
-                if age < 10 {
+            // 4. Structured tool call emitted by model/assistant (never substring-match prose text).
+            if hasStructuredToolCall(in: json)
+                && role != "tool"
+                && type != "tool_result"
+                && type != "tool_response"
+                && type != "function_response" {
+                if age < 6 {
                     return AgentStatusSnapshot(
                         state: .working,
                         detail: "執行工具中（\(ageText)）",
                         source: "agy-log",
                         lastActivity: mtime
                     )
-                } else if age < 300 {
+                } else if age < Self.waitingForApprovalSeconds {
                     return AgentStatusSnapshot(
                         state: .waiting,
                         detail: "等待工具確認或回傳（\(ageText)）",
@@ -231,9 +270,9 @@ public struct AgyAgentProvider: AgentProvider {
                 }
             }
 
-            // 4. User message or tool response -> model is currently processing it.
+            // 5. User message or tool response -> model is currently processing it.
             if role == "user" || role == "tool" || type == "user" || type == "tool_result" || type == "tool_response" || type == "function_response" {
-                if age < 90 {
+                if age < 30 {
                     let label = (role == "tool" || type.contains("tool") || type.contains("function"))
                         ? "處理工具結果中"
                         : "思考回覆中"
@@ -253,16 +292,17 @@ public struct AgyAgentProvider: AgentProvider {
                 }
             }
 
-            // 5. Final assistant/model turn output.
+            // 6. Final assistant/model turn output.
             if role == "model" || role == "assistant" || type == "assistant" || type == "model" || type == "response" {
-                if age < 4 {
+                let explicitlyEnded = finishReason == "stop" || finishReason == "end_turn" || finishReason == "max_tokens"
+                if !explicitlyEnded && age < 2.5 {
                     return AgentStatusSnapshot(
                         state: .working,
                         detail: "輸出回應中（\(ageText)）",
                         source: "agy-log",
                         lastActivity: mtime
                     )
-                } else if age < 120 {
+                } else if age < Self.waitingAfterTurnSeconds {
                     return AgentStatusSnapshot(
                         state: .waiting,
                         detail: "等待下一步指示（\(ageText)）",
@@ -281,9 +321,9 @@ public struct AgyAgentProvider: AgentProvider {
         }
 
         // Fallback based on file mtime (also handles plain-text log formats).
-        if age < 6 {
+        if age < 4 {
             return AgentStatusSnapshot(state: .working, detail: "紀錄更新中（\(ageText)）", source: "agy-mtime", lastActivity: mtime)
-        } else if age < 120 {
+        } else if age < Self.waitingAfterTurnSeconds {
             return AgentStatusSnapshot(state: .waiting, detail: "等待輸入（\(ageText)）", source: "agy-mtime", lastActivity: mtime)
         } else {
             return AgentStatusSnapshot(state: .idle, detail: "已閒置（\(ageText)）", source: "agy-mtime", lastActivity: mtime)
@@ -299,12 +339,32 @@ public struct AgyAgentProvider: AgentProvider {
         return ""
     }
 
-    private static func hasToolCall(in json: [String: Any], lowerLine: String) -> Bool {
-        if json["tool_calls"] != nil || json["function_call"] != nil || json["tool_use"] != nil {
+    private static func hasStructuredToolCall(in json: [String: Any]) -> Bool {
+        if let calls = json["tool_calls"] as? [Any], !calls.isEmpty {
             return true
         }
-        return lowerLine.contains("\"tool_call\"")
-            || lowerLine.contains("\"tool_use\"")
-            || lowerLine.contains("\"function_call\"")
+        if json["function_call"] is [String: Any] || json["tool_use"] is [String: Any] {
+            return true
+        }
+        if let parts = json["parts"] as? [[String: Any]] {
+            for part in parts {
+                if part["functionCall"] != nil || part["function_call"] != nil {
+                    return true
+                }
+                if let partType = (part["type"] as? String)?.lowercased(),
+                   partType == "tool_use" || partType == "tool_call" || partType == "function_call" {
+                    return true
+                }
+            }
+        }
+        if let content = json["content"] as? [[String: Any]] {
+            for block in content {
+                if let blockType = (block["type"] as? String)?.lowercased(),
+                   blockType == "tool_use" || blockType == "tool_call" || blockType == "function_call" {
+                    return true
+                }
+            }
+        }
+        return false
     }
 }
