@@ -1,0 +1,127 @@
+import AppKit
+import Combine
+import AgentPetCore
+
+/// Controls the macOS Menu Bar icon and menu actions (show/hide, demo mode, reset position, quit).
+@MainActor
+final class StatusBarController: NSObject {
+    private let statusItem: NSStatusItem
+    private let monitor: AgentMonitor
+    private let panelController: FloatingPanelController
+    private var cancellables: Set<AnyCancellable> = []
+
+    private let summaryItem = NSMenuItem(title: "掃描中...", action: nil, keyEquivalent: "")
+    private let toggleVisibilityItem = NSMenuItem(title: "隱藏浮動視窗", action: #selector(toggleVisibility), keyEquivalent: "")
+    private let autoHideItem = NSMenuItem(title: "無 Agent 時自動隱藏", action: #selector(toggleAutoHide), keyEquivalent: "")
+    private let demoModeItem = NSMenuItem(title: "模擬預覽模式 (Demo)", action: #selector(toggleDemoMode), keyEquivalent: "")
+    private let resetPosItem = NSMenuItem(title: "重置視窗位置", action: #selector(resetPosition), keyEquivalent: "")
+    private let openSpritesItem = NSMenuItem(title: "開啟自訂 Sprite 資料夾", action: #selector(openSpritesFolder), keyEquivalent: "")
+    private let quitItem = NSMenuItem(title: "結束 AgentPet", action: #selector(quitApp), keyEquivalent: "q")
+
+    init(monitor: AgentMonitor, panelController: FloatingPanelController) {
+        self.monitor = monitor
+        self.panelController = panelController
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        super.init()
+
+        setupButton()
+        setupMenu()
+
+        panelController.onVisibilityChanged = { [weak self] isVisible in
+            self?.toggleVisibilityItem.title = isVisible ? "隱藏浮動視窗" : "顯示浮動視窗"
+        }
+
+        monitor.$agents
+            .receive(on: RunLoop.main)
+            .sink { [weak self] agents in
+                self?.updateStatusDisplay(agents: agents)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func setupButton() {
+        guard let button = statusItem.button else { return }
+        if let icon = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "AgentPet") {
+            icon.isTemplate = true
+            button.image = icon
+            button.imagePosition = .imageLeading
+        } else {
+            button.title = "Pet"
+        }
+        button.toolTip = "AgentPet — AI Agent 桌面小夥伴"
+    }
+
+    private func setupMenu() {
+        let menu = NSMenu()
+
+        summaryItem.isEnabled = false
+        menu.addItem(summaryItem)
+        menu.addItem(.separator())
+
+        for item in [toggleVisibilityItem, autoHideItem, demoModeItem, resetPosItem, openSpritesItem, quitItem] {
+            item.target = self
+        }
+
+        menu.addItem(toggleVisibilityItem)
+        menu.addItem(autoHideItem)
+        menu.addItem(demoModeItem)
+        menu.addItem(resetPosItem)
+        menu.addItem(.separator())
+        menu.addItem(openSpritesItem)
+        menu.addItem(.separator())
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    private func updateStatusDisplay(agents: [AgentInstance]) {
+        if let button = statusItem.button {
+            button.title = agents.isEmpty ? "" : " \(agents.count)"
+        }
+
+        if agents.isEmpty {
+            summaryItem.title = "目前無執行中的 AI Agent"
+        } else {
+            let working = agents.filter { $0.state == .working }.count
+            let waiting = agents.filter { $0.state == .waiting }.count
+            let idle = agents.filter { $0.state == .idle }.count
+            let prefix = monitor.demoModeEnabled ? "[Demo] " : ""
+            summaryItem.title = "\(prefix)共 \(agents.count) 個（⚡\(working) ❓\(waiting) 💤\(idle)）"
+        }
+
+        demoModeItem.state = monitor.demoModeEnabled ? .on : .off
+        autoHideItem.state = panelController.autoHideWhenEmpty ? .on : .off
+    }
+
+    @objc private func toggleVisibility() {
+        panelController.toggleVisibility()
+    }
+
+    @objc private func toggleAutoHide() {
+        panelController.autoHideWhenEmpty.toggle()
+        autoHideItem.state = panelController.autoHideWhenEmpty ? .on : .off
+    }
+
+    @objc private func toggleDemoMode() {
+        monitor.demoModeEnabled.toggle()
+        demoModeItem.state = monitor.demoModeEnabled ? .on : .off
+        if monitor.demoModeEnabled {
+            panelController.show()
+        }
+    }
+
+    @objc private func resetPosition() {
+        panelController.show()
+        panelController.resetPosition()
+    }
+
+    @objc private func openSpritesFolder() {
+        let folder = CustomSpriteLoader.defaultSpritesDirectory
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(folder)
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+}

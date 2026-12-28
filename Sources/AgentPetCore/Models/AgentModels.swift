@@ -1,0 +1,226 @@
+import Foundation
+
+/// High-level lifecycle status of a running AI CLI agent.
+public enum AgentState: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case working
+    case waiting
+    case idle
+
+    public var displayName: String {
+        switch self {
+        case .working: return "運作中 (Working)"
+        case .waiting: return "等待中 (Waiting)"
+        case .idle: return "閒置中 (Idle)"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .working: return "Working"
+        case .waiting: return "Waiting"
+        case .idle: return "Idle"
+        }
+    }
+}
+
+/// RGB color representation without depending on AppKit/SwiftUI inside AgentPetCore.
+public struct RGBColor: Equatable, Hashable, Sendable, Codable {
+    public let r: Double
+    public let g: Double
+    public let b: Double
+
+    public init(r: Double, g: Double, b: Double) {
+        self.r = r
+        self.g = g
+        self.b = b
+    }
+
+    public init(hex: UInt32) {
+        self.r = Double((hex >> 16) & 0xFF) / 255.0
+        self.g = Double((hex >> 8) & 0xFF) / 255.0
+        self.b = Double(hex & 0xFF) / 255.0
+    }
+}
+
+/// Visual theme and character style for a specific CLI agent type.
+public struct AgentTheme: Equatable, Hashable, Sendable {
+    public enum AccessoryStyle: String, Equatable, Hashable, Sendable {
+        case sprout      // Cute pixel sprout / spark (Claude)
+        case halo        // Floating antigravity halo dot (agy)
+        case antenna     // Classic robot antenna (extensible default)
+    }
+
+    public let bodyPrimary: RGBColor
+    public let bodyHighlight: RGBColor
+    public let bodyShadow: RGBColor
+    public let bellyColor: RGBColor
+    public let cheekColor: RGBColor
+    public let accentColor: RGBColor
+    public let outlineColor: RGBColor
+    public let accessory: AccessoryStyle
+
+    public init(
+        bodyPrimary: RGBColor,
+        bodyHighlight: RGBColor,
+        bodyShadow: RGBColor,
+        bellyColor: RGBColor,
+        cheekColor: RGBColor,
+        accentColor: RGBColor,
+        outlineColor: RGBColor = RGBColor(hex: 0x26202C),
+        accessory: AccessoryStyle
+    ) {
+        self.bodyPrimary = bodyPrimary
+        self.bodyHighlight = bodyHighlight
+        self.bodyShadow = bodyShadow
+        self.bellyColor = bellyColor
+        self.cheekColor = cheekColor
+        self.accentColor = accentColor
+        self.outlineColor = outlineColor
+        self.accessory = accessory
+    }
+
+    /// Warm terracotta coral palette for Claude Code.
+    public static let claude = AgentTheme(
+        bodyPrimary: RGBColor(hex: 0xD97757),
+        bodyHighlight: RGBColor(hex: 0xF0A084),
+        bodyShadow: RGBColor(hex: 0xA84E32),
+        bellyColor: RGBColor(hex: 0xFBE5D8),
+        cheekColor: RGBColor(hex: 0xFF8C94),
+        accentColor: RGBColor(hex: 0xFFD166),
+        accessory: .sprout
+    )
+
+    /// Cosmic indigo & cyan palette for Antigravity CLI (agy).
+    public static let agy = AgentTheme(
+        bodyPrimary: RGBColor(hex: 0x5A78F6),
+        bodyHighlight: RGBColor(hex: 0x8BA8FF),
+        bodyShadow: RGBColor(hex: 0x3549A8),
+        bellyColor: RGBColor(hex: 0xDCEBFF),
+        cheekColor: RGBColor(hex: 0x73F2FF),
+        accentColor: RGBColor(hex: 0x5CE1E6),
+        accessory: .halo
+    )
+
+    /// Mint green default palette for custom future CLI providers.
+    public static let generic = AgentTheme(
+        bodyPrimary: RGBColor(hex: 0x4ECDC4),
+        bodyHighlight: RGBColor(hex: 0x82E6DF),
+        bodyShadow: RGBColor(hex: 0x2F968F),
+        bellyColor: RGBColor(hex: 0xE2FAF8),
+        cheekColor: RGBColor(hex: 0xFF9AA2),
+        accentColor: RGBColor(hex: 0xFFE66D),
+        accessory: .antenna
+    )
+}
+
+/// Raw process entry parsed from `ps -axo pid,comm,args`.
+public struct ProcessEntry: Equatable, Hashable, Sendable {
+    public let pid: Int32
+    public let comm: String
+    public let args: String
+
+    public init(pid: Int32, comm: String, args: String) {
+        self.pid = pid
+        self.comm = comm
+        self.args = args
+    }
+
+    /// Lowercased executable basename extracted from `comm`.
+    public var commBasename: String {
+        URL(fileURLWithPath: comm).lastPathComponent.lowercased()
+    }
+
+    /// Whitespace-separated arguments (best-effort; handles typical CLI invocations).
+    public var argTokens: [String] {
+        args.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    }
+}
+
+/// Result returned by a provider's read-only log status inspection.
+public struct AgentStatusSnapshot: Equatable, Hashable, Sendable {
+    public let state: AgentState
+    public let detail: String
+    public let source: String
+    public let lastActivity: Date?
+
+    public init(
+        state: AgentState,
+        detail: String,
+        source: String = "log",
+        lastActivity: Date? = nil
+    ) {
+        self.state = state
+        self.detail = detail
+        self.source = source
+        self.lastActivity = lastActivity
+    }
+}
+
+/// Live UI model representing a single detected AI CLI agent process.
+public struct AgentInstance: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { "\(providerId)-\(pid)" }
+
+    public let pid: Int32
+    public let providerId: String
+    public let cliDisplayName: String
+    public let theme: AgentTheme
+    public let cwd: String?
+    public let projectLabel: String
+    public let state: AgentState
+    public let statusDetail: String
+    public let statusSource: String
+    public let lastActivity: Date?
+    public let isDemo: Bool
+
+    public init(
+        pid: Int32,
+        providerId: String,
+        cliDisplayName: String,
+        theme: AgentTheme,
+        cwd: String?,
+        projectLabel: String,
+        state: AgentState,
+        statusDetail: String,
+        statusSource: String,
+        lastActivity: Date?,
+        isDemo: Bool = false
+    ) {
+        self.pid = pid
+        self.providerId = providerId
+        self.cliDisplayName = cliDisplayName
+        self.theme = theme
+        self.cwd = cwd
+        self.projectLabel = projectLabel
+        self.state = state
+        self.statusDetail = statusDetail
+        self.statusSource = statusSource
+        self.lastActivity = lastActivity
+        self.isDemo = isDemo
+    }
+}
+
+/// Incoming real-time hook notification payload (via Unix socket or localhost HTTP).
+public struct HookEvent: Codable, Equatable, Sendable {
+    public let pid: Int32?
+    public let providerId: String?
+    public let cwd: String?
+    public let state: AgentState
+    public let detail: String?
+    public let ttlSeconds: TimeInterval?
+
+    public init(
+        pid: Int32? = nil,
+        providerId: String? = nil,
+        cwd: String? = nil,
+        state: AgentState,
+        detail: String? = nil,
+        ttlSeconds: TimeInterval? = nil
+    ) {
+        self.pid = pid
+        self.providerId = providerId
+        self.cwd = cwd
+        self.state = state
+        self.detail = detail
+        self.ttlSeconds = ttlSeconds
+    }
+}
