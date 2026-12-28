@@ -71,7 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = "結束 AgentPet 會一併關閉它們，確定要結束嗎？"
         alert.addButton(withTitle: "結束並關閉")
         alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .cancel
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
