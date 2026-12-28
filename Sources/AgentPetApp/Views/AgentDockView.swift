@@ -7,7 +7,8 @@ struct AgentDockView: View {
     @ObservedObject var monitor: AgentMonitor
     let onHoverAgent: (AgentInstance?, NSRect?) -> Void
     let onEndHoverAgent: (String) -> Void
-    let onClickAgent: (AgentInstance) -> Void
+    let onOpenChat: (AgentInstance, NSRect) -> Void
+    let onFocusHost: (AgentInstance) -> Void
     let onFocusInZed: (AgentInstance) -> Void
     let onRerollAgent: (AgentInstance) -> Void
     let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
@@ -32,7 +33,8 @@ struct AgentDockView: View {
                             onHoverExit: { id in
                                 onEndHoverAgent(id)
                             },
-                            onClick: onClickAgent,
+                            onOpenChat: onOpenChat,
+                            onFocusHost: onFocusHost,
                             onFocusInZed: onFocusInZed,
                             onRerollAvatar: onRerollAgent,
                             onSelectAvatar: onSelectAvatar,

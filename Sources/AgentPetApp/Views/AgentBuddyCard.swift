@@ -24,13 +24,14 @@ private final class ActionMenuItem: NSMenuItem {
     }
 }
 
-/// Renders a single Minecraft/Anime-face agent buddy with project folder label, click-to-focus,
+/// Renders a single Minecraft/Anime-face agent buddy with project folder label, left-click mini chat,
 /// drag-to-move, hover details, and right-click quick actions.
 struct AgentBuddyCard: View {
     let agent: AgentInstance
     let onHoverEnter: (AgentInstance, NSRect) -> Void
     let onHoverExit: (String) -> Void
-    let onClick: (AgentInstance) -> Void
+    let onOpenChat: (AgentInstance, NSRect) -> Void
+    let onFocusHost: (AgentInstance) -> Void
     let onFocusInZed: (AgentInstance) -> Void
     let onRerollAvatar: (AgentInstance) -> Void
     let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
@@ -96,9 +97,9 @@ struct AgentBuddyCard: View {
                     isHovered = false
                     onHoverExit(agent.id)
                 },
-                onClick: {
+                onClick: { screenRect in
                     triggerClickPulse()
-                    onClick(agent)
+                    onOpenChat(agent, screenRect)
                 },
                 onDragStart: {
                     isHovered = false
@@ -127,7 +128,7 @@ struct AgentBuddyCard: View {
         menu.autoenablesItems = false
 
         menu.addItem(ActionMenuItem(title: "聚焦所屬視窗 (Terminal / Zed)") {
-            onClick(agent)
+            onFocusHost(agent)
         })
         menu.addItem(ActionMenuItem(title: "在 Zed 開啟 / 聚焦此專案") {
             onFocusInZed(agent)

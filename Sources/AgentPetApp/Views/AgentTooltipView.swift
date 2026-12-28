@@ -80,7 +80,7 @@ struct AgentTooltipView: View {
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundColor(.white.opacity(0.48))
                 Spacer(minLength: 4)
-                Text("點擊聚焦 · 右鍵選單")
+                Text("點擊對話 · 右鍵選單")
                     .font(.system(size: 9.5))
                     .foregroundColor(agent.theme.accentColor.swiftUIColor.opacity(0.85))
             }

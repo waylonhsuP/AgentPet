@@ -12,7 +12,7 @@
   - **Antigravity CLI (`agy`)**：讀取 `~/.gemini/antigravity-cli/brain/` 下最新的 transcript log 與檔案 `mtime`。
 - **預留即時 Hook 介面**：內建本機 Unix Domain Socket（`/tmp/agentpet.sock`）與 `127.0.0.1:17890` HTTP API。
 - **Minecraft 風格隨機人臉（10×5 = 50 種）＋ 12 位經典動漫角色**：以經典 8×8 pixel 頭像繪製 50 種 Minecraft 隨機臉孔與 **12 位動漫角色**（五條悟、魯夫、炭治郎、禰豆子、鳴人、初音未來、芙莉蓮、安妮亞、孫悟空、皮卡丘、喬巴、波奇塔 — 悟空在 `working` 時還會變身超級賽亞人、五條悟會閃耀六眼！）。可從 Menu Bar「角色風格」切換混合 / 純動漫 / 純 Minecraft，也可對角色按右鍵直接「指定動漫角色」或關閉該進程。
-- **點擊臉孔快速聚焦視窗**：左鍵點擊任一角色，會透過進程樹（`ppid`，含 `tmux` 支援）自動聚焦到該 Agent 所在的 **Terminal**（Ghostty / iTerm2 / Terminal / Warp / WezTerm / Alacritty / Kitty）或 **Zed 編輯器** 對應專案視窗；右鍵選單提供聚焦 Zed、指定動漫角色、隨機換臉與直接關閉進程（`SIGTERM` / `SIGKILL`）。
+- **浮動迷你對話視窗（即時預覽＋`--resume` 續聊＋一鍵跳轉）**：左鍵點擊任一角色臉孔即可開啟浮動迷你對話框，即時顯示該 Agent 最近對話與工具呼叫紀錄，並可在下方直接輸入訊息（一律透過背景 CLI `--resume` 續聊，不需切畫面、不需輔助使用權限）；視窗右上角附「跳轉」與 Zed 按鈕可一鍵切回對應 Terminal / Zed 視窗，按 `Esc` 或再點一次臉孔即可收合。右鍵選單同樣保留聚焦視窗、開啟 Zed、指定動漫角色、隨機換臉與直接關閉進程（`SIGTERM` / `SIGKILL`）。
 
 ---
 

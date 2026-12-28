@@ -1,0 +1,410 @@
+import AppKit
+import SwiftUI
+import AgentPetCore
+
+/// Floating mini conversation drawer showing live read-only transcript messages
+/// and allowing headless `--resume` follow-up prompts without switching windows.
+struct AgentChatView: View {
+    @ObservedObject var store: AgentChatSessionStore
+    let onFocusHost: (AgentInstance) -> Void
+    let onFocusInZed: (AgentInstance) -> Void
+    let onClose: () -> Void
+
+    @State private var draftText: String = ""
+    @FocusState private var isInputFocused: Bool
+
+    private var statusColor: Color {
+        switch store.agent.state {
+        case .working: return Color(red: 0.28, green: 0.88, blue: 0.54)
+        case .waiting: return Color(red: 1.0, green: 0.78, blue: 0.22)
+        case .idle: return Color(red: 0.62, green: 0.70, blue: 0.84)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            Divider().background(Color.white.opacity(0.12))
+            messageList
+            if let error = store.errorMessage {
+                errorBanner(error)
+            }
+            Divider().background(Color.white.opacity(0.12))
+            composerBar
+        }
+        .frame(width: 360, height: 420)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(red: 0.09, green: 0.10, blue: 0.14).opacity(0.95))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(store.agent.theme.accentColor.swiftUIColor.opacity(0.42), lineWidth: 1)
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onAppear {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                isInputFocused = true
+            }
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            AgentCharacterView(agent: store.agent)
+                .scaleEffect(0.54)
+                .frame(width: 34, height: 34)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(store.agent.projectLabel)
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 6, height: 6)
+                }
+
+                HStack(spacing: 5) {
+                    Text(store.agent.cliDisplayName)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(store.agent.theme.accentColor.swiftUIColor)
+
+                    Text("· PID \(store.agent.pid)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.55))
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            // Jump to owning Terminal / Zed window
+            Button(action: { onFocusHost(store.agent) }) {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.up.forward.app.fill")
+                        .font(.system(size: 10.5))
+                    Text("跳轉")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(.white.opacity(0.92))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule()
+                        .fill(Color.white.opacity(0.12))
+                        .overlay(
+                            Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .help("跳轉至所屬 Terminal / Zed 視窗")
+
+            // Quick open in Zed button
+            Button(action: { onFocusInZed(store.agent) }) {
+                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.75))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .help("在 Zed 編輯器開啟 / 聚焦此專案")
+
+            // Close drawer button
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white.opacity(0.72))
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .help("關閉對話視窗 (Esc)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.white.opacity(0.03))
+    }
+
+    // MARK: - Message List
+
+    private var messageList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if store.messages.isEmpty && store.pendingUserPrompt == nil {
+                        VStack(spacing: 6) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: 22))
+                                .foregroundColor(.white.opacity(0.28))
+                            Text("尚無對話紀錄")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.60))
+                            Text("可直接於下方輸入訊息，透過 `--resume` 開始續聊。")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.white.opacity(0.42))
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 52)
+                    } else {
+                        ForEach(store.messages) { msg in
+                            ChatBubbleRow(message: msg, accent: store.agent.theme.bodyPrimary.swiftUIColor)
+                                .id(msg.id)
+                        }
+                    }
+
+                    if let pending = store.pendingUserPrompt {
+                        ChatBubbleRow(
+                            message: ChatMessage(id: "pending-user", role: .user, text: pending),
+                            accent: store.agent.theme.bodyPrimary.swiftUIColor
+                        )
+                        .id("pending-user")
+                    }
+
+                    if store.isSending {
+                        StreamingReplyBubble(
+                            text: store.streamingReply,
+                            accent: store.agent.theme.accentColor.swiftUIColor
+                        )
+                        .id("streaming-reply")
+                    }
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id("chat-bottom-anchor")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            }
+            .onChange(of: store.messages.count) { _ in
+                withAnimation(.easeOut(duration: 0.18)) {
+                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                }
+            }
+            .onChange(of: store.streamingReply) { _ in
+                proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+            }
+            .onChange(of: store.isSending) { _ in
+                withAnimation(.easeOut(duration: 0.18)) {
+                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                }
+            }
+            .onAppear {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                }
+            }
+        }
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10.5))
+                .foregroundColor(Color(red: 1.0, green: 0.48, blue: 0.42))
+            Text(message)
+                .font(.system(size: 10.5))
+                .foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.75))
+                .lineLimit(2)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(red: 0.45, green: 0.12, blue: 0.12).opacity(0.6))
+    }
+
+    // MARK: - Composer Bar
+
+    private var composerBar: some View {
+        VStack(spacing: 5) {
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("輸入訊息（Enter 送出 --resume）...", text: $draftText, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundColor(.white)
+                    .lineLimit(1...4)
+                    .focused($isInputFocused)
+                    .onSubmit {
+                        submitDraft()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(
+                                        isInputFocused
+                                            ? store.agent.theme.accentColor.swiftUIColor.opacity(0.75)
+                                            : Color.white.opacity(0.14),
+                                        lineWidth: 1
+                                    )
+                            )
+                    )
+
+                if store.isSending {
+                    Button(action: { store.cancelSending() }) {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundColor(Color(red: 1.0, green: 0.42, blue: 0.40))
+                    }
+                    .buttonStyle(.plain)
+                    .help("停止目前回覆")
+                } else {
+                    Button(action: submitDraft) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundColor(
+                                draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? Color.white.opacity(0.25)
+                                    : store.agent.theme.accentColor.swiftUIColor
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("透過 --resume 送出")
+                }
+            }
+
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 8.5))
+                if let sid = store.sessionId, !sid.isEmpty {
+                    let shortSid = sid.count > 12 ? String(sid.prefix(12)) + "…" : sid
+                    Text("--resume \(shortSid)")
+                } else {
+                    Text("--continue（尚未偵測到 session ID）")
+                }
+                Spacer()
+                Text(store.agent.statusDetail)
+                    .lineLimit(1)
+            }
+            .font(.system(size: 9.5, design: .monospaced))
+            .foregroundColor(.white.opacity(0.45))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.white.opacity(0.02))
+    }
+
+    private func submitDraft() {
+        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !store.isSending else { return }
+        draftText = ""
+        store.sendMessage(text)
+    }
+}
+
+private struct ChatBubbleRow: View {
+    let message: ChatMessage
+    let accent: Color
+
+    var body: some View {
+        switch message.role {
+        case .user:
+            HStack {
+                Spacer(minLength: 44)
+                Text(message.text)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(accent.opacity(0.78))
+                    )
+            }
+
+        case .assistant:
+            HStack {
+                Text(message.text)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white.opacity(0.93))
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color.white.opacity(0.09))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.7)
+                            )
+                    )
+                Spacer(minLength: 28)
+            }
+
+        case .tool:
+            HStack(spacing: 5) {
+                Image(systemName: "wrench.and.screwdriver.fill")
+                    .font(.system(size: 9))
+                    .foregroundColor(.white.opacity(0.55))
+                Text(message.text)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.68))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                Capsule()
+                    .fill(Color.white.opacity(0.06))
+            )
+
+        case .system:
+            Text(message.text)
+                .font(.system(size: 10))
+                .foregroundColor(.white.opacity(0.50))
+                .frame(maxWidth: .infinity, alignment: .center)
+        }
+    }
+}
+
+private struct StreamingReplyBubble: View {
+    let text: String
+    let accent: Color
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                    Text("透過 --resume 回覆中...")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(accent)
+                }
+
+                if !text.isEmpty {
+                    Text(text)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white.opacity(0.92))
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.white.opacity(0.09))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(accent.opacity(0.45), lineWidth: 0.9)
+                    )
+            )
+            Spacer(minLength: 28)
+        }
+    }
+}

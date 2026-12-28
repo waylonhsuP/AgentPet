@@ -74,7 +74,7 @@ public struct ClaudeAgentProvider: AgentProvider {
     }
 
     public func inspectStatus(process: ProcessEntry, cwd: String?, now: Date = Date()) -> AgentStatusSnapshot {
-        guard let latestLog = findLatestProjectLog(for: cwd) else {
+        guard let latestLog = locateLatestProjectLog(for: cwd) else {
             return AgentStatusSnapshot(
                 state: .idle,
                 detail: "找不到專案紀錄（~/.claude/projects）",
@@ -110,7 +110,7 @@ public struct ClaudeAgentProvider: AgentProvider {
         return String(trimmed.unicodeScalars.map { allowed.contains($0) ? Character($0) : Character("-") })
     }
 
-    private func findLatestProjectLog(for cwd: String?) -> URL? {
+    public func locateLatestProjectLog(for cwd: String?) -> URL? {
         let fm = FileManager.default
         guard fm.fileExists(atPath: projectsRootURL.path) else { return nil }
 

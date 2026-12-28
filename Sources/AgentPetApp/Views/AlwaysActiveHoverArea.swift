@@ -1,12 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// Bridges AppKit's `.activeAlways` tracking area, click-to-focus, right-click context menu,
-/// and drag-to-move into SwiftUI without activating the floating panel.
+/// Bridges AppKit's `.activeAlways` tracking area, click-to-chat (with screen anchor rect),
+/// right-click context menu, and drag-to-move into SwiftUI without activating the dock panel.
 struct AlwaysActiveHoverArea: NSViewRepresentable {
     let onHoverEnter: @MainActor (NSRect) -> Void
     let onHoverExit: @MainActor () -> Void
-    let onClick: @MainActor () -> Void
+    let onClick: @MainActor (NSRect) -> Void
     let onDragStart: @MainActor () -> Void
     let onDragEnd: @MainActor () -> Void
     let onRightClick: (@MainActor (NSEvent, NSView) -> Void)?
@@ -14,7 +14,7 @@ struct AlwaysActiveHoverArea: NSViewRepresentable {
     init(
         onHoverEnter: @escaping @MainActor (NSRect) -> Void,
         onHoverExit: @escaping @MainActor () -> Void,
-        onClick: @escaping @MainActor () -> Void = {},
+        onClick: @escaping @MainActor (NSRect) -> Void = { _ in },
         onDragStart: @escaping @MainActor () -> Void = {},
         onDragEnd: @escaping @MainActor () -> Void = {},
         onRightClick: (@MainActor (NSEvent, NSView) -> Void)? = nil
@@ -50,7 +50,7 @@ struct AlwaysActiveHoverArea: NSViewRepresentable {
 final class HoverDragNSView: NSView {
     var onHoverEnter: (@MainActor (NSRect) -> Void)?
     var onHoverExit: (@MainActor () -> Void)?
-    var onClick: (@MainActor () -> Void)?
+    var onClick: (@MainActor (NSRect) -> Void)?
     var onDragStart: (@MainActor () -> Void)?
     var onDragEnd: (@MainActor () -> Void)?
     var onRightClick: (@MainActor (NSEvent, NSView) -> Void)?
@@ -86,12 +86,16 @@ final class HoverDragNSView: NSView {
         trackingArea = area
     }
 
+    private func currentScreenRect() -> NSRect {
+        guard let window else { return .zero }
+        let rectInWindow = convert(bounds, to: nil)
+        return window.convertToScreen(rectInWindow)
+    }
+
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
-        guard let window else { return }
-        let rectInWindow = convert(bounds, to: nil)
-        let screenRect = window.convertToScreen(rectInWindow)
-        onHoverEnter?(screenRect)
+        guard window != nil else { return }
+        onHoverEnter?(currentScreenRect())
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -131,7 +135,7 @@ final class HoverDragNSView: NSView {
             didDrag = false
             onDragEnd?()
         } else {
-            onClick?()
+            onClick?(currentScreenRect())
         }
     }
 

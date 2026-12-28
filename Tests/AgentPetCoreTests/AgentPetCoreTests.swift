@@ -225,4 +225,36 @@ final class AgentPetCoreTests: XCTestCase {
             XCTFail("Expected minecraft avatar in .minecraftOnly mode")
         }
     }
+
+    func testChatTranscriptReaderAndResumeBuilder() {
+        let lines = [
+            #"{"type":"user","sessionId":"sess-abc-123","uuid":"u1","message":{"role":"user","content":"幫我跑測試"}}"#,
+            #"{"type":"assistant","sessionId":"sess-abc-123","uuid":"a1","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"swift test"}},{"type":"text","text":"全部測試通過！"}]}}"#
+        ]
+
+        let parsed = ChatTranscriptReader.parseClaudeTranscript(lines: lines)
+        XCTAssertEqual(parsed.sessionId, "sess-abc-123")
+        XCTAssertEqual(parsed.messages.count, 3)
+        XCTAssertEqual(parsed.messages[0].role, .user)
+        XCTAssertEqual(parsed.messages[0].text, "幫我跑測試")
+        XCTAssertEqual(parsed.messages[1].role, .tool)
+        XCTAssertEqual(parsed.messages[1].text, "Bash: swift test")
+        XCTAssertEqual(parsed.messages[2].role, .assistant)
+        XCTAssertEqual(parsed.messages[2].text, "全部測試通過！")
+
+        let claudeWithSession = AgentResumeCommandBuilder.build(
+            providerId: "claude",
+            sessionId: "sess-abc-123",
+            prompt: "繼續下一步"
+        )
+        XCTAssertEqual(claudeWithSession.executableName, "claude")
+        XCTAssertEqual(claudeWithSession.arguments, ["--resume", "sess-abc-123", "-p", "繼續下一步"])
+
+        let claudeFallback = AgentResumeCommandBuilder.build(
+            providerId: "claude",
+            sessionId: nil,
+            prompt: "你好"
+        )
+        XCTAssertEqual(claudeFallback.arguments, ["--continue", "-p", "你好"])
+    }
 }

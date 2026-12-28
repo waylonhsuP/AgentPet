@@ -34,6 +34,7 @@ final class FloatingPanel: NSPanel {
 final class FloatingPanelController: NSObject, NSWindowDelegate {
     let panel: FloatingPanel
     let tooltipController = TooltipPanelController()
+    let chatController = ChatPanelController()
 
     private let monitor: AgentMonitor
     private let hostingView: NSHostingView<AnyView>
@@ -57,11 +58,16 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         panel.delegate = self
 
+        chatController.onTurnActivity = { [weak monitor] in
+            monitor?.scanOnce()
+        }
+
         let rootView = AgentDockView(
             monitor: monitor,
             onHoverAgent: { [weak self] agent, screenRect in
                 guard let self else { return }
-                if let agent, let screenRect {
+                // Suppress hover tooltip while chat drawer is open for that same agent.
+                if let agent, let screenRect, self.chatController.activeAgentId != agent.id {
                     self.tooltipController.show(agent: agent, anchorRect: screenRect)
                 } else {
                     self.tooltipController.hide(forAgentId: nil)
@@ -70,7 +76,11 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             onEndHoverAgent: { [weak self] agentId in
                 self?.tooltipController.hide(forAgentId: agentId)
             },
-            onClickAgent: { [weak self] agent in
+            onOpenChat: { [weak self] agent, screenRect in
+                self?.tooltipController.hide(forAgentId: nil)
+                self?.chatController.toggle(for: agent, anchorRect: screenRect)
+            },
+            onFocusHost: { [weak self] agent in
                 self?.tooltipController.hide(forAgentId: nil)
                 WindowFocusService.focus(agent: agent)
             },
@@ -86,6 +96,9 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             },
             onTerminateAgent: { [weak self] agent, force in
                 self?.tooltipController.hide(forAgentId: nil)
+                if self?.chatController.activeAgentId == agent.id {
+                    self?.chatController.close()
+                }
                 self?.monitor.terminateAgent(agent, force: force)
             },
             onDragEnd: { [weak self] in
@@ -107,6 +120,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             .sink { [weak self] agents in
                 guard let self else { return }
                 self.tooltipController.refreshIfShowing(from: agents)
+                self.chatController.syncAgents(agents)
                 DispatchQueue.main.async {
                     self.resizeToFit(preserveOrigin: true)
                     self.updateVisibility()
@@ -123,6 +137,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     func hide() {
         isHiddenByUser = true
         tooltipController.hide(forAgentId: nil)
+        chatController.close()
         panel.orderOut(nil)
         onVisibilityChanged?(false)
     }

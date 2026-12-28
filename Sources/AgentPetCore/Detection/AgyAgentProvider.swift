@@ -73,7 +73,7 @@ public struct AgyAgentProvider: AgentProvider {
     }
 
     public func inspectStatus(process: ProcessEntry, cwd: String?, now: Date = Date()) -> AgentStatusSnapshot {
-        guard let latestTranscript = findLatestTranscript(matchingCwd: cwd) else {
+        guard let latestTranscript = locateLatestTranscript(for: cwd) else {
             return AgentStatusSnapshot(
                 state: .idle,
                 detail: "找不到紀錄（~/.gemini/antigravity-cli/brain）",
@@ -96,7 +96,7 @@ public struct AgyAgentProvider: AgentProvider {
 
     // MARK: - Brain Transcript Discovery
 
-    private func findLatestTranscript(matchingCwd cwd: String?) -> URL? {
+    public func locateLatestTranscript(for cwd: String?) -> URL? {
         let fm = FileManager.default
         guard fm.fileExists(atPath: brainRootURL.path) else { return nil }
 
