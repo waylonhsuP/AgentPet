@@ -201,6 +201,30 @@ public final class AgentMonitor: ObservableObject {
         refreshDisplayList()
     }
 
+    /// Sends SIGTERM (or SIGKILL when `force` is true) to terminate a live agent process
+    /// and quickly rescans so the character disappears immediately.
+    @discardableResult
+    public func terminateAgent(_ agent: AgentInstance, force: Bool = false) -> Bool {
+        guard !agent.isDemo else { return false }
+        let pid = agent.pid
+        guard pid > 1, pid != ProcessInfo.processInfo.processIdentifier else {
+            return false
+        }
+
+        let sig: Int32 = force ? SIGKILL : SIGTERM
+        let result = Darwin.kill(pid, sig)
+        guard result == 0 else { return false }
+
+        // Trigger quick rescans so the closed agent disappears almost immediately.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            self?.scanOnce()
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            self?.scanOnce()
+        }
+        return true
+    }
+
     private func refreshDisplayList(now: Date = Date()) {
         hookOverrides.removeAll { $0.expiresAt <= now }
 

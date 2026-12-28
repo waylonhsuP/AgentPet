@@ -10,6 +10,7 @@ struct AgentDockView: View {
     let onClickAgent: (AgentInstance) -> Void
     let onFocusInZed: (AgentInstance) -> Void
     let onRerollAgent: (AgentInstance) -> Void
+    let onTerminateAgent: (AgentInstance, Bool) -> Void
     let onDragEnd: () -> Void
 
     var body: some View {
@@ -33,6 +34,7 @@ struct AgentDockView: View {
                             onClick: onClickAgent,
                             onFocusInZed: onFocusInZed,
                             onRerollAvatar: onRerollAgent,
+                            onTerminateAgent: onTerminateAgent,
                             onDragStart: {
                                 onHoverAgent(nil, nil)
                             },

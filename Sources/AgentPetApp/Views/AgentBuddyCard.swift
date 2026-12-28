@@ -32,6 +32,7 @@ struct AgentBuddyCard: View {
     let onClick: (AgentInstance) -> Void
     let onFocusInZed: (AgentInstance) -> Void
     let onRerollAvatar: (AgentInstance) -> Void
+    let onTerminateAgent: (AgentInstance, Bool) -> Void
     let onDragStart: () -> Void
     let onDragEnd: () -> Void
 
@@ -121,6 +122,7 @@ struct AgentBuddyCard: View {
     @MainActor
     private func showContextMenu(event: NSEvent, in view: NSView) {
         let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.addItem(ActionMenuItem(title: "聚焦所屬視窗 (Terminal / Zed)") {
             onClick(agent)
         })

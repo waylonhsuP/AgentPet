@@ -81,6 +81,10 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             onRerollAgent: { [weak self] agent in
                 self?.monitor.rerollAvatar(for: agent.id)
             },
+            onTerminateAgent: { [weak self] agent, force in
+                self?.tooltipController.hide(forAgentId: nil)
+                self?.monitor.terminateAgent(agent, force: force)
+            },
             onDragEnd: { [weak self] in
                 guard let self else { return }
                 self.saveOrigin(self.panel.frame.origin)
