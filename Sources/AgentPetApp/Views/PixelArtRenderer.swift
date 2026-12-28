@@ -8,7 +8,7 @@ extension PetColor {
 }
 
 /// Helper wrapping SwiftUI `GraphicsContext` on a crisp 16×16 logical pixel grid.
-private struct PixelCanvas {
+struct PixelCanvas {
     let context: GraphicsContext
     let originX: Double
     let originY: Double
@@ -25,11 +25,11 @@ private struct PixelCanvas {
     }
 }
 
-/// Self-drawn Minecraft-style 8×8 pixel head + CLI-colored collar with 50 randomized
-/// combinations (10 hairstyles × 5 skin tones) and animations for `working` / `waiting` / `idle`.
+/// Self-drawn Minecraft-style 8×8 pixel head supporting 50 randomized Minecraft faces
+/// and 12 iconic anime characters with animations for `working` / `waiting` / `idle`.
 struct PixelBuddyView: View {
     let theme: AgentTheme
-    let avatar: MinecraftAvatar
+    let avatar: PetAvatar
     let state: AgentState
     let seed: Int
 
@@ -48,14 +48,6 @@ struct PixelBuddyView: View {
                 let canvas = PixelCanvas(context: context, originX: originX, originY: originY, cell: cell)
 
                 let outline = Color(red: 0.12, green: 0.11, blue: 0.15)
-                let skin = avatar.skinTone.palette
-                let skinBase = skin.base.swiftUIColor
-                let skinHi = skin.highlight.swiftUIColor
-                let skinShade = skin.shade.swiftUIColor
-                let skinNose = skin.nose.swiftUIColor
-                let skinMouth = skin.mouth.swiftUIColor
-                let skinCheek = skin.cheek.swiftUIColor
-                let irisColor = skin.iris.swiftUIColor
 
                 // Vertical animation offset in logical pixels
                 let bodyDY: Int
@@ -71,66 +63,36 @@ struct PixelBuddyView: View {
                 // 1. Soft ground shadow
                 canvas.px(3, 15, 10, 1, color: Color.black.opacity(0.26))
 
-                // 2. Cute Minecraft shoulders/shirt colored by CLI theme (Claude coral vs agy indigo)
-                let shirtY = min(13, 13 + max(0, bodyDY))
-                canvas.px(3, shirtY, 10, 2, color: outline)
-                canvas.px(4, shirtY, 8, 2, color: theme.bodyPrimary.swiftUIColor)
-                canvas.px(4, shirtY, 2, 1, color: theme.bodyHighlight.swiftUIColor)
-                canvas.px(10, shirtY + 1, 2, 1, color: theme.bodyShadow.swiftUIColor)
-                // Classic Steve V-neck collar pixel
-                canvas.px(7, shirtY, 2, 1, color: skinShade)
+                // 2. Render either an iconic anime character or a randomized 10×5 Minecraft head
+                let typingHandColor: Color
+                switch avatar {
+                case .anime(let character):
+                    typingHandColor = AnimePixelRenderer.draw(
+                        character: character,
+                        on: canvas,
+                        theme: theme,
+                        state: state,
+                        bodyDY: bodyDY,
+                        tick: tick,
+                        outline: outline
+                    )
 
-                // 3. Minecraft 8×8 head block (head local coords: hx = 0...7, hy = 0...7 -> x = 4 + hx, y = 4 + hy + bodyDY)
-                let headX = 4
-                let headY = 4 + bodyDY
+                case .minecraft(let mcAvatar):
+                    typingHandColor = drawMinecraftFace(
+                        mcAvatar,
+                        on: canvas,
+                        bodyDY: bodyDY,
+                        tick: tick,
+                        outline: outline
+                    )
+                }
 
-                // Crisp 1px Minecraft cube border around the 8×8 head
-                canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
-
-                // Base 8×8 face fill
-                canvas.px(headX, headY, 8, 8, color: skinBase)
-
-                // Authentic Minecraft subtle block-pixel skin shading
-                canvas.px(headX + 1, headY + 2, 2, 1, color: skinHi)
-                canvas.px(headX, headY + 3, 1, 1, color: skinHi)
-                canvas.px(headX, headY + 6, 1, 2, color: skinShade)
-                canvas.px(headX + 7, headY + 6, 1, 2, color: skinShade)
-                canvas.px(headX + 1, headY + 7, 6, 1, color: skinShade)
-
-                // Soft cheeks
-                canvas.px(headX + 1, headY + 5, 1, 1, color: skinCheek.opacity(0.65))
-                canvas.px(headX + 6, headY + 5, 1, 1, color: skinCheek.opacity(0.65))
-
-                // Iconic Minecraft 2-pixel nose + 2-pixel mouth
-                canvas.px(headX + 3, headY + 5, 2, 1, color: skinNose)
-                canvas.px(headX + 3, headY + 6, 2, 1, color: skinMouth)
-
-                // 4. Eyes (classic Minecraft 2×1 eyes with state expressions)
-                drawMinecraftEyes(
-                    on: canvas,
-                    headX: headX,
-                    headY: headY,
-                    iris: irisColor,
-                    outline: outline,
-                    tick: tick
-                )
-
-                // 5. Hair layer (10 distinct Minecraft hairstyles with 3D overlay depth)
-                drawHairstyle(
-                    avatar.hairstyle,
-                    on: canvas,
-                    headX: headX,
-                    headY: headY,
-                    outline: outline,
-                    tick: tick
-                )
-
-                // 6. State-specific props & animated effects
+                // 3. State-specific props & animated effects
                 switch state {
                 case .working:
                     drawGlowingLaptop(
                         on: canvas,
-                        skinHand: skinBase,
+                        skinHand: typingHandColor,
                         tick: tick,
                         t: t,
                         outline: outline
@@ -144,6 +106,72 @@ struct PixelBuddyView: View {
             .offset(x: swayX)
         }
         .frame(width: 64, height: 64)
+    }
+
+    private func drawMinecraftFace(
+        _ mcAvatar: MinecraftAvatar,
+        on canvas: PixelCanvas,
+        bodyDY: Int,
+        tick: Int,
+        outline: Color
+    ) -> Color {
+        let skin = mcAvatar.skinTone.palette
+        let skinBase = skin.base.swiftUIColor
+        let skinHi = skin.highlight.swiftUIColor
+        let skinShade = skin.shade.swiftUIColor
+        let skinNose = skin.nose.swiftUIColor
+        let skinMouth = skin.mouth.swiftUIColor
+        let skinCheek = skin.cheek.swiftUIColor
+        let irisColor = skin.iris.swiftUIColor
+
+        // Cute Minecraft shoulders/shirt colored by CLI theme (Claude coral vs agy indigo)
+        let shirtY = min(13, 13 + max(0, bodyDY))
+        canvas.px(3, shirtY, 10, 2, color: outline)
+        canvas.px(4, shirtY, 8, 2, color: theme.bodyPrimary.swiftUIColor)
+        canvas.px(4, shirtY, 2, 1, color: theme.bodyHighlight.swiftUIColor)
+        canvas.px(10, shirtY + 1, 2, 1, color: theme.bodyShadow.swiftUIColor)
+        canvas.px(7, shirtY, 2, 1, color: skinShade)
+
+        // Minecraft 8×8 head block
+        let headX = 4
+        let headY = 4 + bodyDY
+        canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
+        canvas.px(headX, headY, 8, 8, color: skinBase)
+
+        // Subtle block-pixel skin shading
+        canvas.px(headX + 1, headY + 2, 2, 1, color: skinHi)
+        canvas.px(headX, headY + 3, 1, 1, color: skinHi)
+        canvas.px(headX, headY + 6, 1, 2, color: skinShade)
+        canvas.px(headX + 7, headY + 6, 1, 2, color: skinShade)
+        canvas.px(headX + 1, headY + 7, 6, 1, color: skinShade)
+
+        // Soft cheeks, 2px nose, 2px mouth
+        canvas.px(headX + 1, headY + 5, 1, 1, color: skinCheek.opacity(0.65))
+        canvas.px(headX + 6, headY + 5, 1, 1, color: skinCheek.opacity(0.65))
+        canvas.px(headX + 3, headY + 5, 2, 1, color: skinNose)
+        canvas.px(headX + 3, headY + 6, 2, 1, color: skinMouth)
+
+        // Classic Minecraft 2×1 eyes
+        drawMinecraftEyes(
+            on: canvas,
+            headX: headX,
+            headY: headY,
+            iris: irisColor,
+            outline: outline,
+            tick: tick
+        )
+
+        // Hair layer (10 distinct hairstyles)
+        drawHairstyle(
+            mcAvatar.hairstyle,
+            on: canvas,
+            headX: headX,
+            headY: headY,
+            outline: outline,
+            tick: tick
+        )
+
+        return skinBase
     }
 
     // MARK: - Minecraft Eyes

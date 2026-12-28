@@ -7,10 +7,11 @@ import AgentPetCore
 private final class ActionMenuItem: NSMenuItem {
     private let handler: () -> Void
 
-    init(title: String, handler: @escaping () -> Void) {
+    init(title: String, isChecked: Bool = false, handler: @escaping () -> Void) {
         self.handler = handler
         super.init(title: title, action: #selector(invoke), keyEquivalent: "")
         self.target = self
+        self.state = isChecked ? .on : .off
     }
 
     @available(*, unavailable)
@@ -23,7 +24,7 @@ private final class ActionMenuItem: NSMenuItem {
     }
 }
 
-/// Renders a single Minecraft-face agent buddy with project folder label, click-to-focus,
+/// Renders a single Minecraft/Anime-face agent buddy with project folder label, click-to-focus,
 /// drag-to-move, hover details, and right-click quick actions.
 struct AgentBuddyCard: View {
     let agent: AgentInstance
@@ -32,6 +33,7 @@ struct AgentBuddyCard: View {
     let onClick: (AgentInstance) -> Void
     let onFocusInZed: (AgentInstance) -> Void
     let onRerollAvatar: (AgentInstance) -> Void
+    let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
     let onTerminateAgent: (AgentInstance, Bool) -> Void
     let onDragStart: () -> Void
     let onDragEnd: () -> Void
@@ -123,6 +125,7 @@ struct AgentBuddyCard: View {
     private func showContextMenu(event: NSEvent, in view: NSView) {
         let menu = NSMenu()
         menu.autoenablesItems = false
+
         menu.addItem(ActionMenuItem(title: "聚焦所屬視窗 (Terminal / Zed)") {
             onClick(agent)
         })
@@ -130,9 +133,25 @@ struct AgentBuddyCard: View {
             onFocusInZed(agent)
         })
         menu.addItem(.separator())
-        menu.addItem(ActionMenuItem(title: "隨機換一張 Minecraft 臉") {
+
+        menu.addItem(ActionMenuItem(title: "隨機換一張臉") {
             onRerollAvatar(agent)
         })
+
+        // Submenu to hand-pick any of the 12 anime characters
+        let animeParent = NSMenuItem(title: "指定動漫角色", action: nil, keyEquivalent: "")
+        let animeSubmenu = NSMenu()
+        animeSubmenu.autoenablesItems = false
+        for character in AnimeCharacter.allCases {
+            let targetAvatar = PetAvatar.anime(character)
+            let isCurrent = (agent.avatar == targetAvatar)
+            animeSubmenu.addItem(ActionMenuItem(title: character.menuTitle, isChecked: isCurrent) {
+                onSelectAvatar(agent, targetAvatar)
+            })
+        }
+        animeParent.submenu = animeSubmenu
+        menu.addItem(animeParent)
+
         menu.addItem(.separator())
 
         let closeItem = ActionMenuItem(title: "關閉此進程 (PID \(agent.pid))") {

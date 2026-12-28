@@ -11,8 +11,8 @@
   - **Claude Code**：讀取 `~/.claude/projects/<encoded-cwd>/*.jsonl` 尾端事件與檔案 `mtime`。
   - **Antigravity CLI (`agy`)**：讀取 `~/.gemini/antigravity-cli/brain/` 下最新的 transcript log 與檔案 `mtime`。
 - **預留即時 Hook 介面**：內建本機 Unix Domain Socket（`/tmp/agentpet.sock`）與 `127.0.0.1:17890` HTTP API。
-- **Minecraft 風格隨機人臉（10×5 = 50 種造型）**：以經典 8×8 pixel 頭像繪製 10 種髮型 × 5 種膚色，每個啟動的 Agent 會隨機分配不重複造型（Menu Bar 與右鍵皆可隨時「隨機換臉」），領口配色仍區分 Claude / agy，並支援自訂 GIF/PNG 放入 `~/.config/agentpet/sprites/` 自動載入。
-- **點擊臉孔快速聚焦視窗**：左鍵點擊任一角色，會透過進程樹（`ppid`，含 `tmux` 支援）自動聚焦到該 Agent 所在的 **Terminal**（Ghostty / iTerm2 / Terminal / Warp / WezTerm / Alacritty / Kitty）或 **Zed 編輯器** 對應專案視窗；右鍵選單亦可直接指定在 Zed 開啟此專案或單獨換臉。
+- **Minecraft 風格隨機人臉（10×5 = 50 種）＋ 12 位經典動漫角色**：以經典 8×8 pixel 頭像繪製 50 種 Minecraft 隨機臉孔與 **12 位動漫角色**（五條悟、魯夫、炭治郎、禰豆子、鳴人、初音未來、芙莉蓮、安妮亞、孫悟空、皮卡丘、喬巴、波奇塔 — 悟空在 `working` 時還會變身超級賽亞人、五條悟會閃耀六眼！）。可從 Menu Bar「角色風格」切換混合 / 純動漫 / 純 Minecraft，也可對角色按右鍵直接「指定動漫角色」或關閉該進程。
+- **點擊臉孔快速聚焦視窗**：左鍵點擊任一角色，會透過進程樹（`ppid`，含 `tmux` 支援）自動聚焦到該 Agent 所在的 **Terminal**（Ghostty / iTerm2 / Terminal / Warp / WezTerm / Alacritty / Kitty）或 **Zed 編輯器** 對應專案視窗；右鍵選單提供聚焦 Zed、指定動漫角色、隨機換臉與直接關閉進程（`SIGTERM` / `SIGKILL`）。
 
 ---
 

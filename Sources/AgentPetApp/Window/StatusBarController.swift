@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import AgentPetCore
 
-/// Controls the macOS Menu Bar icon and menu actions (show/hide, demo mode, reset position, quit).
+/// Controls the macOS Menu Bar icon and menu actions (show/hide, avatar style, demo mode, reset position, quit).
 @MainActor
 final class StatusBarController: NSObject {
     private let statusItem: NSStatusItem
@@ -14,7 +14,9 @@ final class StatusBarController: NSObject {
     private let toggleVisibilityItem = NSMenuItem(title: "隱藏浮動視窗", action: #selector(toggleVisibility), keyEquivalent: "")
     private let autoHideItem = NSMenuItem(title: "無 Agent 時自動隱藏", action: #selector(toggleAutoHide), keyEquivalent: "")
     private let demoModeItem = NSMenuItem(title: "模擬預覽模式 (Demo)", action: #selector(toggleDemoMode), keyEquivalent: "")
-    private let rerollFacesItem = NSMenuItem(title: "隨機換臉（10×5 造型）", action: #selector(rerollAllFaces), keyEquivalent: "")
+    private let styleMenuItem = NSMenuItem(title: "角色風格", action: nil, keyEquivalent: "")
+    private var styleOptionItems: [(mode: AvatarStyleMode, item: NSMenuItem)] = []
+    private let rerollFacesItem = NSMenuItem(title: "隨機換臉", action: #selector(rerollAllFaces), keyEquivalent: "")
     private let resetPosItem = NSMenuItem(title: "重置視窗位置", action: #selector(resetPosition), keyEquivalent: "")
     private let openSpritesItem = NSMenuItem(title: "開啟自訂 Sprite 資料夾", action: #selector(openSpritesFolder), keyEquivalent: "")
     private let quitItem = NSMenuItem(title: "結束 AgentPet", action: #selector(quitApp), keyEquivalent: "q")
@@ -36,6 +38,13 @@ final class StatusBarController: NSObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] agents in
                 self?.updateStatusDisplay(agents: agents)
+            }
+            .store(in: &cancellables)
+
+        monitor.$avatarStyleMode
+            .receive(on: RunLoop.main)
+            .sink { [weak self] mode in
+                self?.updateStyleCheckmarks(current: mode)
             }
             .store(in: &cancellables)
     }
@@ -63,9 +72,23 @@ final class StatusBarController: NSObject {
             item.target = self
         }
 
+        // Avatar style mode submenu (Mixed / Anime Only / Minecraft 10×5 Only)
+        let styleSubmenu = NSMenu()
+        styleOptionItems = AvatarStyleMode.allCases.map { mode in
+            let item = NSMenuItem(title: mode.displayName, action: #selector(selectStyleMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            styleSubmenu.addItem(item)
+            return (mode: mode, item: item)
+        }
+        styleMenuItem.submenu = styleSubmenu
+        updateStyleCheckmarks(current: monitor.avatarStyleMode)
+
         menu.addItem(toggleVisibilityItem)
         menu.addItem(autoHideItem)
         menu.addItem(demoModeItem)
+        menu.addItem(.separator())
+        menu.addItem(styleMenuItem)
         menu.addItem(rerollFacesItem)
         menu.addItem(resetPosItem)
         menu.addItem(.separator())
@@ -74,6 +97,12 @@ final class StatusBarController: NSObject {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    private func updateStyleCheckmarks(current: AvatarStyleMode) {
+        for entry in styleOptionItems {
+            entry.item.state = (entry.mode == current) ? .on : .off
+        }
     }
 
     private func updateStatusDisplay(agents: [AgentInstance]) {
@@ -110,6 +139,12 @@ final class StatusBarController: NSObject {
         if monitor.demoModeEnabled {
             panelController.show()
         }
+    }
+
+    @objc private func selectStyleMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = AvatarStyleMode(rawValue: raw) else { return }
+        monitor.avatarStyleMode = mode
     }
 
     @objc private func rerollAllFaces() {

@@ -10,6 +10,7 @@ struct AgentDockView: View {
     let onClickAgent: (AgentInstance) -> Void
     let onFocusInZed: (AgentInstance) -> Void
     let onRerollAgent: (AgentInstance) -> Void
+    let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
     let onTerminateAgent: (AgentInstance, Bool) -> Void
     let onDragEnd: () -> Void
 
@@ -34,6 +35,7 @@ struct AgentDockView: View {
                             onClick: onClickAgent,
                             onFocusInZed: onFocusInZed,
                             onRerollAvatar: onRerollAgent,
+                            onSelectAvatar: onSelectAvatar,
                             onTerminateAgent: onTerminateAgent,
                             onDragStart: {
                                 onHoverAgent(nil, nil)
@@ -50,7 +52,7 @@ struct AgentDockView: View {
     }
 }
 
-/// Subtle translucent resting Minecraft face when no Claude/agy CLI is currently running.
+/// Subtle translucent resting pixel buddy when no Claude/agy CLI is currently running.
 private struct EmptyAgentDockView: View {
     let onDragStart: () -> Void
     let onDragEnd: () -> Void
@@ -59,11 +61,11 @@ private struct EmptyAgentDockView: View {
         VStack(spacing: 3) {
             PixelBuddyView(
                 theme: .generic,
-                avatar: MinecraftAvatar(skinTone: .classic, hairstyle: .classicSteve),
+                avatar: .anime(.pochita),
                 state: .idle,
                 seed: 0
             )
-            .opacity(0.6)
+            .opacity(0.62)
 
             Text("待機中")
                 .font(.system(size: 10, weight: .semibold, design: .rounded))

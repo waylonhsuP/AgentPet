@@ -164,7 +164,7 @@ public struct AgentInstance: Identifiable, Equatable, Hashable, Sendable {
     public let providerId: String
     public let cliDisplayName: String
     public let theme: AgentTheme
-    public let avatar: MinecraftAvatar
+    public let avatar: PetAvatar
     public let cwd: String?
     public let projectLabel: String
     public let state: AgentState
@@ -178,7 +178,7 @@ public struct AgentInstance: Identifiable, Equatable, Hashable, Sendable {
         providerId: String,
         cliDisplayName: String,
         theme: AgentTheme,
-        avatar: MinecraftAvatar = MinecraftAvatar(skinTone: .classic, hairstyle: .classicSteve),
+        avatar: PetAvatar = .anime(.gojo),
         cwd: String?,
         projectLabel: String,
         state: AgentState,

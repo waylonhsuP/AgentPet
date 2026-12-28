@@ -200,4 +200,29 @@ final class AgentPetCoreTests: XCTestCase {
         // Detached tmux server -> zsh -> agy resolves via attached tmux client under Ghostty (PID 600)
         XCTAssertEqual(ProcessTreeResolver.findHostAppPid(for: 720, guiAppPids: guiPids, in: table), 600)
     }
+
+    func testAnimeCharacterCatalogAndModes() {
+        XCTAssertEqual(AnimeCharacter.allCases.count, 12)
+
+        // Ensure `.animeOnly` covers all 12 unique anime characters without duplicates.
+        var seenAnime: Set<PetAvatar> = []
+        for _ in 0..<12 {
+            let picked = PetAvatar.random(mode: .animeOnly, avoiding: seenAnime)
+            if case .anime = picked {
+                XCTAssertFalse(seenAnime.contains(picked))
+                seenAnime.insert(picked)
+            } else {
+                XCTFail("Expected anime avatar in .animeOnly mode")
+            }
+        }
+        XCTAssertEqual(seenAnime.count, 12)
+
+        // Ensure `.minecraftOnly` always returns Minecraft avatars.
+        let mcPick = PetAvatar.random(mode: .minecraftOnly)
+        if case .minecraft = mcPick {
+            XCTAssertFalse(mcPick.summaryLabel.isEmpty)
+        } else {
+            XCTFail("Expected minecraft avatar in .minecraftOnly mode")
+        }
+    }
 }

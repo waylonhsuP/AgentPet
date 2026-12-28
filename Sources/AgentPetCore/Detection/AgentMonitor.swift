@@ -11,6 +11,14 @@ public final class AgentMonitor: ObservableObject {
             refreshDisplayList()
         }
     }
+    @Published public var avatarStyleMode: AvatarStyleMode {
+        didSet {
+            UserDefaults.standard.set(avatarStyleMode.rawValue, forKey: Self.avatarStyleModeKey)
+            rerollAllAvatars()
+        }
+    }
+
+    private static let avatarStyleModeKey = "agentpet.avatarStyleMode"
 
     private let registry: AgentRegistry
     private let scanner: ProcessScanner
@@ -29,7 +37,7 @@ public final class AgentMonitor: ObservableObject {
     private var lastMatchedProcesses: [TrackedProcess] = []
     private var liveAgents: [AgentInstance] = []
     private var hookOverrides: [HookOverride] = []
-    private var avatarByAgentId: [String: MinecraftAvatar] = [:]
+    private var avatarByAgentId: [String: PetAvatar] = [:]
 
     private struct HookOverride {
         let event: HookEvent
@@ -47,6 +55,8 @@ public final class AgentMonitor: ObservableObject {
         self.scanner = scanner
         self.cwdResolver = cwdResolver
         self.pollInterval = pollInterval
+        let savedRaw = UserDefaults.standard.string(forKey: Self.avatarStyleModeKey)
+        self.avatarStyleMode = savedRaw.flatMap(AvatarStyleMode.init(rawValue:)) ?? .mixed
     }
 
     public func start() {
@@ -189,14 +199,20 @@ public final class AgentMonitor: ObservableObject {
         return instances
     }
 
-    /// Rerolls a single agent's Minecraft face (new random hairstyle × skin tone).
+    /// Rerolls a single agent's avatar according to the current `avatarStyleMode`.
     public func rerollAvatar(for agentId: String) {
         let existing = Set(avatarByAgentId.values)
-        avatarByAgentId[agentId] = MinecraftAvatar.random(avoiding: existing)
+        avatarByAgentId[agentId] = PetAvatar.random(mode: avatarStyleMode, avoiding: existing)
         refreshDisplayList()
     }
 
-    /// Rerolls all currently visible agents' Minecraft faces.
+    /// Assigns a specific avatar (such as a chosen anime character) to a single agent.
+    public func setAvatar(_ avatar: PetAvatar, for agentId: String) {
+        avatarByAgentId[agentId] = avatar
+        refreshDisplayList()
+    }
+
+    /// Rerolls all currently visible agents' avatars.
     public func rerollAllAvatars() {
         avatarByAgentId.removeAll()
         refreshDisplayList()
@@ -241,17 +257,17 @@ public final class AgentMonitor: ObservableObject {
         }
     }
 
-    private func avatarForAgent(id: String) -> MinecraftAvatar {
+    private func avatarForAgent(id: String) -> PetAvatar {
         if let existing = avatarByAgentId[id] {
             return existing
         }
         let used = Set(avatarByAgentId.values)
-        let picked = MinecraftAvatar.random(avoiding: used)
+        let picked = PetAvatar.random(mode: avatarStyleMode, avoiding: used)
         avatarByAgentId[id] = picked
         return picked
     }
 
-    private func applyOverrides(to agent: AgentInstance, avatar: MinecraftAvatar) -> AgentInstance {
+    private func applyOverrides(to agent: AgentInstance, avatar: PetAvatar) -> AgentInstance {
         guard let matched = hookOverrides.last(where: { item in
             let ev = item.event
             if let pid = ev.pid {
