@@ -1187,4 +1187,79 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertFalse(session.isAlive)
         XCTAssertNil(ManagedPTYManager.shared.session(for: session.pid))
     }
+
+    func testManagedPTYConcurrencyAndInstantExitSafety() {
+        // 1. Exec failure must be reported synchronously via the CLOEXEC error pipe (no silent success).
+        let badExec = ManagedPTYManager.shared.spawn(
+            providerId: "test",
+            executableURL: URL(fileURLWithPath: "/nonexistent/agentpet-binary-xyz"),
+            arguments: [],
+            directoryPath: FileManager.default.temporaryDirectory.path
+        )
+        XCTAssertNil(badExec.session)
+        XCTAssertNotNil(badExec.errorMessage)
+
+        // 2. Instant-exit child must never leave a stale entry in ManagedPTYManager (register-before-startReading).
+        let instant = ManagedPTYManager.shared.spawn(
+            providerId: "test",
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "exit 0"],
+            directoryPath: FileManager.default.temporaryDirectory.path
+        )
+        XCTAssertNil(instant.errorMessage)
+        if let s = instant.session {
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline && (s.isAlive || ManagedPTYManager.shared.session(for: s.pid) != nil) {
+                Thread.sleep(forTimeInterval: 0.03)
+            }
+            XCTAssertFalse(s.isAlive)
+            XCTAssertNil(ManagedPTYManager.shared.session(for: s.pid))
+        }
+
+        // 3. Concurrent spawns + overlapping writes + terminate must stay race-free and leave zero survivors.
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var spawnedPids: [Int32] = []
+        for idx in 0..<4 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                let res = ManagedPTYManager.shared.spawn(
+                    providerId: "test",
+                    executableURL: URL(fileURLWithPath: "/bin/sh"),
+                    arguments: ["-c", "echo RUN_\(idx); sleep 20"],
+                    directoryPath: FileManager.default.temporaryDirectory.path
+                )
+                guard let s = res.session else { return }
+                lock.lock(); spawnedPids.append(s.pid); lock.unlock()
+
+                let ioGroup = DispatchGroup()
+                for _ in 0..<4 {
+                    ioGroup.enter()
+                    DispatchQueue.global().async {
+                        _ = s.writeLiteralText("ping\n")
+                        _ = s.captureVisibleScreen()
+                        ioGroup.leave()
+                    }
+                }
+                ioGroup.enter()
+                DispatchQueue.global().async {
+                    Thread.sleep(forTimeInterval: 0.04)
+                    ManagedPTYManager.shared.terminate(pid: s.pid, force: false)
+                    ioGroup.leave()
+                }
+                ioGroup.wait()
+            }
+        }
+        group.wait()
+
+        let cleanupDeadline = Date().addingTimeInterval(2.5)
+        while Date() < cleanupDeadline && spawnedPids.contains(where: { ManagedPTYManager.shared.session(for: $0) != nil }) {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertEqual(spawnedPids.count, 4)
+        for pid in spawnedPids {
+            XCTAssertNil(ManagedPTYManager.shared.session(for: pid))
+        }
+    }
 }

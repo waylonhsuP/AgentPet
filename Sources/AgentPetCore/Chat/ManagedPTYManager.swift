@@ -3,21 +3,31 @@ import Darwin
 import CMacPTY
 
 /// Manages an interactive AI CLI child process hosted directly inside a macOS POSIX PTY,
-/// removing any dependency on external `tmux` while guaranteeing clean process-group shutdown.
+/// removing any dependency on external `tmux` while guaranteeing strict I/O ordering,
+/// FD-reuse safety, PID-reuse safety, and clean process-group shutdown.
 public final class ManagedPTYSession: @unchecked Sendable {
     public let sessionId: String
     public let pid: Int32
     public let providerId: String
     public let directoryPath: String
 
+    // Strict lock ordering (no nesting inversions):
+    // - `writeLock` serializes whole byte sequences written to masterFD (prevents DSR/input interleaving).
+    // - `lock` guards state (`masterFD`, `readSource`, `hasExited`, `inFlightWrites`, `pendingCloseFD`, `screen`).
+    // - `lifecycleLock` guards `reaped` + `kill(-pid)`/`waitpid(pid)` so a recycled OS PID is never signaled.
+    private let writeLock = NSLock()
     private let lock = NSLock()
+    private let lifecycleLock = NSLock()
+
+    private let readerQueue: DispatchQueue
     private var masterFD: Int32
     private var readSource: DispatchSourceRead?
     private let screen: VirtualTerminalScreen
     private var hasExited: Bool = false
+    private var inFlightWrites: Int = 0
+    private var pendingCloseFD: Int32 = -1
+    private var reaped: Bool = false
     private let onExit: ((Int32) -> Void)?
-
-    private static let readerQueue = DispatchQueue(label: "agentpet.pty.reader", qos: .utility, attributes: .concurrent)
 
     init(
         sessionId: String,
@@ -33,16 +43,42 @@ public final class ManagedPTYSession: @unchecked Sendable {
         self.pid = pid
         self.providerId = providerId
         self.directoryPath = directoryPath
+        self.readerQueue = DispatchQueue(label: "agentpet.pty.reader.\(pid)", qos: .utility)
         self.masterFD = masterFD
         self.screen = VirtualTerminalScreen(cols: cols, rows: rows)
         self.onExit = onExit
 
         _ = ap_pty_set_nonblocking(masterFD)
-        startReading()
     }
 
     deinit {
-        closeMasterLocked()
+        closeMasterForDeinit()
+    }
+
+    /// Must be called by `ManagedPTYManager.spawn` AFTER registering the session in `sessionsByPid`,
+    /// eliminating any race where an instant child exit fires `onExit` before registration completes.
+    func startReading() {
+        lock.lock()
+        guard !hasExited, masterFD >= 0, readSource == nil else {
+            lock.unlock()
+            return
+        }
+        let fd = masterFD
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: readerQueue)
+        self.readSource = source
+        lock.unlock()
+
+        source.setEventHandler { [weak self] in
+            self?.drainAvailableOutput()
+        }
+        source.setCancelHandler { [weak self] in
+            if let self {
+                self.closeOrDeferMasterFD(fd)
+            } else {
+                Darwin.close(fd)
+            }
+        }
+        source.resume()
     }
 
     public var isAlive: Bool {
@@ -52,14 +88,11 @@ public final class ManagedPTYSession: @unchecked Sendable {
         lock.unlock()
         if exited || fd < 0 { return false }
 
-        var childExited: Int32 = 0
-        var status: Int32 = 0
-        _ = ap_pty_waitpid_nohang(pid, &childExited, &status)
-        if childExited != 0 {
+        if checkAndReapIfExited() {
             markExitedAndClose()
             return false
         }
-        return Darwin.kill(pid, 0) == 0 || errno == EPERM
+        return isProcessStillPresent()
     }
 
     public func captureVisibleScreen() -> String {
@@ -106,69 +139,76 @@ public final class ManagedPTYSession: @unchecked Sendable {
 
     /// Terminates the entire child process group (`-pid`) and closes the PTY master descriptor.
     public func terminate(force: Bool = false) {
-        let sig: Int32 = force ? SIGKILL : SIGTERM
-        if pid > 1 {
-            _ = Darwin.kill(-pid, sig)
-            _ = Darwin.kill(pid, sig)
-        }
+        signalProcessGroupIfAlive(force ? SIGKILL : SIGTERM)
         markExitedAndClose()
 
         if !force && pid > 1 {
-            let targetPid = pid
+            // One-shot 1.2s follow-up keeps `self` alive briefly so `reaped` guards against PID reuse
+            // while ensuring a child that traps SIGTERM still gets SIGKILLed.
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) {
-                var childExited: Int32 = 0
-                var status: Int32 = 0
-                _ = ap_pty_waitpid_nohang(targetPid, &childExited, &status)
-                if childExited == 0 && (Darwin.kill(targetPid, 0) == 0 || errno == EPERM) {
-                    _ = Darwin.kill(-targetPid, SIGKILL)
-                    _ = Darwin.kill(targetPid, SIGKILL)
-                    _ = ap_pty_waitpid_nohang(targetPid, &childExited, &status)
-                }
+                self.forceKillIfAliveSync()
             }
-        } else if pid > 1 {
-            var childExited: Int32 = 0
-            var status: Int32 = 0
-            _ = ap_pty_waitpid_nohang(pid, &childExited, &status)
+        } else {
+            _ = checkAndReapIfExited()
         }
     }
 
-    /// Synchronous hard cleanup used during app termination so zero background processes remain.
+    /// Synchronous shutdown helper used during app termination so zero background processes remain.
     func terminateSyncForShutdown() {
-        if pid > 1 {
-            _ = Darwin.kill(-pid, SIGTERM)
-            _ = Darwin.kill(pid, SIGTERM)
-        }
+        signalProcessGroupIfAlive(SIGTERM)
         markExitedAndClose()
     }
 
     func forceKillIfAliveSync() {
-        guard pid > 1 else { return }
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        guard pid > 1, !reaped else { return }
+        if reapLocked() { return }
+        if Darwin.kill(pid, 0) == 0 || errno == EPERM {
+            _ = Darwin.kill(-pid, SIGKILL)
+            _ = Darwin.kill(pid, SIGKILL)
+            _ = reapLocked()
+        }
+    }
+
+    // MARK: - Private Lifecycle Helpers
+
+    private func reapLocked() -> Bool {
+        if reaped { return true }
+        guard pid > 1 else { reaped = true; return true }
         var childExited: Int32 = 0
         var status: Int32 = 0
         _ = ap_pty_waitpid_nohang(pid, &childExited, &status)
-        if childExited == 0 && (Darwin.kill(pid, 0) == 0 || errno == EPERM) {
-            _ = Darwin.kill(-pid, SIGKILL)
-            _ = Darwin.kill(pid, SIGKILL)
-            _ = ap_pty_waitpid_nohang(pid, &childExited, &status)
+        if childExited != 0 {
+            reaped = true
+            return true
         }
+        return false
     }
 
-    // MARK: - Private I/O
-
-    private func startReading() {
-        let fd = masterFD
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: Self.readerQueue)
-        source.setEventHandler { [weak self] in
-            self?.drainAvailableOutput()
-        }
-        source.setCancelHandler {
-            Darwin.close(fd)
-        }
-        lock.lock()
-        self.readSource = source
-        lock.unlock()
-        source.resume()
+    private func checkAndReapIfExited() -> Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return reapLocked()
     }
+
+    private func isProcessStillPresent() -> Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        if reaped || pid <= 1 { return false }
+        return Darwin.kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    private func signalProcessGroupIfAlive(_ sig: Int32) {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        guard pid > 1, !reaped else { return }
+        if reapLocked() { return }
+        _ = Darwin.kill(-pid, sig)
+        _ = Darwin.kill(pid, sig)
+    }
+
+    // MARK: - Private Serialized & Ref-Counted I/O
 
     private func drainAvailableOutput() {
         lock.lock()
@@ -202,13 +242,51 @@ public final class ManagedPTYSession: @unchecked Sendable {
         }
     }
 
+    private func acquireFDForWrite() -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !hasExited, masterFD >= 0 else { return -1 }
+        inFlightWrites += 1
+        return masterFD
+    }
+
+    private func releaseFDForWrite() {
+        var fdToClose: Int32 = -1
+        lock.lock()
+        inFlightWrites = max(0, inFlightWrites - 1)
+        if inFlightWrites == 0 && pendingCloseFD >= 0 {
+            fdToClose = pendingCloseFD
+            pendingCloseFD = -1
+        }
+        lock.unlock()
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
+        }
+    }
+
+    private func closeOrDeferMasterFD(_ fd: Int32) {
+        guard fd >= 0 else { return }
+        var closeNow = false
+        lock.lock()
+        if inFlightWrites == 0 {
+            closeNow = true
+        } else {
+            pendingCloseFD = fd
+        }
+        lock.unlock()
+        if closeNow {
+            Darwin.close(fd)
+        }
+    }
+
     private func writeRawBytes(_ bytes: [UInt8]) -> String? {
         guard !bytes.isEmpty else { return nil }
-        lock.lock()
-        let fd = masterFD
-        let exited = hasExited
-        lock.unlock()
-        guard !exited && fd >= 0 else { return "目標內建終端進程已結束" }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
+        let fd = acquireFDForWrite()
+        guard fd >= 0 else { return "目標內建終端進程已結束" }
+        defer { releaseFDForWrite() }
 
         var written = 0
         let deadline = Date().addingTimeInterval(2.0)
@@ -247,25 +325,27 @@ public final class ManagedPTYSession: @unchecked Sendable {
         lock.unlock()
 
         if let source {
-            source.cancel() // Cancel handler closes `fd`.
+            source.cancel() // Cancel handler calls `closeOrDeferMasterFD(fd)` after reader finishes.
         } else if fd >= 0 {
-            Darwin.close(fd)
+            closeOrDeferMasterFD(fd)
         }
 
-        var childExited: Int32 = 0
-        var status: Int32 = 0
-        _ = ap_pty_waitpid_nohang(pid, &childExited, &status)
+        _ = checkAndReapIfExited()
 
         if !alreadyExited {
             onExit?(pid)
         }
     }
 
-    private func closeMasterLocked() {
+    private func closeMasterForDeinit() {
         if let source = readSource {
             readSource = nil
             masterFD = -1
             source.cancel()
+        } else if pendingCloseFD >= 0 {
+            let fd = pendingCloseFD
+            pendingCloseFD = -1
+            Darwin.close(fd)
         } else if masterFD >= 0 {
             let fd = masterFD
             masterFD = -1
@@ -319,7 +399,7 @@ public final class ManagedPTYManager: @unchecked Sendable {
         }
 
         guard spawnErr == 0, masterFD >= 0, childPid > 1 else {
-            let msg = String(cString: strerror(spawnErr))
+            let msg = strerror(spawnErr).map { String(cString: $0) } ?? "errno \(spawnErr)"
             return (nil, "內建終端啟動失敗：\(msg)")
         }
 
@@ -337,9 +417,12 @@ public final class ManagedPTYManager: @unchecked Sendable {
             }
         )
 
+        // Register BEFORE starting the read source so an instant exit can never leave a stale entry.
         lock.lock()
         sessionsByPid[childPid] = session
         lock.unlock()
+
+        session.startReading()
 
         return (session, nil)
     }
