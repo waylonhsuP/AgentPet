@@ -15,6 +15,7 @@ struct AgentChatView: View {
     @State private var draftText = ""
     @State private var isEditingCustomModel = false
     @State private var customModelDraft = ""
+    @State private var showLiveTerminalPeek = false
     @FocusState private var isInputFocused: Bool
     @FocusState private var isCustomModelFocused: Bool
 
@@ -34,6 +35,10 @@ struct AgentChatView: View {
             headerBar
             Divider().background(Color.white.opacity(0.08))
             modelSwitcherBar
+            if showLiveTerminalPeek && store.deliveryChannel.isLiveOriginalProcess {
+                Divider().background(Color.white.opacity(0.10))
+                liveTerminalPeekPanel
+            }
             Divider().background(Color.white.opacity(0.12))
             messageList
             if let error = store.errorMessage { errorBanner(error) }
@@ -75,6 +80,18 @@ struct AgentChatView: View {
 
             Spacer(minLength: 4)
 
+            if store.deliveryChannel.isLiveOriginalProcess {
+                Button(action: { withAnimation(.easeOut(duration: 0.16)) { showLiveTerminalPeek.toggle() } }) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(showLiveTerminalPeek ? Color(hex: 0x7FE3FF) : .white.opacity(0.75))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(showLiveTerminalPeek ? Color(hex: 0x5CC8FF, opacity: 0.22) : Color.white.opacity(0.08)))
+                }
+                .buttonStyle(.plain)
+                .help(showLiveTerminalPeek ? "隱藏即時終端畫面" : "即時偷看終端機畫面（查看選單／輸出）")
+            }
+
             Button(action: { onFocusHost(store.agent) }) {
                 HStack(spacing: 3) {
                     Image(systemName: "arrow.up.forward.app.fill").font(.system(size: 10.5))
@@ -99,6 +116,37 @@ struct AgentChatView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
         .background(Color.white.opacity(0.03))
+    }
+
+    private var liveTerminalPeekPanel: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: "terminal.fill").font(.system(size: 9)).foregroundColor(Color(hex: 0x7FE3FF))
+                Text("即時終端畫面（唯讀預覽）")
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.72))
+                Spacer()
+                Button(action: { store.refreshHistory() }) {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 9.5, weight: .semibold)).foregroundColor(.white.opacity(0.58))
+                }
+                .buttonStyle(.plain)
+                .help("立即重新擷取終端畫面")
+            }
+
+            ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                Text(store.livePaneExcerpt ?? "（目前無可讀取的 tmux 終端畫面）")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.86))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+            }
+            .frame(maxHeight: 132)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.black.opacity(0.45)))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.7))
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .background(Color.black.opacity(0.24))
     }
 
     private var modelSwitcherBar: some View {
@@ -209,9 +257,18 @@ struct AgentChatView: View {
                         AgentReplyingBubble(statusText: store.replyingStatusText, streamingText: store.streamingReply, startedAt: store.replyStartedAt)
                             .id("agent-replying-bubble")
                     } else if store.isWaitingApproval {
-                        AgentApprovalBubble(
-                            detail: store.waitingApprovalText,
+                        InteractivePromptCard(
+                            prompt: store.activeInteractivePrompt,
+                            fallbackDetail: store.waitingApprovalText,
                             supportsQuickKeys: store.deliveryChannel.supportsQuickKeys,
+                            isSubmitting: store.isSubmittingPromptAction,
+                            onSelectOption: { idx, toggleOnly in
+                                store.selectPromptOption(index: idx, toggleOnly: toggleOnly)
+                            },
+                            onSubmitFreeText: { idx, text in
+                                store.submitPromptFreeText(index: idx, text: text)
+                            },
+                            onSubmitMultiSelect: { store.submitMultiSelectPrompt() },
                             onApprove: { store.sendQuickKey(.confirmEnter) },
                             onEscape: { store.sendQuickKey(.escape) }
                         )
@@ -232,6 +289,7 @@ struct AgentChatView: View {
             .onChange(of: store.pendingMessages.count) { _ in scrollToBottom(proxy: proxy, animated: true) }
             .onChange(of: store.isAgentReplying) { active in if active { scrollToBottom(proxy: proxy, animated: true) } }
             .onChange(of: store.isWaitingApproval) { active in if active { scrollToBottom(proxy: proxy, animated: true) } }
+            .onChange(of: store.activeInteractivePrompt) { prompt in if prompt != nil { scrollToBottom(proxy: proxy, animated: true) } }
             .onChange(of: store.streamingReply.count) { count in if count > 0 { scrollToBottom(proxy: proxy, animated: false) } }
         }
     }
@@ -390,12 +448,22 @@ private struct ChatBubbleRow: View {
                 Spacer(minLength: 28)
             }
         case .tool:
-            HStack(spacing: 5) {
-                Image(systemName: "wrench.and.screwdriver.fill").font(.system(size: 9)).foregroundColor(.white.opacity(0.55))
-                Text(message.text).font(.system(size: 10, design: .monospaced)).foregroundColor(.white.opacity(0.68)).lineLimit(1).truncationMode(.tail)
+            let isQuestionTool = (message.toolName?.lowercased().contains("question") == true)
+                || (message.toolName?.lowercased().contains("user_input") == true)
+            HStack(alignment: .top, spacing: 5) {
+                Image(systemName: isQuestionTool ? "questionmark.bubble.fill" : "wrench.and.screwdriver.fill")
+                    .font(.system(size: 9))
+                    .foregroundColor(isQuestionTool ? Color(hex: 0x7FE3FF).opacity(0.85) : .white.opacity(0.55))
+                    .padding(.top, 2)
+                Text(message.text)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.72))
+                    .lineLimit(isQuestionTool ? 3 : 1)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 8).padding(.vertical, 3.5)
-            .background(Capsule().fill(Color.white.opacity(0.06)))
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: isQuestionTool ? 8 : 10, style: .continuous).fill(Color.white.opacity(0.06)))
         case .system:
             Text(message.text).font(.system(size: 10)).foregroundColor(.white.opacity(0.50)).frame(maxWidth: .infinity, alignment: .center)
         }
@@ -439,39 +507,321 @@ private struct AgentReplyingBubble: View {
     }
 }
 
-private struct AgentApprovalBubble: View {
-    let detail: String
+private struct InteractivePromptCard: View {
+    let prompt: InteractivePromptSnapshot?
+    let fallbackDetail: String
     let supportsQuickKeys: Bool
+    let isSubmitting: Bool
+    let onSelectOption: (Int, Bool) -> Void
+    let onSubmitFreeText: (Int, String) -> Void
+    let onSubmitMultiSelect: () -> Void
     let onApprove: () -> Void
     let onEscape: () -> Void
 
+    @State private var showRawExcerpt = false
+    @State private var freeTextDraft = ""
+
+    private var kind: InteractivePromptSnapshot.Kind { prompt?.kind ?? .permission }
+
+    private var themeAccent: Color {
+        switch kind {
+        case .question: return Color(hex: 0x66D1FF)
+        case .permission: return Color(hex: 0xFFC738)
+        case .folderTrust: return Color(hex: 0xFFA94D)
+        case .genericMenu: return Color(hex: 0xFFC738)
+        }
+    }
+
+    private var cardFill: Color {
+        switch kind {
+        case .question: return Color(hex: 0x10283C, opacity: 0.88)
+        case .permission: return Color(hex: 0x42300E, opacity: 0.85)
+        case .folderTrust: return Color(hex: 0x452A11, opacity: 0.86)
+        case .genericMenu: return Color(hex: 0x3D2E12, opacity: 0.85)
+        }
+    }
+
+    private var headerIcon: String {
+        switch kind {
+        case .question: return "questionmark.bubble.fill"
+        case .permission: return "hand.raised.fill"
+        case .folderTrust: return "folder.badge.questionmark"
+        case .genericMenu: return "list.bullet.rectangle.portrait"
+        }
+    }
+
+    private var headerTitle: String {
+        switch kind {
+        case .question: return (prompt?.isMultiSelect == true) ? "Agent 詢問（可複選）" : "Agent 詢問選項"
+        case .permission: return "需要權限確認"
+        case .folderTrust: return "信任資料夾確認"
+        case .genericMenu: return "終端互動選單"
+        }
+    }
+
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 5) {
-                    Image(systemName: "hand.raised.fill").font(.system(size: 10.5)).foregroundColor(Color(hex: 0xFFCC40))
-                    Text("Agent 等待你確認").font(.system(size: 10.5, weight: .bold, design: .rounded)).foregroundColor(Color(hex: 0xFFDB73))
-                }
-                Text(detail).font(.system(size: 10.5)).foregroundColor(.white.opacity(0.84)).lineLimit(3)
-                if supportsQuickKeys {
-                    HStack(spacing: 6) {
-                        Button(action: onApprove) {
-                            Text("✓ 同意 (Enter)").font(.system(size: 10, weight: .bold, design: .rounded)).foregroundColor(.white)
-                                .padding(.horizontal, 9).padding(.vertical, 4)
-                                .background(Capsule().fill(Color(hex: 0x33AD6B)))
-                        }.buttonStyle(.plain)
-                        Button(action: onEscape) {
-                            Text("Esc 取消").font(.system(size: 10, weight: .semibold, design: .rounded)).foregroundColor(Color(hex: 0xFFA699))
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(Capsule().fill(Color.white.opacity(0.10)))
-                        }.buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 7) {
+            cardHeader
+            questionBody
+            if let prompt, !prompt.options.isEmpty {
+                optionsList(prompt: prompt)
+            }
+            footerRow
+            if showRawExcerpt, let excerpt = prompt?.rawExcerpt, !excerpt.isEmpty {
+                rawExcerptBox(excerpt)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 9)
+        .glassBox(radius: 11, fill: cardFill, stroke: themeAccent.opacity(0.62), lineWidth: 1)
+        .onChange(of: prompt?.question) { _ in
+            freeTextDraft = ""
+        }
+    }
+
+    private var cardHeader: some View {
+        HStack(spacing: 6) {
+            Image(systemName: headerIcon).font(.system(size: 11)).foregroundColor(themeAccent)
+            Text(headerTitle)
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .foregroundColor(themeAccent)
+
+            if let badge = prompt?.header, !badge.isEmpty {
+                Text(badge)
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.80))
+                    .lineLimit(1)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Capsule().fill(Color.white.opacity(0.10)))
+            }
+
+            Spacer(minLength: 4)
+
+            if isSubmitting {
+                ProgressView().controlSize(.mini).scaleEffect(0.65)
+            }
+
+            if let excerpt = prompt?.rawExcerpt, !excerpt.isEmpty {
+                Button(action: { withAnimation(.easeOut(duration: 0.14)) { showRawExcerpt.toggle() } }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "terminal").font(.system(size: 8.5))
+                        Text(showRawExcerpt ? "隱藏" : "原文").font(.system(size: 9.5, weight: .semibold))
                     }
+                    .foregroundColor(showRawExcerpt ? Color(hex: 0x8CE6FF) : .white.opacity(0.65))
+                    .padding(.horizontal, 6).padding(.vertical, 2.5)
+                    .background(Capsule().fill(Color.white.opacity(showRawExcerpt ? 0.16 : 0.08)))
+                }
+                .buttonStyle(.plain)
+                .help("展開或收合原始終端畫面")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var questionBody: some View {
+        let displayQuestion = (prompt?.question.isEmpty == false) ? (prompt?.question ?? fallbackDetail) : fallbackDetail
+        let isCodePreview = (kind == .permission) && (displayQuestion.contains("\n") || displayQuestion.count > 48)
+        if isCodePreview {
+            ScrollView(.vertical, showsIndicators: true) {
+                Text(displayQuestion)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.92))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(7)
+            }
+            .frame(maxHeight: 112)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.black.opacity(0.36)))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.7))
+        } else {
+            Text(displayQuestion)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(.white.opacity(0.95))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func optionsList(prompt: InteractivePromptSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(prompt.options) { option in
+                if option.isFreeText {
+                    freeTextOptionRow(option: option)
+                } else {
+                    clickableOptionRow(option: option, isMultiSelect: prompt.isMultiSelect)
                 }
             }
-            .padding(.horizontal, 10).padding(.vertical, 8)
-            .glassBox(radius: 11, fill: Color(hex: 0x47330F, opacity: 0.82), stroke: Color(hex: 0xFFC738, opacity: 0.55), lineWidth: 1)
-            Spacer(minLength: 28)
         }
+        .opacity(isSubmitting ? 0.65 : 1.0)
+    }
+
+    private func clickableOptionRow(option: InteractivePromptOption, isMultiSelect: Bool) -> some View {
+        let shouldToggleOnly = isMultiSelect && option.isChecked != nil
+        return Button(action: { onSelectOption(option.id, shouldToggleOnly) }) {
+            HStack(alignment: .top, spacing: 7) {
+                optionLeadingBadge(option: option, isMultiSelect: isMultiSelect)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.label)
+                        .font(.system(size: 11, weight: option.isSelected ? .semibold : .medium))
+                        .foregroundColor(.white.opacity(0.95))
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let desc = option.description, !desc.isEmpty {
+                        Text(desc)
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.white.opacity(0.64))
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 4)
+                if option.isSelected {
+                    Text("目前")
+                        .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                        .foregroundColor(themeAccent)
+                        .padding(.horizontal, 5).padding(.vertical, 1.5)
+                        .background(Capsule().fill(themeAccent.opacity(0.18)))
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassBox(
+                radius: 8,
+                fill: option.isSelected ? themeAccent.opacity(0.18) : Color.white.opacity(0.07),
+                stroke: option.isSelected ? themeAccent.opacity(0.68) : Color.white.opacity(0.14),
+                lineWidth: option.isSelected ? 1.0 : 0.7
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!supportsQuickKeys || isSubmitting)
+    }
+
+    @ViewBuilder
+    private func optionLeadingBadge(option: InteractivePromptOption, isMultiSelect: Bool) -> some View {
+        if isMultiSelect, let checked = option.isChecked {
+            Image(systemName: checked ? "checkmark.square.fill" : "square")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(checked ? Color(hex: 0x47E68F) : .white.opacity(0.55))
+                .padding(.top, 1)
+        } else if let num = option.number {
+            Text("\(num)")
+                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                .foregroundColor(option.isSelected ? Color.black.opacity(0.85) : .white.opacity(0.88))
+                .frame(width: 17, height: 17)
+                .background(Circle().fill(option.isSelected ? themeAccent : Color.white.opacity(0.16)))
+        } else {
+            Image(systemName: option.isSelected ? "chevron.right.circle.fill" : "circle")
+                .font(.system(size: 11))
+                .foregroundColor(option.isSelected ? themeAccent : .white.opacity(0.45))
+                .padding(.top, 1)
+        }
+    }
+
+    private func freeTextOptionRow(option: InteractivePromptOption) -> some View {
+        let canSend = supportsQuickKeys && !isSubmitting && !freeTextDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                if let num = option.number {
+                    Text("\(num)")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.75))
+                        .frame(width: 15, height: 15)
+                        .background(Circle().fill(Color.white.opacity(0.14)))
+                }
+                Text(option.label)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.white.opacity(0.75))
+            }
+            HStack(spacing: 6) {
+                TextField("輸入自訂回答（Enter 送出）...", text: $freeTextDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(.white)
+                    .onSubmit {
+                        guard canSend else { return }
+                        let value = freeTextDraft
+                        freeTextDraft = ""
+                        onSubmitFreeText(option.id, value)
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .glassBox(radius: 7, fill: Color.black.opacity(0.28), stroke: themeAccent.opacity(0.45), lineWidth: 0.8)
+
+                Button(action: {
+                    let value = freeTextDraft
+                    freeTextDraft = ""
+                    onSubmitFreeText(option.id, value)
+                }) {
+                    Text("送出")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .foregroundColor(canSend ? .black.opacity(0.88) : .white.opacity(0.42))
+                        .padding(.horizontal, 9).padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(canSend ? themeAccent : Color.white.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .glassBox(radius: 8, fill: Color.white.opacity(0.05), stroke: Color.white.opacity(0.12), lineWidth: 0.7)
+    }
+
+    @ViewBuilder
+    private var footerRow: some View {
+        if supportsQuickKeys {
+            HStack(spacing: 6) {
+                if prompt?.isMultiSelect == true {
+                    Button(action: onSubmitMultiSelect) {
+                        Text("✓ 確認送出 (Enter)")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(Capsule().fill(Color(hex: 0x33AD6B)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSubmitting)
+                } else if prompt == nil || prompt?.options.isEmpty == true {
+                    Button(action: onApprove) {
+                        Text("✓ 同意 (Enter)")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(Capsule().fill(Color(hex: 0x33AD6B)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSubmitting)
+                } else {
+                    Text(prompt?.footerHint ?? "點選上方選項直接送出")
+                        .font(.system(size: 9.5, design: .rounded))
+                        .foregroundColor(.white.opacity(0.54))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Button(action: onEscape) {
+                    Text("Esc 取消")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundColor(Color(hex: 0xFFA699))
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .disabled(isSubmitting)
+            }
+        }
+    }
+
+    private func rawExcerptBox(_ excerpt: String) -> some View {
+        ScrollView([.vertical, .horizontal], showsIndicators: true) {
+            Text(excerpt)
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundColor(.white.opacity(0.82))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+        }
+        .frame(maxHeight: 120)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.black.opacity(0.45)))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.7))
     }
 }
 

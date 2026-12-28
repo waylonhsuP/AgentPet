@@ -987,4 +987,128 @@ final class AgentPetCoreTests: XCTestCase {
             .codeBlock(language: "swift", code: "let x = 1")
         ])
     }
+
+    func testInteractivePromptParsingAndNonFalsePositives() {
+        // 1. Claude Code AskUserQuestion (single-select with descriptions & Type something.)
+        let askSingle = """
+        ──────────────────────────────────────────────────────────
+         ☐ 測試項目  Submit
+
+         你想測試哪一種呈現方式？
+
+         ❯ 1. 三個都看得到
+              同時在 mini chat 顯示問題、選項和終端預覽
+           2. 只看到文字
+              只顯示純文字選項
+           3. Type something.
+
+         Enter to select · ↑/↓ to navigate · Esc to cancel
+        """
+        let singleActivity = TerminalInputInjector.parsePaneActivity(paneTail: askSingle)
+        XCTAssertTrue(singleActivity.isWaitingApproval)
+        let singlePrompt = singleActivity.interactivePrompt
+        XCTAssertEqual(singlePrompt?.kind, .question)
+        XCTAssertEqual(singlePrompt?.header, "☐ 測試項目  Submit")
+        XCTAssertEqual(singlePrompt?.question, "你想測試哪一種呈現方式？")
+        XCTAssertEqual(singlePrompt?.isMultiSelect, false)
+        XCTAssertEqual(singlePrompt?.options.count, 3)
+        XCTAssertEqual(singlePrompt?.selectedIndex, 0)
+        XCTAssertEqual(singlePrompt?.options[0].label, "三個都看得到")
+        XCTAssertEqual(singlePrompt?.options[0].description, "同時在 mini chat 顯示問題、選項和終端預覽")
+        XCTAssertEqual(singlePrompt?.options[1].label, "只看到文字")
+        XCTAssertEqual(singlePrompt?.options[2].isFreeText, true)
+
+        // 2. Claude Code AskUserQuestion (multi-select with checkboxes)
+        let askMulti = """
+        ──────────────────────────────────────────────────────────
+         請選擇要啟用的項目：
+         ❯ 1. [x] 顯示選項卡片
+           2. [ ] 顯示終端預覽
+           3. [ ] Type something.
+
+         Space to toggle · Enter to select · Esc to cancel
+        """
+        let multiPrompt = TerminalInputInjector.parseInteractivePrompt(paneTail: askMulti)
+        XCTAssertEqual(multiPrompt?.kind, .question)
+        XCTAssertEqual(multiPrompt?.isMultiSelect, true)
+        XCTAssertEqual(multiPrompt?.options.count, 3)
+        XCTAssertEqual(multiPrompt?.options[0].isChecked, true)
+        XCTAssertEqual(multiPrompt?.options[1].isChecked, false)
+        XCTAssertEqual(multiPrompt?.options[2].isFreeText, true)
+
+        // 3. Claude Code Bash permission prompt
+        let bashPerm = """
+        ──────────────────────────────────────────────────────────
+         Bash command
+
+           curl -sS -X POST 'http://notify.dev.tappaysdk.com/api/v1/sms'
+           Send test SMS
+
+         Do you want to proceed?
+         ❯ 1. Yes
+           2. Yes, and don't ask again for curl commands
+           3. No
+
+         Esc to cancel · Tab to amend
+        """
+        let bashPrompt = TerminalInputInjector.parseInteractivePrompt(paneTail: bashPerm)
+        XCTAssertEqual(bashPrompt?.kind, .permission)
+        XCTAssertEqual(bashPrompt?.header, "Bash command")
+        XCTAssertTrue(bashPrompt?.question.contains("curl -sS") == true)
+        XCTAssertEqual(bashPrompt?.options.count, 3)
+        XCTAssertEqual(bashPrompt?.options[0].label, "Yes")
+        XCTAssertEqual(bashPrompt?.options[2].label, "No")
+
+        // 4. Boxed folder trust dialog (unnumbered)
+        let boxedTrust = """
+        ╭──────────────────────────────────────────────╮
+        │ Accessing workspace:                         │
+        │ /Users/waylonhsu/Desktop/repo/test           │
+        │                                              │
+        │ Quick safety check: Is this a project you    │
+        │ trust?                                       │
+        │                                              │
+        │ ❯ No, exit                                   │
+        │   Yes, I trust this folder                   │
+        │                                              │
+        │ Enter to confirm · Esc to cancel             │
+        ╰──────────────────────────────────────────────╯
+        """
+        let trustPrompt = TerminalInputInjector.parseInteractivePrompt(paneTail: boxedTrust)
+        XCTAssertEqual(trustPrompt?.kind, .folderTrust)
+        XCTAssertEqual(trustPrompt?.options.count, 2)
+        XCTAssertEqual(trustPrompt?.selectedIndex, 0)
+        XCTAssertEqual(trustPrompt?.options[0].label, "No, exit")
+        XCTAssertEqual(trustPrompt?.options[1].label, "Yes, I trust this folder")
+
+        // 5. Normal idle prompt & working screen MUST NOT trigger interactive prompts!
+        let idlePane = """
+        1. Previous summary item one
+        2. Previous summary item two
+        ──────────────────────────────────────────────────────────
+        ❯ 
+        ──────────────────────────────────────────────────────────
+          ? for shortcuts
+        """
+        XCTAssertNil(TerminalInputInjector.parseInteractivePrompt(paneTail: idlePane))
+        XCTAssertEqual(TerminalInputInjector.parsePaneActivity(paneTail: idlePane).kind, .idlePrompt)
+
+        let workingPane = """
+        ✶ Thinking… (esc to interrupt · 8s)
+        ──────────────────────────────────────────────────────────
+        ❯ 
+        """
+        XCTAssertNil(TerminalInputInjector.parseInteractivePrompt(paneTail: workingPane))
+        XCTAssertTrue(TerminalInputInjector.parsePaneActivity(paneTail: workingPane).isBusy)
+    }
+
+    func testAskUserQuestionTranscriptSummary() {
+        let line = #"{"type":"assistant","uuid":"u1","message":{"id":"m1","model":"claude-opus-4-6","content":[{"type":"tool_use","id":"t1","name":"AskUserQuestion","input":{"questions":[{"header":"測試","question":"你想測試哪一種？","options":[{"label":"三個都看得到"},{"label":"只看到文字"}]}]}}]}}"#
+        let parsed = ChatTranscriptReader.parseClaudeTranscript(lines: [line])
+        XCTAssertEqual(parsed.messages.count, 1)
+        XCTAssertEqual(parsed.messages[0].role, .tool)
+        XCTAssertEqual(parsed.messages[0].toolName, "AskUserQuestion")
+        XCTAssertTrue(parsed.messages[0].text.contains("你想測試哪一種？"))
+        XCTAssertTrue(parsed.messages[0].text.contains("三個都看得到 / 只看到文字"))
+    }
 }

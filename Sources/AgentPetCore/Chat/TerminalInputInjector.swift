@@ -43,6 +43,89 @@ public enum QuickTerminalKey: String, CaseIterable, Sendable {
     }
 }
 
+public struct InteractivePromptOption: Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let number: Int?
+    public let label: String
+    public let description: String?
+    public let isSelected: Bool
+    public let isChecked: Bool?
+    public let isFreeText: Bool
+
+    public init(
+        id: Int,
+        number: Int? = nil,
+        label: String,
+        description: String? = nil,
+        isSelected: Bool = false,
+        isChecked: Bool? = nil,
+        isFreeText: Bool = false
+    ) {
+        self.id = id
+        self.number = number
+        self.label = label
+        self.description = description
+        self.isSelected = isSelected
+        self.isChecked = isChecked
+        self.isFreeText = isFreeText
+    }
+}
+
+public struct InteractivePromptSnapshot: Equatable, Sendable {
+    public enum Kind: String, Equatable, Sendable {
+        case question
+        case permission
+        case folderTrust
+        case genericMenu
+    }
+
+    public let kind: Kind
+    public let header: String?
+    public let question: String
+    public let options: [InteractivePromptOption]
+    public let isMultiSelect: Bool
+    public let footerHint: String?
+    public let rawExcerpt: String
+
+    public init(
+        kind: Kind,
+        header: String? = nil,
+        question: String,
+        options: [InteractivePromptOption],
+        isMultiSelect: Bool = false,
+        footerHint: String? = nil,
+        rawExcerpt: String = ""
+    ) {
+        self.kind = kind
+        self.header = header
+        self.question = question
+        self.options = options
+        self.isMultiSelect = isMultiSelect
+        self.footerHint = footerHint
+        self.rawExcerpt = rawExcerpt
+    }
+
+    public var selectedIndex: Int? {
+        options.firstIndex(where: \.isSelected)
+    }
+
+    public var summaryDetail: String {
+        let firstLine = question.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        let clipped = firstLine.count > 44 ? String(firstLine.prefix(44)) + "…" : firstLine
+        switch kind {
+        case .folderTrust:
+            return "等待信任資料夾確認（點下方選項或「✓ 同意」）"
+        case .permission:
+            return clipped.isEmpty ? "等待權限確認（點下方選項或「✓ 同意」）" : "等待權限確認：\(clipped)"
+        case .question:
+            return clipped.isEmpty ? "Agent 等待你選擇回答" : "Agent 提問中：\(clipped)"
+        case .genericMenu:
+            return clipped.isEmpty ? "等待互動選單操作" : "等待互動選擇：\(clipped)"
+        }
+    }
+}
+
 public struct LivePaneActivity: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case unknown
@@ -53,9 +136,19 @@ public struct LivePaneActivity: Equatable, Sendable {
 
     public let kind: Kind
     public let capturedAt: Date
+    public let interactivePrompt: InteractivePromptSnapshot?
+    public let rawPaneTail: String?
 
-    public init(kind: Kind, capturedAt: Date = Date()) {
-        self.kind = kind; self.capturedAt = capturedAt
+    public init(
+        kind: Kind,
+        capturedAt: Date = Date(),
+        interactivePrompt: InteractivePromptSnapshot? = nil,
+        rawPaneTail: String? = nil
+    ) {
+        self.kind = kind
+        self.capturedAt = capturedAt
+        self.interactivePrompt = interactivePrompt
+        self.rawPaneTail = rawPaneTail
     }
 
     public var isBusy: Bool { if case .working = kind { return true }; return false }
@@ -126,6 +219,72 @@ public enum TerminalInputInjector {
         }
     }
 
+    /// Selects a specific interactive prompt option by 0-based index, verifying cursor placement before pressing Enter or Space.
+    public static func selectInteractiveOption(
+        at targetIndex: Int,
+        submit: Bool = true,
+        via channel: ChatDeliveryChannel
+    ) -> String? {
+        injectionLock.lock(); defer { injectionLock.unlock() }
+        switch channel {
+        case .tmux(let paneId, _):
+            return selectOptionInTmux(paneId: paneId, targetIndex: targetIndex, submit: submit)
+        case .iTerm2(let tty):
+            return sendToITerm2(tty: tty, text: "\(targetIndex + 1)")
+        case .appleTerminal(let tty):
+            return sendToAppleTerminal(tty: tty, text: "\(targetIndex + 1)")
+        case .resumeFallback:
+            return "僅支援在 tmux / iTerm2 / Terminal 即時模式操作互動選單"
+        }
+    }
+
+    /// Navigates to a free-text option (e.g. "Type something." / "Other"), injects the custom reply, and submits it.
+    public static func submitFreeTextOption(
+        at targetIndex: Int,
+        text: String,
+        via channel: ChatDeliveryChannel
+    ) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "請先輸入回覆內容" }
+        injectionLock.lock(); defer { injectionLock.unlock() }
+        switch channel {
+        case .tmux(let paneId, _):
+            return submitFreeTextInTmux(paneId: paneId, targetIndex: targetIndex, text: trimmed)
+        case .iTerm2(let tty):
+            return sendToITerm2(tty: tty, text: trimmed)
+        case .appleTerminal(let tty):
+            return sendToAppleTerminal(tty: tty, text: trimmed)
+        case .resumeFallback:
+            return "僅支援在 tmux / iTerm2 / Terminal 即時模式送出自訂回答"
+        }
+    }
+
+    /// Submits a multi-select prompt (navigating to a Submit/Next row if present, otherwise pressing Enter).
+    public static func submitInteractivePrompt(via channel: ChatDeliveryChannel) -> String? {
+        injectionLock.lock(); defer { injectionLock.unlock() }
+        switch channel {
+        case .tmux(let paneId, _):
+            guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return "找不到 tmux 指令" }
+            guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else { return "目標終端機進程已結束" }
+            if let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
+               let prompt = parseInteractivePrompt(paneTail: visible),
+               let submitOpt = prompt.options.firstIndex(where: { opt in
+                   guard opt.isChecked == nil else { return false }
+                   let lower = opt.label.lowercased()
+                   return lower == "submit" || lower == "submit answers" || lower == "next" || lower == "confirm"
+               }) {
+                return selectOptionInTmux(paneId: paneId, targetIndex: submitOpt, submit: true)
+            }
+            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+        case .iTerm2(let tty):
+            return sendToITerm2(tty: tty, text: "")
+        case .appleTerminal(let tty):
+            return sendToAppleTerminal(tty: tty, text: "")
+        case .resumeFallback:
+            return "僅支援在 tmux / iTerm2 / Terminal 即時模式操作互動選單"
+        }
+    }
+
     public static func killTmuxSession(named sessionName: String) -> String? {
         guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return "找不到 tmux 指令" }
         return runTmux(tmuxURL, args: ["kill-session", "-t", sessionName])
@@ -140,33 +299,215 @@ public enum TerminalInputInjector {
         return parsePaneActivity(paneTail: visible, now: now)
     }
 
-    // MARK: - Pane Activity & Approval Menu Analysis (Unit-Testable)
+    // MARK: - Pane Activity & Interactive Prompt Parsing (Unit-Testable)
+
+    private static let trustPhrases = [
+        "do you trust", "trust this folder", "trust this directory", "trust and continue",
+        "quick safety check", "is this a project you created or one you trust",
+        "yes, i trust this folder", "trust the contents of this directory"
+    ]
+
+    private static let permissionPhrases = [
+        "do you want to proceed", "yes, allow once", "allow for this session",
+        "approve this command", "would you like to run the following command",
+        "press enter to confirm", "allow this action", "do you want to make this edit",
+        "do you want to create", "do you want to run"
+    ]
+
+    public static func parseInteractivePrompt(paneTail: String) -> InteractivePromptSnapshot? {
+        let rawLines = paneTail.split(separator: "\n", omittingEmptySubsequences: false).map {
+            String($0).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+        }
+        var endIdx = rawLines.count
+        while endIdx > 0 && rawLines[endIdx - 1].trimmingCharacters(in: .whitespaces).isEmpty {
+            endIdx -= 1
+        }
+        guard endIdx > 0 else { return nil }
+
+        let windowStart = max(0, endIdx - 38)
+        let windowLines = Array(rawLines[windowStart..<endIdx])
+        let strippedLines = windowLines.map(stripBoxBordersPreservingIndent)
+        let trimmedLines = strippedLines.map { $0.trimmingCharacters(in: .whitespaces) }
+
+        let nonEmptyPairs = trimmedLines.enumerated().filter { !$0.element.isEmpty }
+        guard !nonEmptyPairs.isEmpty else { return nil }
+
+        let bottomLower = nonEmptyPairs.suffix(18).map(\.element).joined(separator: "\n").lowercased()
+        let veryBottomLower = nonEmptyPairs.suffix(6).map(\.element).joined(separator: "\n").lowercased()
+
+        let hasTrustPhrase = trustPhrases.contains(where: { bottomLower.contains($0) })
+            || (bottomLower.contains("no, exit") && bottomLower.contains("enter to confirm"))
+        let hasPermissionPhrase = permissionPhrases.contains(where: { bottomLower.contains($0) })
+
+        let footerKeywords = [
+            "enter to select", "enter to confirm", "enter to submit", "space to toggle",
+            "to navigate", "arrow keys", "esc to cancel", "tab to amend",
+            "press enter to confirm", "ctrl+e to explain"
+        ]
+        let hasInterruptHint = veryBottomLower.contains("esc to interrupt") || veryBottomLower.contains("ctrl+c to interrupt")
+
+        // Identify horizontal frame/divider lines and footer hint line near bottom.
+        var dividerIndices = Set<Int>()
+        for (i, trimmed) in trimmedLines.enumerated() where !trimmed.isEmpty && isFrameOnlyLine(trimmed) {
+            dividerIndices.insert(i)
+        }
+
+        var footerIdx: Int?
+        var footerHint: String?
+        for pair in nonEmptyPairs.suffix(6).reversed() {
+            if dividerIndices.contains(pair.offset) { continue }
+            let lower = pair.element.lowercased()
+            if footerKeywords.contains(where: { lower.contains($0) }) {
+                footerIdx = pair.offset
+                footerHint = pair.element
+                break
+            }
+        }
+
+        let nonFrameTail = nonEmptyPairs.filter { !dividerIndices.contains($0.offset) }.suffix(4).map(\.element)
+        let hasBareIdleComposer = nonFrameTail.contains { $0 == "❯" || $0 == "›" || $0 == ">" }
+        let hasShortcutBar = nonFrameTail.contains { $0.lowercased().contains("for shortcuts") }
+
+        // If the bottom of the screen is actively working (`esc to interrupt`) or back at the idle composer
+        // without a live modal footer, any older prompt scrolled up higher is already completed.
+        if (hasInterruptHint || hasBareIdleComposer || hasShortcutBar) && footerHint == nil {
+            return nil
+        }
+
+        // Parse candidate option lines above the footer (or in the bottom region).
+        let optionScanEnd = footerIdx ?? strippedLines.count
+        let optionScanStart = max(0, optionScanEnd - 24)
+        let parsedOptions = extractOptions(
+            strippedLines: strippedLines,
+            trimmedLines: trimmedLines,
+            dividerIndices: dividerIndices,
+            range: optionScanStart..<optionScanEnd,
+            allowUnnumberedApproval: hasTrustPhrase || hasPermissionPhrase || footerHint != nil
+        )
+
+        let hasStructuredMenu: Bool
+        if parsedOptions.options.count >= 2 {
+            let hasCursor = parsedOptions.options.contains(where: \.isSelected)
+            let hasSequentialNumbers = parsedOptions.options.first?.number == 1
+                && parsedOptions.options.allSatisfy { $0.number != nil }
+            let hasCheckboxes = parsedOptions.options.contains { $0.isChecked != nil }
+            let hasShortcutHint = veryBottomLower.contains("for shortcuts")
+
+            if hasTrustPhrase || hasPermissionPhrase || footerHint != nil {
+                hasStructuredMenu = true
+            } else if hasCursor && (hasSequentialNumbers || hasCheckboxes) && !hasShortcutHint && !hasInterruptHint {
+                hasStructuredMenu = true
+            } else {
+                hasStructuredMenu = false
+            }
+        } else {
+            hasStructuredMenu = false
+        }
+
+        guard hasStructuredMenu || hasTrustPhrase || hasPermissionPhrase else { return nil }
+
+        // Extract header & question / command preview lines above the first option (or bottom block when unparsed).
+        let contentEnd = parsedOptions.firstOptionLine ?? optionScanEnd
+        var contentStart = max(0, contentEnd - 16)
+        if let divAbove = dividerIndices.filter({ $0 < contentEnd && $0 >= contentStart }).max() {
+            contentStart = divAbove + 1
+        }
+
+        var contextLines: [String] = []
+        for idx in contentStart..<contentEnd {
+            if dividerIndices.contains(idx) { continue }
+            let line = strippedLines[idx]
+            let trimmed = trimmedLines[idx]
+            if trimmed.isEmpty {
+                if !contextLines.isEmpty, contextLines.last != "" { contextLines.append("") }
+                continue
+            }
+            if idx == footerIdx { continue }
+            contextLines.append(line.trimmingCharacters(in: CharacterSet(charactersIn: "\t ")).count == trimmed.count ? trimmed : line)
+        }
+        while contextLines.last == "" { contextLines.removeLast() }
+        while contextLines.first == "" { contextLines.removeFirst() }
+
+        var header: String?
+        if let first = contextLines.first {
+            let firstTrimmed = first.trimmingCharacters(in: .whitespaces)
+            let firstLower = firstTrimmed.lowercased()
+            let permissionHeaders: Set<String> = [
+                "bash command", "edit file", "write file", "create file", "read file",
+                "delete file", "mcp tool", "webfetch", "websearch", "tool use"
+            ]
+            let tabGlyphs: Set<Character> = ["☐", "☑", "←", "→"]
+            let hasTabGlyph = firstTrimmed.contains(where: { tabGlyphs.contains($0) })
+            let multiTabCount = firstTrimmed.filter { $0 == "☐" || $0 == "☑" }.count
+            let isQuestionTabBar = hasTabGlyph && (firstLower.contains("submit") || multiTabCount >= 2 || contextLines.count >= 2)
+            let isQuestionCounter = firstLower.hasPrefix("question ") && firstLower.contains("/")
+
+            if isQuestionTabBar || isQuestionCounter || permissionHeaders.contains(firstLower) {
+                header = firstTrimmed
+                contextLines.removeFirst()
+                while contextLines.first == "" { contextLines.removeFirst() }
+            }
+        }
+
+        let questionText = contextLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let footerLower = (footerHint ?? "").lowercased()
+        let isMultiSelect = footerLower.contains("space to toggle")
+            || parsedOptions.options.contains { $0.isChecked != nil }
+
+        let isQuestionByFooter = footerLower.contains("enter to select")
+            || footerLower.contains("space to toggle")
+            || footerLower.contains("enter to submit")
+        let isQuestionByContent = questionText.contains("?")
+            || questionText.contains("？")
+            || parsedOptions.options.contains(where: \.isFreeText)
+        let headerLower = header?.lowercased() ?? ""
+        let isPermissionHeader = headerLower.contains("command") || headerLower.contains("file")
+        let hasTrustOption = parsedOptions.options.contains { $0.label.lowercased().contains("trust this folder") }
+
+        let kind: InteractivePromptSnapshot.Kind
+        if hasTrustPhrase || hasTrustOption {
+            kind = .folderTrust
+        } else if hasPermissionPhrase || footerLower.contains("tab to amend") || isPermissionHeader {
+            kind = .permission
+        } else if isQuestionByFooter || isQuestionByContent {
+            kind = .question
+        } else {
+            kind = .genericMenu
+        }
+
+        let excerptStart = max(0, min(contentStart, parsedOptions.firstOptionLine ?? contentStart))
+        let excerptLines = Array(strippedLines[excerptStart..<strippedLines.count]).map {
+            $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+        }
+        let rawExcerpt = trimBlankEdgeLines(excerptLines).joined(separator: "\n")
+
+        return InteractivePromptSnapshot(
+            kind: kind,
+            header: header,
+            question: questionText,
+            options: parsedOptions.options,
+            isMultiSelect: isMultiSelect,
+            footerHint: footerHint,
+            rawExcerpt: rawExcerpt
+        )
+    }
 
     public static func parsePaneActivity(paneTail: String, now: Date = Date()) -> LivePaneActivity {
+        let cleanedTail = formatRawPaneExcerpt(paneTail, maxLines: 28)
         let nonEmpty = paneTail.split(whereSeparator: \.isNewline).map { normalizePaneLine(String($0)) }.filter { !$0.isEmpty }
-        guard !nonEmpty.isEmpty else { return LivePaneActivity(kind: .unknown, capturedAt: now) }
+        guard !nonEmpty.isEmpty else { return LivePaneActivity(kind: .unknown, capturedAt: now, rawPaneTail: cleanedTail) }
 
-        let approvalLower = nonEmpty.suffix(16).joined(separator: "\n").lowercased()
+        if let prompt = parseInteractivePrompt(paneTail: paneTail) {
+            return LivePaneActivity(
+                kind: .waitingApproval(detail: prompt.summaryDetail),
+                capturedAt: now,
+                interactivePrompt: prompt,
+                rawPaneTail: cleanedTail
+            )
+        }
+
         let recentLines = Array(nonEmpty.suffix(10))
         let recentLower = recentLines.joined(separator: "\n").lowercased()
-
-        let trustPhrases = [
-            "do you trust", "trust this folder", "trust this directory", "trust and continue",
-            "quick safety check", "is this a project you created or one you trust",
-            "yes, i trust this folder", "trust the contents of this directory"
-        ]
-        if trustPhrases.contains(where: { approvalLower.contains($0) })
-            || (approvalLower.contains("no, exit") && approvalLower.contains("enter to confirm")) {
-            return LivePaneActivity(kind: .waitingApproval(detail: "等待信任資料夾確認（點下方「✓ 同意」將自動選擇信任）"), capturedAt: now)
-        }
-
-        let permissionPhrases = [
-            "do you want to proceed", "yes, allow once", "allow for this session",
-            "approve this command", "would you like to run the following command", "press enter to confirm"
-        ]
-        if permissionPhrases.contains(where: { approvalLower.contains($0) }) {
-            return LivePaneActivity(kind: .waitingApproval(detail: "等待權限確認（點下方「✓ 同意」或 y / n）"), capturedAt: now)
-        }
 
         let hasInterruptHint = ["esc to interrupt", "ctrl+c to interrupt", "esc to cancel"].contains { recentLower.contains($0) }
         let brailleSpinners: Set<Character> = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -185,25 +526,33 @@ public enum TerminalInputInjector {
                     || ((lower.contains("esc to interrupt") || lower.contains("ctrl+c to interrupt")) && line.count > 18)
                 if isBusyLine {
                     let cleaned = cleanActivityLine(line)
-                    return LivePaneActivity(kind: .working(detail: cleaned.isEmpty ? "正在思考與回覆中..." : cleaned), capturedAt: now)
+                    return LivePaneActivity(
+                        kind: .working(detail: cleaned.isEmpty ? "正在思考與回覆中..." : cleaned),
+                        capturedAt: now,
+                        rawPaneTail: cleanedTail
+                    )
                 }
             }
-            return LivePaneActivity(kind: .working(detail: "正在思考與回覆中..."), capturedAt: now)
+            return LivePaneActivity(kind: .working(detail: "正在思考與回覆中..."), capturedAt: now, rawPaneTail: cleanedTail)
         }
 
         for line in recentLines.suffix(4) {
             if line == "❯" || line == "›" || line == ">" || line.hasPrefix("❯ ") || line.hasPrefix("› ") {
-                return LivePaneActivity(kind: .idlePrompt, capturedAt: now)
+                return LivePaneActivity(kind: .idlePrompt, capturedAt: now, rawPaneTail: cleanedTail)
             }
         }
 
         for line in recentLines.suffix(3).reversed() {
             if let first = line.first, brailleSpinners.contains(first) {
                 let cleaned = cleanActivityLine(line)
-                return LivePaneActivity(kind: .working(detail: cleaned.isEmpty ? "正在思考與回覆中..." : cleaned), capturedAt: now)
+                return LivePaneActivity(
+                    kind: .working(detail: cleaned.isEmpty ? "正在思考與回覆中..." : cleaned),
+                    capturedAt: now,
+                    rawPaneTail: cleanedTail
+                )
             }
         }
-        return LivePaneActivity(kind: .unknown, capturedAt: now)
+        return LivePaneActivity(kind: .unknown, capturedAt: now, rawPaneTail: cleanedTail)
     }
 
     public static func isTextStillUnsubmitted(sentText: String, paneTail: String) -> Bool {
@@ -356,6 +705,245 @@ public enum TerminalInputInjector {
         return text
     }
 
+    private static func stripBoxBordersPreservingIndent(_ raw: String) -> String {
+        var text = raw
+        while let last = text.last, last == " " || last == "\t" || last == "\r" { text.removeLast() }
+        let borders: Set<Character> = ["│", "┃", "║", "┆", "┇", "┊", "┋", "|"]
+        let leadingTrimmed = text.drop(while: { $0 == " " || $0 == "\t" })
+        if let first = leadingTrimmed.first, borders.contains(first) {
+            var inner = String(leadingTrimmed.dropFirst())
+            if inner.first == " " { inner.removeFirst() }
+            text = inner
+        }
+        while let last = text.last, borders.contains(last) {
+            text.removeLast()
+            while let sp = text.last, sp == " " || sp == "\t" { text.removeLast() }
+        }
+        return text
+    }
+
+    private static func isFrameOnlyLine(_ trimmed: String) -> Bool {
+        guard !trimmed.isEmpty else { return false }
+        let frameChars = CharacterSet(charactersIn: "─━═╭╮╰╯├┤┬┴┼┌┐└┘-_·• ")
+        return !trimmed.unicodeScalars.contains(where: { !frameChars.contains($0) })
+    }
+
+    private static func trimBlankEdgeLines(_ lines: [String]) -> [String] {
+        var out = lines
+        while let first = out.first, first.trimmingCharacters(in: .whitespaces).isEmpty { out.removeFirst() }
+        while let last = out.last, last.trimmingCharacters(in: .whitespaces).isEmpty { out.removeLast() }
+        return out
+    }
+
+    private static func formatRawPaneExcerpt(_ paneTail: String, maxLines: Int) -> String? {
+        let raw = paneTail.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            String(line)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+                .replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+        }
+        let trimmed = trimBlankEdgeLines(raw)
+        guard !trimmed.isEmpty else { return nil }
+        return Array(trimmed.suffix(maxLines)).joined(separator: "\n")
+    }
+
+    private struct ExtractedOptionsResult {
+        let options: [InteractivePromptOption]
+        let firstOptionLine: Int?
+    }
+
+    private static func extractOptions(
+        strippedLines: [String],
+        trimmedLines: [String],
+        dividerIndices: Set<Int>,
+        range: Range<Int>,
+        allowUnnumberedApproval: Bool
+    ) -> ExtractedOptionsResult {
+        struct DraftOption {
+            var number: Int?
+            var label: String
+            var description: String?
+            var isSelected: Bool
+            var isChecked: Bool?
+            var indent: Int
+            var lineIndex: Int
+        }
+
+        let cursorGlyphs: Set<Character> = ["❯", "›", "▸", "▶", "→", "➜", ">", "●", "◉"]
+        let cursorFollowers: Set<Character> = [" ", "[", "☐", "☑", "◯", "◉"]
+        let unnumberedKeywords = [
+            "yes", "no", "trust", "exit", "quit", "allow", "deny", "proceed", "cancel",
+            "submit", "next", "back", "skip", "other", "type something", "chat about this",
+            "confirm", "decline", "reject", "approve", "continue", "keep", "discard"
+        ]
+
+        var drafts: [DraftOption] = []
+        var sawBlankAfterOption = false
+        var crossedDivider = false
+
+        for idx in range {
+            if dividerIndices.contains(idx) {
+                if !drafts.isEmpty { crossedDivider = true }
+                continue
+            }
+            let rawLine = strippedLines[idx]
+            let trimmed = trimmedLines[idx]
+            if trimmed.isEmpty {
+                if !drafts.isEmpty { sawBlankAfterOption = true }
+                continue
+            }
+
+            let indent = rawLine.prefix(while: { $0 == " " || $0 == "\t" }).count
+            var working = trimmed
+            var isSelected = false
+            if let first = working.first, cursorGlyphs.contains(first) {
+                let afterCursor = working.dropFirst()
+                if let second = afterCursor.first, (second.isNumber || cursorFollowers.contains(second)) {
+                    isSelected = true
+                    working = String(afterCursor).trimmingCharacters(in: .whitespaces)
+                }
+            }
+
+            // Skip question tab bars like "☐ 測試項目  Submit" or "← ☐ Q1  ☐ Q2  Submit →".
+            let boxGlyphCount = trimmed.filter { $0 == "☐" || $0 == "☑" }.count
+            if !isSelected && (boxGlyphCount >= 2 || (boxGlyphCount == 1 && trimmed.lowercased().contains("submit"))) {
+                continue
+            }
+
+            var number: Int?
+            var isChecked: Bool?
+            if let numParsed = parseNumberPrefix(working) {
+                number = numParsed.number
+                working = numParsed.rest
+                if let cb = parseCheckboxPrefix(working) {
+                    isChecked = cb.checked
+                    working = cb.rest
+                }
+            } else if let cb = parseCheckboxPrefix(working) {
+                isChecked = cb.checked
+                working = cb.rest
+                if let numParsed = parseNumberPrefix(working) {
+                    number = numParsed.number
+                    working = numParsed.rest
+                }
+            }
+
+            let label = working.trimmingCharacters(in: .whitespaces)
+            let lowerLabel = label.lowercased()
+
+            let isUnnumberedOption: Bool
+            if number == nil && isChecked == nil && allowUnnumberedApproval && !label.isEmpty
+                && !label.contains("?") && !label.hasSuffix(":") && label.count <= 72 {
+                if isSelected {
+                    isUnnumberedOption = true
+                } else {
+                    let matchesKeyword = unnumberedKeywords.contains { kw in
+                        lowerLabel == kw
+                            || lowerLabel.hasPrefix(kw + " ")
+                            || lowerLabel.hasPrefix(kw + ",")
+                            || lowerLabel.hasPrefix(kw + ".")
+                    }
+                    isUnnumberedOption = matchesKeyword
+                        || lowerLabel.contains("trust this folder")
+                        || lowerLabel.contains("no, exit")
+                }
+            } else {
+                isUnnumberedOption = false
+            }
+
+            let isOptionLine = !label.isEmpty && (number != nil || isChecked != nil || isUnnumberedOption)
+            if isOptionLine {
+                if crossedDivider {
+                    let continuesSequence = (number != nil && drafts.last?.number != nil && number == (drafts.last?.number ?? -1) + 1)
+                    if !continuesSequence {
+                        drafts.removeAll()
+                    }
+                    crossedDivider = false
+                }
+                drafts.append(DraftOption(
+                    number: number,
+                    label: label,
+                    description: nil,
+                    isSelected: isSelected,
+                    isChecked: isChecked,
+                    indent: indent,
+                    lineIndex: idx
+                ))
+                sawBlankAfterOption = false
+            } else if !drafts.isEmpty && !crossedDivider && !sawBlankAfterOption {
+                let lastIndent = drafts[drafts.count - 1].indent
+                if indent >= lastIndent + 2 && !trimmed.hasSuffix("?") && !trimmed.hasSuffix("？") {
+                    if let existing = drafts[drafts.count - 1].description {
+                        drafts[drafts.count - 1].description = existing + " " + trimmed
+                    } else {
+                        drafts[drafts.count - 1].description = trimmed
+                    }
+                }
+            }
+        }
+
+        let options = drafts.enumerated().map { idx, item in
+            InteractivePromptOption(
+                id: idx,
+                number: item.number,
+                label: item.label,
+                description: item.description,
+                isSelected: item.isSelected,
+                isChecked: item.isChecked,
+                isFreeText: isFreeTextOptionLabel(item.label)
+            )
+        }
+        return ExtractedOptionsResult(options: options, firstOptionLine: drafts.first?.lineIndex)
+    }
+
+    private static func parseNumberPrefix(_ text: String) -> (number: Int, rest: String)? {
+        var digits = ""
+        var idx = text.startIndex
+        while idx < text.endIndex && text[idx].isNumber && digits.count < 2 {
+            digits.append(text[idx])
+            idx = text.index(after: idx)
+        }
+        guard !digits.isEmpty, idx < text.endIndex else { return nil }
+        let sep = text[idx]
+        guard sep == "." || sep == ")" else { return nil }
+        let afterSep = text.index(after: idx)
+        guard afterSep < text.endIndex, text[afterSep] == " " || text[afterSep] == "\t" else { return nil }
+        guard let num = Int(digits) else { return nil }
+        let rest = String(text[afterSep...]).trimmingCharacters(in: .whitespaces)
+        return (num, rest)
+    }
+
+    private static func parseCheckboxPrefix(_ text: String) -> (checked: Bool, rest: String)? {
+        if text.hasPrefix("[ ] ") || text == "[ ]" {
+            return (false, String(text.dropFirst(3)).trimmingCharacters(in: .whitespaces))
+        }
+        let checkedBrackets = ["[x] ", "[X] ", "[✓] ", "[✔] "]
+        for prefix in checkedBrackets where text.hasPrefix(prefix) {
+            return (true, String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces))
+        }
+        if let first = text.first {
+            let uncheckedGlyphs: Set<Character> = ["☐", "◯", "○"]
+            let checkedGlyphs: Set<Character> = ["☑", "✓", "✔"]
+            let after = text.dropFirst()
+            if after.first == " " {
+                if uncheckedGlyphs.contains(first) {
+                    return (false, String(after).trimmingCharacters(in: .whitespaces))
+                }
+                if checkedGlyphs.contains(first) {
+                    return (true, String(after).trimmingCharacters(in: .whitespaces))
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isFreeTextOptionLabel(_ label: String) -> Bool {
+        let lower = label.lowercased()
+        let prefixes = ["type something", "other (", "other:", "tell claude what to do", "tell codex what to do"]
+        if lower == "other" || prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+        let needles = ["tell codex what to do differently", "none of the above", "自訂", "輸入其他"]
+        return needles.contains(where: { lower.contains($0) })
+    }
+
     private static func cleanActivityLine(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimChars = CharacterSet(charactersIn: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✶✻✽✢✳✹◐◓◑◒•· ")
@@ -363,13 +951,117 @@ public enum TerminalInputInjector {
         return text.count > 52 ? String(text.prefix(52)) + "…" : text
     }
 
+    private static func moveCursorInTmux(tmuxURL: URL, paneId: String, to targetIndex: Int) -> (prompt: InteractivePromptSnapshot?, error: String?) {
+        guard let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
+              let initial = parseInteractivePrompt(paneTail: visible),
+              targetIndex >= 0, targetIndex < initial.options.count else {
+            return (nil, "互動選單已變更或關閉，請稍候再試")
+        }
+
+        let currentIdx = initial.selectedIndex ?? 0
+        let delta = targetIndex - currentIdx
+        if delta != 0 {
+            let navKey = delta > 0 ? "Down" : "Up"
+            for step in 0..<abs(delta) {
+                if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, navKey]) { return (nil, err) }
+                if step + 1 < abs(delta) { Thread.sleep(forTimeInterval: 0.09) }
+            }
+            Thread.sleep(forTimeInterval: 0.16)
+        }
+
+        // Verify live cursor landed on targetIndex; nudge once if off by 1-2 rows.
+        guard let afterVisible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
+              var current = parseInteractivePrompt(paneTail: afterVisible) else {
+            return (initial, nil)
+        }
+
+        if let actual = current.selectedIndex, actual != targetIndex {
+            let fixDelta = targetIndex - actual
+            if abs(fixDelta) <= 2 {
+                let navKey = fixDelta > 0 ? "Down" : "Up"
+                for step in 0..<abs(fixDelta) {
+                    _ = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, navKey])
+                    if step + 1 < abs(fixDelta) { Thread.sleep(forTimeInterval: 0.09) }
+                }
+                Thread.sleep(forTimeInterval: 0.16)
+                if let retryVisible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
+                   let retryPrompt = parseInteractivePrompt(paneTail: retryVisible) {
+                    current = retryPrompt
+                }
+            }
+        }
+
+        if let finalIdx = current.selectedIndex, finalIdx != targetIndex {
+            return (current, "游標未能移至第 \(targetIndex + 1) 項（目前在第 \(finalIdx + 1) 項），未送出確認；請重試或點「跳轉」。")
+        }
+        return (current, nil)
+    }
+
+    private static func selectOptionInTmux(paneId: String, targetIndex: Int, submit: Bool) -> String? {
+        guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return "找不到 tmux 指令" }
+        guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else { return "目標終端機進程已結束" }
+
+        let moved = moveCursorInTmux(tmuxURL: tmuxURL, paneId: paneId, to: targetIndex)
+        if let err = moved.error { return err }
+
+        let actionKey = submit ? "C-m" : "Space"
+        return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, actionKey])
+    }
+
+    private static func submitFreeTextInTmux(paneId: String, targetIndex: Int, text: String) -> String? {
+        guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return "找不到 tmux 指令" }
+        guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else { return "目標終端機進程已結束" }
+
+        let moved = moveCursorInTmux(tmuxURL: tmuxURL, paneId: paneId, to: targetIndex)
+        if let err = moved.error { return err }
+
+        let targetLabel = (moved.prompt?.options.indices.contains(targetIndex) == true)
+            ? moved.prompt?.options[targetIndex].label.lowercased() ?? ""
+            : ""
+        let needsEnterToActivate = targetLabel.contains("none of the above")
+            || targetLabel.contains("tell codex")
+            || targetLabel.contains("tell claude")
+
+        if needsEnterToActivate {
+            if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"]) { return err }
+            Thread.sleep(forTimeInterval: 0.20)
+        }
+
+        let singleLine = text.replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ")
+        let buf = "ap-ft-\(UUID().uuidString.prefix(8))"
+        let pasted = runTmux(tmuxURL, args: ["load-buffer", "-b", buf, "-"], stdinData: Data(singleLine.utf8))
+            ?? runTmux(tmuxURL, args: ["paste-buffer", "-d", "-p", "-b", buf, "-t", paneId])
+        if pasted != nil, let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", singleLine]) {
+            return err
+        }
+
+        Thread.sleep(forTimeInterval: 0.24)
+        if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"]) { return err }
+
+        Thread.sleep(forTimeInterval: 0.22)
+        if let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
+           let stillPrompt = parseInteractivePrompt(paneTail: visible),
+           stillPrompt.selectedIndex == targetIndex {
+            let probe = String(singleLine.suffix(min(18, singleLine.count)))
+            if visible.contains(probe) {
+                _ = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+            }
+        }
+        return nil
+    }
+
     private static func sendTextToTmux(paneId: String, text: String) -> String? {
         guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return "找不到 tmux 指令" }
         guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else { return "目標終端機進程已結束，訊息未送出" }
 
-        if let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId),
-           parsePaneActivity(paneTail: visible).isWaitingApproval {
-            return "終端正等待「信任資料夾／權限確認」，請先點「✓ 同意」再送出訊息"
+        if let visible = captureTmuxPaneVisible(tmuxURL: tmuxURL, paneId: paneId) {
+            let activity = parsePaneActivity(paneTail: visible)
+            if activity.isWaitingApproval {
+                if activity.interactivePrompt?.kind == .question {
+                    return "終端正等待你選擇回答，請先點上方選項（或在自訂欄輸入）再送出一般訊息"
+                }
+                return "終端正等待「信任資料夾／權限確認」，請先點上方選項或「✓ 同意」再送出訊息"
+            }
         }
 
         let singleLine = text.replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ")

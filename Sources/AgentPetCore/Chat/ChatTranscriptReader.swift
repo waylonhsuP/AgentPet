@@ -284,6 +284,24 @@ public enum ChatTranscriptReader {
 
     private static func summarizeToolInput(name: String, input: [String: Any]?) -> String {
         guard let input else { return name }
+        if let questions = input["questions"] as? [[String: Any]], let first = questions.first {
+            let qText = ((first["question"] as? String) ?? (first["header"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let optionLabels = (first["options"] as? [[String: Any]])?
+                .compactMap { ($0["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty } ?? []
+            var parts: [String] = []
+            if !qText.isEmpty { parts.append(qText) }
+            if !optionLabels.isEmpty { parts.append("（\(optionLabels.joined(separator: " / "))）") }
+            if questions.count > 1 { parts.append("+\(questions.count - 1) 題") }
+            let summary = parts.joined(separator: " ")
+            if !summary.isEmpty {
+                return "\(name): \(truncate(summary, limit: 110))"
+            }
+        }
+        if let qText = input["question"] as? String, !qText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "\(name): \(truncate(qText.trimmingCharacters(in: .whitespacesAndNewlines), limit: 96))"
+        }
         if let cmd = input["command"] as? String, !cmd.isEmpty { return "\(name): \(truncate64(cmd))" }
         if let path = (input["file_path"] as? String) ?? (input["path"] as? String), !path.isEmpty {
             return "\(name): \(URL(fileURLWithPath: path).lastPathComponent)"
@@ -292,7 +310,8 @@ public enum ChatTranscriptReader {
         return name
     }
 
-    private static func truncate64(_ s: String) -> String { s.count > 64 ? String(s.prefix(64)) + "…" : s }
+    private static func truncate64(_ s: String) -> String { truncate(s, limit: 64) }
+    private static func truncate(_ s: String, limit: Int) -> String { s.count > limit ? String(s.prefix(limit)) + "…" : s }
 
     private static func extractClaudeUserText(from message: [String: Any]) -> String {
         if let str = message["content"] as? String { return str }

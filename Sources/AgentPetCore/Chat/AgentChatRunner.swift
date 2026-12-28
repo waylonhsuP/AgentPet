@@ -102,9 +102,12 @@ public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var streamingReply: String = ""
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var quickActionFeedback: String?
+    @Published public private(set) var isSubmittingPromptAction: Bool = false
 
     public var effectiveModel: String? { selectedModelOverride ?? detectedModel }
     public var effectiveModelDisplay: String { AgentModelCatalog.shortDisplayName(for: effectiveModel) ?? "預設" }
+    public var activeInteractivePrompt: InteractivePromptSnapshot? { livePaneActivity.interactivePrompt }
+    public var livePaneExcerpt: String? { livePaneActivity.rawPaneTail }
 
     public var isBackgroundManagedTmux: Bool {
         if case .tmux(_, let name) = deliveryChannel { return name.hasPrefix("ap-gui-") }
@@ -112,7 +115,8 @@ public final class AgentChatSessionStore: ObservableObject {
     }
 
     public var isWaitingApproval: Bool {
-        livePaneActivity.isWaitingApproval || (agent.state == .waiting && agent.statusDetail.contains("等待確認"))
+        livePaneActivity.isWaitingApproval
+            || (agent.state == .waiting && (agent.statusDetail.contains("等待確認") || agent.statusDetail.contains("等待使用者回答")))
     }
 
     public var replyingStatusText: String {
@@ -249,7 +253,11 @@ public final class AgentChatSessionStore: ObservableObject {
                 if let sid = history.sessionId, !sid.isEmpty, self.sessionId != sid { self.sessionId = sid }
                 if let model = history.currentModel, !model.isEmpty, self.detectedModel != model { self.detectedModel = model }
                 if self.messages != history.messages { self.messages = history.messages }
-                if self.livePaneActivity.kind != paneActivity.kind { self.livePaneActivity = paneActivity }
+                if self.livePaneActivity.kind != paneActivity.kind
+                    || self.livePaneActivity.interactivePrompt != paneActivity.interactivePrompt
+                    || self.livePaneActivity.rawPaneTail != paneActivity.rawPaneTail {
+                    self.livePaneActivity = paneActivity
+                }
                 if !self.hasLoadedInitialHistory { self.hasLoadedInitialHistory = true }
                 self.reconcileSentPendingMessages(with: history.messages)
                 self.syncReplyingState()
@@ -384,11 +392,97 @@ public final class AgentChatSessionStore: ObservableObject {
         }
         Task.detached(priority: .userInitiated) { [weak self] in
             let err = TerminalInputInjector.sendQuickKey(key, via: channel)
+            if err == nil { try? await Task.sleep(nanoseconds: 150_000_000) }
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 if let err { self.errorMessage = err } else {
                     self.fastRefreshUntil = Date().addingTimeInterval(15)
                     self.showQuickFeedback("已送出「\(key.label)」")
+                    self.refreshHistory()
+                    self.onTurnActivity?()
+                }
+            }
+        }
+    }
+
+    public func selectPromptOption(index: Int, toggleOnly: Bool = false) {
+        guard !isSubmittingPromptAction else { return }
+        errorMessage = nil
+        if agent.isDemo {
+            showQuickFeedback(toggleOnly ? "（Demo）已切換選項 \(index + 1)" : "（Demo）已選擇選項 \(index + 1)")
+            return
+        }
+        let channel = deliveryChannel
+        guard channel.supportsQuickKeys else {
+            errorMessage = "僅支援在 tmux / iTerm2 / Terminal 即時模式操作互動選單"; return
+        }
+        isSubmittingPromptAction = true
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let err = TerminalInputInjector.selectInteractiveOption(at: index, submit: !toggleOnly, via: channel)
+            if err == nil { try? await Task.sleep(nanoseconds: 160_000_000) }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isSubmittingPromptAction = false
+                if let err {
+                    self.errorMessage = err
+                } else {
+                    self.fastRefreshUntil = Date().addingTimeInterval(18)
+                    self.showQuickFeedback(toggleOnly ? "已切換第 \(index + 1) 項" : "已選擇第 \(index + 1) 項")
+                    self.refreshHistory()
+                    self.onTurnActivity?()
+                }
+            }
+        }
+    }
+
+    public func submitPromptFreeText(index: Int, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isSubmittingPromptAction else { return }
+        errorMessage = nil
+        if agent.isDemo { showQuickFeedback("（Demo）已送出自訂回答"); return }
+        let channel = deliveryChannel
+        guard channel.supportsQuickKeys else {
+            errorMessage = "僅支援在 tmux / iTerm2 / Terminal 即時模式送出自訂回答"; return
+        }
+        isSubmittingPromptAction = true
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let err = TerminalInputInjector.submitFreeTextOption(at: index, text: trimmed, via: channel)
+            if err == nil { try? await Task.sleep(nanoseconds: 180_000_000) }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isSubmittingPromptAction = false
+                if let err {
+                    self.errorMessage = err
+                } else {
+                    self.fastRefreshUntil = Date().addingTimeInterval(18)
+                    self.showQuickFeedback("已送出自訂回答")
+                    self.refreshHistory()
+                    self.onTurnActivity?()
+                }
+            }
+        }
+    }
+
+    public func submitMultiSelectPrompt() {
+        guard !isSubmittingPromptAction else { return }
+        errorMessage = nil
+        if agent.isDemo { showQuickFeedback("（Demo）已確認送出選項"); return }
+        let channel = deliveryChannel
+        guard channel.supportsQuickKeys else {
+            errorMessage = "僅支援在 tmux / iTerm2 / Terminal 即時模式操作互動選單"; return
+        }
+        isSubmittingPromptAction = true
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let err = TerminalInputInjector.submitInteractivePrompt(via: channel)
+            if err == nil { try? await Task.sleep(nanoseconds: 160_000_000) }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isSubmittingPromptAction = false
+                if let err {
+                    self.errorMessage = err
+                } else {
+                    self.fastRefreshUntil = Date().addingTimeInterval(18)
+                    self.showQuickFeedback("已送出選項")
                     self.refreshHistory()
                     self.onTurnActivity?()
                 }
