@@ -5,12 +5,16 @@ import AgentPetCore
 /// Floating borderless dark-glass chat drawer that accepts full keyboard & IME input
 /// while floating over all Spaces without forcing you to switch to Terminal or Zed.
 final class ChatPanel: NSPanel {
+    static let defaultSize = NSSize(width: 360, height: 446)
+    static let minPanelSize = NSSize(width: 320, height: 340)
+    static let maxPanelSize = NSSize(width: 960, height: 960)
+
     var onEscape: (() -> Void)?
 
     init(size: NSSize) {
         super.init(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -24,6 +28,8 @@ final class ChatPanel: NSPanel {
         hidesOnDeactivate = false
         isMovableByWindowBackground = true
         animationBehavior = .utilityWindow
+        minSize = Self.minPanelSize
+        maxSize = Self.maxPanelSize
     }
 
     override var canBecomeKey: Bool { true }
@@ -47,10 +53,13 @@ final class ChatPanel: NSPanel {
     }
 }
 
-/// Manages opening, switching, live-updating, and positioning the floating mini chat drawer.
+/// Manages opening, switching, live-updating, resizing, and positioning the floating mini chat drawer.
 @MainActor
-final class ChatPanelController {
-    private let panelSize = NSSize(width: 360, height: 446)
+final class ChatPanelController: NSObject, NSWindowDelegate {
+    private static let savedWidthKey = "agentpet.chatPanel.width"
+    private static let savedHeightKey = "agentpet.chatPanel.height"
+
+    private var panelSize: NSSize
     private let panel: ChatPanel
     private let hostingView = NSHostingView(rootView: AnyView(EmptyView()))
 
@@ -63,11 +72,18 @@ final class ChatPanelController {
     var onResumeBusyChanged: ((Int32, Bool) -> Void)?
     var onActiveAgentChanged: ((String?) -> Void)?
 
-    init() {
-        self.panel = ChatPanel(size: panelSize)
+    override init() {
+        let initialSize = Self.loadSavedSize()
+        self.panelSize = initialSize
+        self.panel = ChatPanel(size: initialSize)
+        super.init()
+
         hostingView.wantsLayer = true
         hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        hostingView.autoresizingMask = [.width, .height]
+        hostingView.sizingOptions = []
         panel.contentView = hostingView
+        panel.delegate = self
 
         panel.onEscape = { [weak self] in
             self?.close()
@@ -135,6 +151,12 @@ final class ChatPanelController {
             },
             onClose: { [weak self] in
                 self?.close()
+            },
+            onResizeFinished: { [weak self] newSize in
+                self?.persistSize(newSize)
+            },
+            onResetSize: { [weak self] in
+                self?.resetToDefaultSize()
             }
         )
 
@@ -157,6 +179,15 @@ final class ChatPanelController {
         pendingRelaunchRebind = nil
         onActiveAgentChanged?(nil)
         panel.orderOut(nil)
+    }
+
+    /// Resets the chat drawer back to its default compact size while keeping its top-left corner anchored.
+    func resetToDefaultSize() {
+        let target = ChatPanel.defaultSize
+        let current = panel.frame
+        let newOriginY = current.maxY - target.height
+        panel.setFrame(NSRect(x: current.minX, y: newOriginY, width: target.width, height: target.height), display: true, animate: true)
+        persistSize(target)
     }
 
     /// Applies a model switch directly to the active chat drawer if it matches `agentId`.
@@ -199,19 +230,60 @@ final class ChatPanelController {
         }
     }
 
+    // MARK: - NSWindowDelegate
+
+    func windowDidResize(_ notification: Notification) {
+        let currentSize = Self.clampedSize(panel.frame.size)
+        panelSize = currentSize
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        persistSize(panel.frame.size)
+    }
+
+    // MARK: - Sizing & Positioning
+
+    private static func clampedSize(_ raw: NSSize) -> NSSize {
+        NSSize(
+            width: min(max(raw.width, ChatPanel.minPanelSize.width), ChatPanel.maxPanelSize.width),
+            height: min(max(raw.height, ChatPanel.minPanelSize.height), ChatPanel.maxPanelSize.height)
+        )
+    }
+
+    private static func loadSavedSize() -> NSSize {
+        let defaults = UserDefaults.standard
+        let w = defaults.double(forKey: savedWidthKey)
+        let h = defaults.double(forKey: savedHeightKey)
+        guard w > 0, h > 0 else { return ChatPanel.defaultSize }
+        return clampedSize(NSSize(width: w, height: h))
+    }
+
+    private func persistSize(_ raw: NSSize) {
+        let clamped = Self.clampedSize(raw)
+        panelSize = clamped
+        let defaults = UserDefaults.standard
+        defaults.set(Double(clamped.width), forKey: Self.savedWidthKey)
+        defaults.set(Double(clamped.height), forKey: Self.savedHeightKey)
+    }
+
     private func positionPanel(relativeTo anchorRect: NSRect) {
         let screen = NSScreen.screens.first { $0.frame.intersects(anchorRect) } ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        var x = anchorRect.midX - panelSize.width / 2.0
-        x = min(max(x, visible.minX + 12), visible.maxX - panelSize.width - 12)
+        let effectiveSize = NSSize(
+            width: min(panelSize.width, max(ChatPanel.minPanelSize.width, visible.width - 24)),
+            height: min(panelSize.height, max(ChatPanel.minPanelSize.height, visible.height - 24))
+        )
+
+        var x = anchorRect.midX - effectiveSize.width / 2.0
+        x = min(max(x, visible.minX + 12), visible.maxX - effectiveSize.width - 12)
 
         // Prefer opening directly above the clicked character; flip below if near top of screen.
         var y = anchorRect.maxY + 12
-        if y + panelSize.height > visible.maxY - 12 {
-            y = max(visible.minY + 12, anchorRect.minY - panelSize.height - 12)
+        if y + effectiveSize.height > visible.maxY - 12 {
+            y = max(visible.minY + 12, anchorRect.minY - effectiveSize.height - 12)
         }
 
-        panel.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: panelSize), display: true)
+        panel.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: effectiveSize), display: true)
     }
 }

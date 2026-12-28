@@ -251,6 +251,7 @@ public final class AgentChatSessionStore: ObservableObject {
     private var isDrainingQueue = false
     private var activeChildPid: Int32?
     private var demoMessages: [ChatMessage] = []
+    private var baselineUserIdsByPendingId: [String: Set<String>] = [:]
 
     public init(agent: AgentInstance) {
         self.agent = agent
@@ -391,26 +392,94 @@ public final class AgentChatSessionStore: ObservableObject {
         }
     }
 
-    /// Removes `.sent` pending bubbles individually once each text appears in the on-disk transcript (or after 35s grace).
+    /// Normalizes newlines and repeated whitespace so multiline outgoing messages match
+    /// single-line tmux-injected user entries in on-disk CLI transcripts.
+    nonisolated public static func normalizedMatchText(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    /// Pure reconciliation filter (unit-testable): removes `.sending` and `.sent` pending bubbles
+    /// the instant a matching NEW on-disk user message (not present in that item's pre-send baseline)
+    /// appears in `diskMessages`, preventing any duplicate-bubble flash even while the CLI is still
+    /// finishing its send/settle delay.
+    nonisolated public static func filterReconciledPendingMessages(
+        pending: [PendingOutgoingMessage],
+        diskMessages: [ChatMessage],
+        baselineUserIdsByPendingId: [String: Set<String>],
+        now: Date = Date()
+    ) -> (remaining: [PendingOutgoingMessage], reconciledIds: Set<String>) {
+        guard !pending.isEmpty else { return ([], []) }
+
+        let diskUsers = diskMessages.filter { $0.role == .user }
+        var consumedDiskIds = Set<String>()
+        var reconciledIds = Set<String>()
+        var remaining: [PendingOutgoingMessage] = []
+
+        for item in pending {
+            switch item.state {
+            case .queued, .failed:
+                // Never auto-remove queued (not yet sent) or failed (needs Retry/Dismiss) bubbles.
+                remaining.append(item)
+
+            case .sending:
+                let needle = normalizedMatchText(item.text)
+                let baseline = baselineUserIdsByPendingId[item.id] ?? []
+                if let matched = diskUsers.first(where: { msg in
+                    !baseline.contains(msg.id)
+                        && !consumedDiskIds.contains(msg.id)
+                        && !needle.isEmpty
+                        && normalizedMatchText(msg.text).contains(needle)
+                }) {
+                    consumedDiskIds.insert(matched.id)
+                    reconciledIds.insert(item.id)
+                } else {
+                    remaining.append(item)
+                }
+
+            case .sent(let sentAt):
+                let needle = normalizedMatchText(item.text)
+                let baseline = baselineUserIdsByPendingId[item.id]
+                let candidateUsers: [ChatMessage]
+                if let baseline {
+                    candidateUsers = diskUsers.filter { !baseline.contains($0.id) }
+                } else {
+                    candidateUsers = Array(diskUsers.suffix(12))
+                }
+
+                if let matched = candidateUsers.first(where: { msg in
+                    !consumedDiskIds.contains(msg.id)
+                        && !needle.isEmpty
+                        && normalizedMatchText(msg.text).contains(needle)
+                }) {
+                    consumedDiskIds.insert(matched.id)
+                    reconciledIds.insert(item.id)
+                } else if now.timeIntervalSince(sentAt) > 35.0 {
+                    reconciledIds.insert(item.id)
+                } else {
+                    remaining.append(item)
+                }
+            }
+        }
+
+        return (remaining, reconciledIds)
+    }
+
+    /// Removes `.sending` / `.sent` pending bubbles atomically once each message appears in the on-disk transcript.
     private func reconcileSentPendingMessages(with diskMessages: [ChatMessage]) {
         guard !pendingMessages.isEmpty else { return }
-        let now = Date()
-        let recentUserTexts = diskMessages.suffix(12)
-            .filter { $0.role == .user }
-            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-        let filtered = pendingMessages.filter { item in
-            guard case .sent(let sentAt) = item.state else {
-                // Keep `.queued`, `.sending`, and `.failed` items visible until processed/dismissed!
-                return true
-            }
-            let appearedInLog = recentUserTexts.contains { $0.contains(item.text) }
-            if appearedInLog { return false }
-            if now.timeIntervalSince(sentAt) > 35.0 { return false }
-            return true
+        let result = Self.filterReconciledPendingMessages(
+            pending: pendingMessages,
+            diskMessages: diskMessages,
+            baselineUserIdsByPendingId: baselineUserIdsByPendingId
+        )
+        for id in result.reconciledIds {
+            baselineUserIdsByPendingId.removeValue(forKey: id)
         }
-        if filtered != pendingMessages {
-            pendingMessages = filtered
+        if result.remaining != pendingMessages {
+            pendingMessages = result.remaining
         }
     }
 
@@ -426,8 +495,14 @@ public final class AgentChatSessionStore: ObservableObject {
         isSending = false
         isDrainingQueue = false
         pendingMessages.removeAll { item in
-            if case .queued = item.state { return true }
-            if case .sending = item.state { return true }
+            if case .queued = item.state {
+                baselineUserIdsByPendingId.removeValue(forKey: item.id)
+                return true
+            }
+            if case .sending = item.state {
+                baselineUserIdsByPendingId.removeValue(forKey: item.id)
+                return true
+            }
             return false
         }
         streamingReply = ""
@@ -444,6 +519,7 @@ public final class AgentChatSessionStore: ObservableObject {
     /// Dismisses a failed outgoing message bubble from the drawer.
     public func dismissPendingMessage(id: String) {
         pendingMessages.removeAll { $0.id == id }
+        baselineUserIdsByPendingId.removeValue(forKey: id)
     }
 
     /// Switches the agent's model safely WITHOUT injecting crash-prone `/model` commands into background TUIs:
@@ -585,6 +661,7 @@ public final class AgentChatSessionStore: ObservableObject {
 
         isDrainingQueue = true
         let item = pendingMessages[nextIdx]
+        baselineUserIdsByPendingId[item.id] = Set(messages.filter { $0.role == .user }.map(\.id))
         pendingMessages[nextIdx].state = .sending
         syncReplyingState()
 
@@ -612,18 +689,22 @@ public final class AgentChatSessionStore: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isDrainingQueue = false
-                    if let idx = self.pendingMessages.firstIndex(where: { $0.id == item.id }) {
-                        if let err {
+                    if let err {
+                        if let idx = self.pendingMessages.firstIndex(where: { $0.id == item.id }) {
                             self.pendingMessages[idx].state = .failed(err)
-                            self.errorMessage = err
-                        } else {
-                            let now = Date()
-                            self.pendingMessages[idx].state = .sent(now)
-                            self.lastDeliveredAt = now
-                            self.showQuickFeedback("已送進原視窗")
-                            self.refreshHistory()
-                            self.onTurnActivity?()
                         }
+                        self.errorMessage = err
+                    } else {
+                        let now = Date()
+                        if let idx = self.pendingMessages.firstIndex(where: { $0.id == item.id }) {
+                            self.pendingMessages[idx].state = .sent(now)
+                            // Reconcile immediately against already-loaded messages so there is zero duplicate frame.
+                            self.reconcileSentPendingMessages(with: self.messages)
+                        }
+                        self.lastDeliveredAt = now
+                        self.showQuickFeedback("已送進原視窗")
+                        self.refreshHistory()
+                        self.onTurnActivity?()
                     }
                     self.syncReplyingState()
                     self.drainOutgoingQueue()
@@ -771,9 +852,18 @@ public final class AgentChatSessionStore: ObservableObject {
                     }
                     self.streamingReply = ""
                 } else {
+                    let baseline = self.baselineUserIdsByPendingId.removeValue(forKey: item.id) ?? []
                     self.pendingMessages.removeAll { $0.id == item.id }
                     if !finalOut.isEmpty {
-                        self.messages.append(ChatMessage(role: .user, text: prompt, timestamp: Date()))
+                        let normalizedPrompt = Self.normalizedMatchText(prompt)
+                        let alreadyOnDisk = self.messages.contains { msg in
+                            msg.role == .user
+                                && !baseline.contains(msg.id)
+                                && Self.normalizedMatchText(msg.text).contains(normalizedPrompt)
+                        }
+                        if !alreadyOnDisk {
+                            self.messages.append(ChatMessage(role: .user, text: prompt, timestamp: Date()))
+                        }
                         self.messages.append(ChatMessage(role: .assistant, text: finalOut, timestamp: Date()))
                     }
                     self.streamingReply = ""

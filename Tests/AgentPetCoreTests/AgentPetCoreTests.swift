@@ -909,4 +909,44 @@ final class AgentPetCoreTests: XCTestCase {
         """
         XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: negativeOnly), ["Down", "C-m"])
     }
+
+    func testPendingMessageReconciliationPreventsDuplicateFlash() {
+        let now = Date()
+        let oldUser = ChatMessage(id: "u-old", role: .user, text: "ok", timestamp: now.addingTimeInterval(-60))
+
+        // 1. Even while still `.sending`, once a NEW on-disk user message arrives, reconcile it immediately!
+        let sendingItem = PendingOutgoingMessage(id: "p1", text: "第一行\n第二行", state: .sending)
+        let newMultilineOnDisk = ChatMessage(id: "u-new-1", role: .user, text: "第一行 第二行", timestamp: now)
+        let r1 = AgentChatSessionStore.filterReconciledPendingMessages(
+            pending: [sendingItem],
+            diskMessages: [oldUser, newMultilineOnDisk],
+            baselineUserIdsByPendingId: ["p1": ["u-old"]],
+            now: now
+        )
+        XCTAssertTrue(r1.remaining.isEmpty)
+        XCTAssertEqual(r1.reconciledIds, ["p1"])
+
+        // 2. Repeated identical text ("ok") must NOT be falsely removed by an older baseline "ok" before the new one appears.
+        let sendingRepeat = PendingOutgoingMessage(id: "p2", text: "ok", state: .sending)
+        let r2 = AgentChatSessionStore.filterReconciledPendingMessages(
+            pending: [sendingRepeat],
+            diskMessages: [oldUser],
+            baselineUserIdsByPendingId: ["p2": ["u-old"]],
+            now: now
+        )
+        XCTAssertEqual(r2.remaining.count, 1)
+        XCTAssertTrue(r2.reconciledIds.isEmpty)
+
+        // 3. Queued item behind a sending item with the same text stays queued while only the sending item reconciles.
+        let queuedRepeat = PendingOutgoingMessage(id: "p3", text: "ok", state: .queued)
+        let newRepeatOnDisk = ChatMessage(id: "u-new-2", role: .user, text: "ok", timestamp: now)
+        let r3 = AgentChatSessionStore.filterReconciledPendingMessages(
+            pending: [sendingRepeat, queuedRepeat],
+            diskMessages: [oldUser, newRepeatOnDisk],
+            baselineUserIdsByPendingId: ["p2": ["u-old"]],
+            now: now
+        )
+        XCTAssertEqual(r3.remaining.map(\.id), ["p3"])
+        XCTAssertEqual(r3.reconciledIds, ["p2"])
+    }
 }

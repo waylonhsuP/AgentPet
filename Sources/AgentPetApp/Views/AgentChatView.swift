@@ -10,6 +10,8 @@ struct AgentChatView: View {
     let onFocusHost: (AgentInstance) -> Void
     let onOpenInIDE: (AgentInstance) -> Void
     let onClose: () -> Void
+    var onResizeFinished: (NSSize) -> Void = { _ in }
+    var onResetSize: () -> Void = {}
 
     @State private var draftText: String = ""
     @State private var isEditingCustomModel: Bool = false
@@ -41,7 +43,7 @@ struct AgentChatView: View {
             Divider().background(Color.white.opacity(0.12))
             composerBar
         }
-        .frame(width: 360, height: 446)
+        .frame(minWidth: 320, maxWidth: .infinity, minHeight: 340, maxHeight: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Color(red: 0.09, green: 0.10, blue: 0.14).opacity(0.95))
@@ -50,6 +52,13 @@ struct AgentChatView: View {
                         .strokeBorder(store.agent.theme.accentColor.swiftUIColor.opacity(0.42), lineWidth: 1)
                 )
         )
+        .overlay(alignment: .bottomTrailing) {
+            ChatResizeGrip(
+                onResizeFinished: onResizeFinished,
+                onResetSize: onResetSize
+            )
+            .padding(3)
+        }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onAppear {
             Task { @MainActor in
@@ -550,6 +559,7 @@ struct AgentChatView: View {
                         .lineLimit(1)
                 }
             }
+            .padding(.trailing, 14)
             .font(.system(size: 9.5, design: .monospaced))
             .foregroundColor(.white.opacity(0.48))
         }
@@ -822,6 +832,109 @@ private struct AgentApprovalBubble: View {
                     )
             )
             Spacer(minLength: 28)
+        }
+    }
+}
+
+/// Subtle bottom-right diagonal resize grip overlaid on the borderless chat panel.
+/// Drag to resize freely (top-left anchored); double-click to reset to default size.
+private struct ChatResizeGrip: View {
+    let onResizeFinished: (NSSize) -> Void
+    let onResetSize: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        ZStack {
+            Path { path in
+                // Three crisp diagonal grip lines in the bottom-right corner.
+                path.move(to: CGPoint(x: 13, y: 5))
+                path.addLine(to: CGPoint(x: 5, y: 13))
+                path.move(to: CGPoint(x: 13, y: 9))
+                path.addLine(to: CGPoint(x: 9, y: 13))
+                path.move(to: CGPoint(x: 13, y: 12.5))
+                path.addLine(to: CGPoint(x: 12.5, y: 13))
+            }
+            .stroke(
+                Color.white.opacity(isHovered ? 0.65 : 0.28),
+                style: StrokeStyle(lineWidth: 1.15, lineCap: .round)
+            )
+
+            WindowResizeHandleOverlay(
+                onResizeFinished: onResizeFinished,
+                onResetSize: onResetSize
+            )
+        }
+        .frame(width: 16, height: 16)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help("拖曳邊緣或右下角調整大小（雙擊恢復預設大小）")
+    }
+}
+
+private struct WindowResizeHandleOverlay: NSViewRepresentable {
+    let onResizeFinished: (NSSize) -> Void
+    let onResetSize: () -> Void
+
+    func makeNSView(context: Context) -> ResizeDragNSView {
+        let view = ResizeDragNSView()
+        view.onResizeFinished = onResizeFinished
+        view.onResetSize = onResetSize
+        return view
+    }
+
+    func updateNSView(_ nsView: ResizeDragNSView, context: Context) {
+        nsView.onResizeFinished = onResizeFinished
+        nsView.onResetSize = onResetSize
+    }
+
+    final class ResizeDragNSView: NSView {
+        var onResizeFinished: ((NSSize) -> Void)?
+        var onResetSize: (() -> Void)?
+
+        private var startMouseScreen: NSPoint = .zero
+        private var startWindowFrame: NSRect = .zero
+        private var isDragging: Bool = false
+
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 {
+                isDragging = false
+                onResetSize?()
+                return
+            }
+            guard let window else { return }
+            isDragging = true
+            startMouseScreen = NSEvent.mouseLocation
+            startWindowFrame = window.frame
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard isDragging, let window else { return }
+            let current = NSEvent.mouseLocation
+            let dx = current.x - startMouseScreen.x
+            let dy = startMouseScreen.y - current.y
+
+            let minSize = window.minSize
+            let maxSize = window.maxSize
+            let clampedWidth = min(max(startWindowFrame.width + dx, minSize.width), maxSize.width)
+            let clampedHeight = min(max(startWindowFrame.height + dy, minSize.height), maxSize.height)
+            let newOriginY = startWindowFrame.maxY - clampedHeight
+
+            window.setFrame(
+                NSRect(x: startWindowFrame.minX, y: newOriginY, width: clampedWidth, height: clampedHeight),
+                display: true
+            )
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard isDragging else { return }
+            isDragging = false
+            if let window {
+                onResizeFinished?(window.frame.size)
+            }
         }
     }
 }
