@@ -77,18 +77,18 @@ public enum ShellRunner {
 
         readGroup.enter()
         ioQueue.async {
-            outBox.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+            outBox.set((try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data())
             readGroup.leave()
         }
         readGroup.enter()
         ioQueue.async {
-            errBox.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
+            errBox.set((try? stderrPipe.fileHandleForReading.readToEnd()) ?? Data())
             readGroup.leave()
         }
 
         if let stdinData, let stdinPipe {
             ioQueue.async {
-                stdinPipe.fileHandleForWriting.write(stdinData)
+                try? stdinPipe.fileHandleForWriting.write(contentsOf: stdinData)
                 try? stdinPipe.fileHandleForWriting.close()
             }
         }
@@ -291,7 +291,7 @@ public enum ShellRunner {
         if let found = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
             return URL(fileURLWithPath: found)
         }
-        if let resolved = output(userShellPath(), ["-lc", "command -v -- \"$1\"", "_", command], requireZeroExit: true)?
+        if let resolved = output(userShellPath(), ["-lc", "command -v -- \"$1\"", "_", command], requireZeroExit: true, timeout: 3.5)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !resolved.isEmpty, fm.isExecutableFile(atPath: resolved) {
             return URL(fileURLWithPath: resolved)
