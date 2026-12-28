@@ -35,7 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let statusBarController = StatusBarController(monitor: monitor, panelController: panelController)
         self.statusBarController = statusBarController
 
-        let hookServer = LocalHookServer { [weak monitor] event in
+        let controlService = AgentControlService(monitor: monitor)
+        let hookServer = LocalHookServer(controlService: controlService) { [weak monitor] event in
             Task { @MainActor in
                 monitor?.applyHookEvent(event)
             }
@@ -50,6 +51,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("[AgentPet] Hook Unix Socket: \(hookServer.socketPath)")
         if hookServer.httpPort > 0 {
             print("[AgentPet] Hook HTTP API:    http://127.0.0.1:\(hookServer.httpPort)/event")
+            print("[AgentPet] Control HTTP API: http://127.0.0.1:\(hookServer.httpPort)/agents")
+        }
+        if let tokenPath = hookServer.controlTokenPath {
+            print("[AgentPet] Control Token:    \(tokenPath)")
         }
         print("[AgentPet] 自訂 Sprite 路徑:  \(CustomSpriteLoader.defaultSpritesDirectory.path)")
     }

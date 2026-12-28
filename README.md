@@ -83,6 +83,51 @@ echo '{"pid":10001,"state":"working","detail":"Socket 即時事件"}' | nc -U /t
 
 ---
 
+## 多 Agent 協作控制面（MCP Server：`AgentPetMCP`）
+
+AgentPet 內建本機控制面 API（受 `~/.config/agentpet/control.token` 權限 `0600` 的隨機 Bearer Token 保護）與純 Swift 零依賴 MCP Server `AgentPetMCP`，讓一隻「主管 Agent（Manager）」動態啟動、派工、監控與回收多隻 Worker Agent（支援 `claude` / `codex` / `agy` 混編）。
+
+### 1. 編譯 `AgentPet` 與 `AgentPetMCP`
+
+```bash
+swift build -c release
+# 編譯完成後可執行檔位於：
+#   .build/release/AgentPet
+#   .build/release/AgentPetMCP
+```
+
+### 2. 加入 Claude Code 或 Codex CLI 設定
+
+- **Claude Code**：
+  ```bash
+  claude mcp add agentpet -- /path/to/AgentPet-Orchestrator/.build/release/AgentPetMCP
+  ```
+
+- **Codex CLI**（`~/.codex/config.toml` 或 `codex mcp add`）：
+  ```toml
+  [mcp_servers.agentpet]
+  command = "/path/to/AgentPet-Orchestrator/.build/release/AgentPetMCP"
+  ```
+  > 若更改了預設監聽埠，可透過環境變數 `AGENTPET_HTTP_PORT` 指定（預設 `17890`）。
+
+### 3. 可用 MCP Tools 與調度示範
+
+先啟動桌面版 `AgentPet`（會自動於 `~/.config/agentpet/control.token` 產生本機權杖），接著就可以在主管 Agent 對話中直接下達多工指令，例如：
+
+> 「請透過 `agentpet` MCP 開一隻 `codex` Worker 負責寫單元測試、開一隻 `claude` Worker 負責重構 API，用 `wait_for_agents` 等它們完成後整理結果，完成後用 `stop_agent` 回收。」
+
+提供 6 個工具：
+- `list_agents`：列出目前偵測到的所有 Agent 與狀態（含 `isManagedPTY`、`isWaitingApproval`）。
+- `spawn_agent`：在內建背景 PTY 啟動新 Worker（`claude` / `codex` / `agy`，預設上限 6 隻），可選填 `model` 與 `initialPrompt`。
+- `send_to_agent`：送出後續指示給指定 Worker（禁止對自己送訊息，且不可繞過權限確認）。
+- `read_agent_output`：讀取結構化對話紀錄與選填的即時 PTY 畫面／互動提問解析。
+- `wait_for_agents`：在 AgentPet 端以 0.5 秒輪詢等待目標進入 `completed` / `waiting_approval` / `exited`（不空轉消耗主管 token）。
+- `stop_agent`：僅允許回收 AgentPet 託管的背景 PTY Worker（外部終端 session 會回傳 `403 Forbidden` 保護）。
+
+> **Human-in-the-Loop 安全原則**：當 Worker 遇到資料夾信任、指令權限確認或提問時，主管 Agent 不得自動核准；`spawn_agent` / `wait_for_agents` 會回報 `waiting_approval` 狀態，由使用者直接點選桌面小人 UI 親自確認。
+
+---
+
 ## 擴充其他 CLI 或自訂角色
 
 ### 新增其他 CLI Agent

@@ -46,8 +46,21 @@ public final class AgentMonitor: ObservableObject {
     private var lastMatchedProcesses: [TrackedProcess] = []
     private var liveAgents: [AgentInstance] = []
     private var hookOverrides: [HookOverride] = []
+    private final class AgentsSnapshotBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: [AgentInstance] = []
+        func get() -> [AgentInstance] { lock.lock(); defer { lock.unlock() }; return value }
+        func set(_ newValue: [AgentInstance]) { lock.lock(); value = newValue; lock.unlock() }
+    }
+
     private var avatarByAgentId: [String: PetAvatar] = [:]
     private var unreadTracker = UnreadStateTracker()
+    private let snapshotBox = AgentsSnapshotBox()
+
+    /// Thread-safe snapshot of the most recently published agents list for background control-plane queries.
+    public nonisolated func currentAgentsSnapshot() -> [AgentInstance] {
+        snapshotBox.get()
+    }
 
     public init(
         registry: AgentRegistry = AgentRegistry(),
@@ -220,6 +233,7 @@ public final class AgentMonitor: ObservableObject {
             )
             return copy
         }
+        snapshotBox.set(agents)
     }
 
     private func avatarForAgent(id: String) -> PetAvatar {

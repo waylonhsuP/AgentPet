@@ -1393,4 +1393,478 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertFalse(idleActivity.needsLogin)
         XCTAssertEqual(idleActivity.kind, .idlePrompt)
     }
+
+    // MARK: - Multi-Agent Control Plane (Phase 1) Tests
+
+    private func sendLocalHTTPRequest(
+        port: UInt16,
+        method: String,
+        path: String,
+        headers: [String: String] = [:],
+        body: Data? = nil,
+        timeout: TimeInterval = 10.0
+    ) throws -> (statusCode: Int, body: Data) {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)\(path)"))
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = timeout
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if let body {
+            req.httpBody = body
+            if req.value(forHTTPHeaderField: "Content-Type") == nil {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            }
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        final class ResultBox: @unchecked Sendable {
+            var data: Data?
+            var response: URLResponse?
+            var error: Error?
+        }
+
+        let box = ResultBox()
+        let sem = DispatchSemaphore(value: 0)
+        session.dataTask(with: req) { data, response, error in
+            box.data = data
+            box.response = response
+            box.error = error
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeout + 2.0)
+
+        if let error = box.error { throw error }
+        let httpResp = try XCTUnwrap(box.response as? HTTPURLResponse)
+        return (httpResp.statusCode, box.data ?? Data())
+    }
+
+    func testControlServerAuthTokenPermissionsAndHealthCompatibility() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-ctrl-auth-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let tokenPath = tempDir.appendingPathComponent("control.token").path
+        let sampleAgent = AgentInstance(
+            pid: 42424,
+            providerId: "claude",
+            cliDisplayName: "Claude Code",
+            theme: .claude,
+            cwd: "/Users/demo/Workspace/AgentPet",
+            projectLabel: "AgentPet",
+            state: .working,
+            statusDetail: "Editing HookServer.swift",
+            statusSource: "claude-log",
+            lastActivity: Date()
+        )
+
+        let control = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [sampleAgent] },
+                isManagedPTY: { $0 == 42424 },
+                isProcessAlive: { $0 == 42424 }
+            )
+        )
+        let server = LocalHookServer(
+            socketPath: "",
+            httpPort: 0,
+            controlService: control,
+            controlTokenPath: tokenPath,
+            bindEphemeralHTTPPort: true,
+            onEvent: { _ in }
+        )
+        server.start()
+        defer { server.stop() }
+
+        let port = server.boundHTTPPort
+        XCTAssertGreaterThan(port, 0)
+
+        // Token file must exist with 0600 permissions and 64-char hex contents.
+        let token = try XCTUnwrap(ControlTokenStore.readToken(from: tokenPath))
+        XCTAssertEqual(token.count, 64)
+        XCTAssertEqual(token, server.activeControlToken)
+        let attrs = try fm.attributesOfItem(atPath: tokenPath)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms, 0o600)
+
+        // 1. GET /health remains unauthenticated.
+        let health = try sendLocalHTTPRequest(port: port, method: "GET", path: "/health")
+        XCTAssertEqual(health.statusCode, 200)
+
+        // 2. GET /agents without Authorization header -> 401.
+        let noAuth = try sendLocalHTTPRequest(port: port, method: "GET", path: "/agents")
+        XCTAssertEqual(noAuth.statusCode, 401)
+
+        // 3. GET /agents with wrong Bearer token -> 401.
+        let badAuth = try sendLocalHTTPRequest(
+            port: port,
+            method: "GET",
+            path: "/agents",
+            headers: ["Authorization": "Bearer wrong-token-value"]
+        )
+        XCTAssertEqual(badAuth.statusCode, 401)
+
+        // 4. GET /agents with valid Bearer token -> 200 with expected JSON schema.
+        let okAuth = try sendLocalHTTPRequest(
+            port: port,
+            method: "GET",
+            path: "/agents",
+            headers: ["Authorization": "Bearer \(token)"]
+        )
+        XCTAssertEqual(okAuth.statusCode, 200)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: okAuth.body) as? [String: Any])
+        XCTAssertEqual(json["ok"] as? Bool, true)
+        let agents = try XCTUnwrap(json["agents"] as? [[String: Any]])
+        XCTAssertEqual(agents.count, 1)
+        XCTAssertEqual(agents[0]["pid"] as? Int, 42424)
+        XCTAssertEqual(agents[0]["providerId"] as? String, "claude")
+        XCTAssertEqual(agents[0]["projectLabel"] as? String, "AgentPet")
+        XCTAssertEqual(agents[0]["state"] as? String, "working")
+        XCTAssertEqual(agents[0]["isManagedPTY"] as? Bool, true)
+        XCTAssertEqual(agents[0]["isWaitingApproval"] as? Bool, false)
+        XCTAssertNotNil(agents[0]["lastActivity"] as? String)
+
+        // 5. Stopping the server cleans up the token file.
+        server.stop()
+        XCTAssertFalse(fm.fileExists(atPath: tokenPath))
+    }
+
+    func testControlServerDeleteRefusesUnmanagedExternalPid() throws {
+        final class TerminateTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var terminatedPids: [Int32] = []
+            func record(_ pid: Int32) {
+                lock.lock(); terminatedPids.append(pid); lock.unlock()
+            }
+        }
+
+        let tracker = TerminateTracker()
+        let control = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [] },
+                isManagedPTY: { $0 == 77777 },
+                terminateManagedPTY: { pid, _ in
+                    tracker.record(pid)
+                    return true
+                }
+            )
+        )
+        let server = LocalHookServer(
+            socketPath: "",
+            httpPort: 0,
+            controlService: control,
+            controlTokenPath: nil,
+            controlToken: "test-delete-token",
+            bindEphemeralHTTPPort: true,
+            onEvent: { _ in }
+        )
+        server.start()
+        defer { server.stop() }
+
+        let auth = ["Authorization": "Bearer test-delete-token"]
+
+        // External unmanaged PID -> 403 Forbidden, terminate MUST NOT be called.
+        let externalRes = try sendLocalHTTPRequest(port: server.boundHTTPPort, method: "DELETE", path: "/agents/88888", headers: auth)
+        XCTAssertEqual(externalRes.statusCode, 403)
+        XCTAssertTrue(tracker.terminatedPids.isEmpty)
+
+        // AgentPet-managed PTY PID -> 200 OK, terminate called once.
+        let managedRes = try sendLocalHTTPRequest(port: server.boundHTTPPort, method: "DELETE", path: "/agents/77777", headers: auth)
+        XCTAssertEqual(managedRes.statusCode, 200)
+        XCTAssertEqual(tracker.terminatedPids, [77777])
+    }
+
+    func testControlServerWaitReturnsEarlyOnIdleAndExit() throws {
+        final class MutableAgentStore: @unchecked Sendable {
+            private let lock = NSLock()
+            var agents: [AgentInstance] = []
+            var alivePids: Set<Int32> = []
+            var screens: [Int32: String] = [:]
+
+            func getAgents() -> [AgentInstance] { lock.lock(); defer { lock.unlock() }; return agents }
+            func setAgents(_ list: [AgentInstance]) { lock.lock(); agents = list; lock.unlock() }
+            func isAlive(_ pid: Int32) -> Bool { lock.lock(); defer { lock.unlock() }; return alivePids.contains(pid) }
+            func setAlive(_ pids: Set<Int32>) { lock.lock(); alivePids = pids; lock.unlock() }
+            func screen(for pid: Int32) -> String? { lock.lock(); defer { lock.unlock() }; return screens[pid] }
+            func setScreen(_ text: String?, for pid: Int32) { lock.lock(); screens[pid] = text; lock.unlock() }
+        }
+
+        let store = MutableAgentStore()
+        let workerPid: Int32 = 51001
+        let workingAgent = AgentInstance(
+            pid: workerPid,
+            providerId: "codex",
+            cliDisplayName: "Codex CLI",
+            theme: .codex,
+            cwd: "/Users/demo/repo",
+            projectLabel: "repo",
+            state: .working,
+            statusDetail: "Running tests",
+            statusSource: "codex-log",
+            lastActivity: Date()
+        )
+        store.setAgents([workingAgent])
+        store.setAlive([workerPid])
+
+        let control = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { store.getAgents() },
+                isManagedPTY: { store.isAlive($0) },
+                captureVisibleScreen: { store.screen(for: $0) },
+                loadHistory: { _, _ in
+                    ChatSessionHistory(
+                        sessionId: "sess-1",
+                        transcriptPath: nil,
+                        messages: [ChatMessage(role: .assistant, text: "All unit tests passed.")]
+                    )
+                },
+                isProcessAlive: { store.isAlive($0) }
+            ),
+            configuration: .init(waitPollIntervalSeconds: 0.1)
+        )
+        let server = LocalHookServer(
+            socketPath: "",
+            httpPort: 0,
+            controlService: control,
+            controlTokenPath: nil,
+            controlToken: "test-wait-token",
+            bindEphemeralHTTPPort: true,
+            onEvent: { _ in }
+        )
+        server.start()
+        defer { server.stop() }
+
+        let auth = ["Authorization": "Bearer test-wait-token"]
+
+        // 1. Transition working -> idle after 0.25s must return well before the 10s timeout.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) {
+            var done = workingAgent
+            done.state = .idle
+            done.statusDetail = "回合完成"
+            store.setAgents([done])
+        }
+
+        let startIdle = Date()
+        let waitBody = try JSONSerialization.data(withJSONObject: [
+            "pids": [Int(workerPid)],
+            "timeoutSeconds": 10,
+            "mode": "any"
+        ])
+        let idleRes = try sendLocalHTTPRequest(
+            port: server.boundHTTPPort,
+            method: "POST",
+            path: "/agents/wait",
+            headers: auth,
+            body: waitBody
+        )
+        let idleElapsed = Date().timeIntervalSince(startIdle)
+        XCTAssertEqual(idleRes.statusCode, 200)
+        XCTAssertLessThan(idleElapsed, 3.0)
+
+        let idleJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: idleRes.body) as? [String: Any])
+        XCTAssertEqual(idleJSON["timedOut"] as? Bool, false)
+        let idleResults = try XCTUnwrap(idleJSON["results"] as? [[String: Any]])
+        XCTAssertEqual(idleResults.first?["reason"] as? String, "completed")
+        XCTAssertEqual(idleResults.first?["state"] as? String, "idle")
+        XCTAssertEqual(idleResults.first?["lastAssistantMessage"] as? String, "All unit tests passed.")
+
+        // 2. Process exit after 0.25s via POST /agents/{pid}/wait must return early with reason="exited".
+        store.setAgents([workingAgent])
+        store.setAlive([workerPid])
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) {
+            store.setAgents([])
+            store.setAlive([])
+        }
+
+        let startExit = Date()
+        let exitBody = try JSONSerialization.data(withJSONObject: ["timeoutSeconds": 10])
+        let exitRes = try sendLocalHTTPRequest(
+            port: server.boundHTTPPort,
+            method: "POST",
+            path: "/agents/\(workerPid)/wait",
+            headers: auth,
+            body: exitBody
+        )
+        let exitElapsed = Date().timeIntervalSince(startExit)
+        XCTAssertEqual(exitRes.statusCode, 200)
+        XCTAssertLessThan(exitElapsed, 3.0)
+
+        let exitJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: exitRes.body) as? [String: Any])
+        XCTAssertEqual(exitJSON["timedOut"] as? Bool, false)
+        let exitResults = try XCTUnwrap(exitJSON["results"] as? [[String: Any]])
+        XCTAssertEqual(exitResults.first?["reason"] as? String, "exited")
+        XCTAssertEqual(exitResults.first?["state"] as? String, "exited")
+
+        // 3. Approval prompt appearing on PTY screen returns waiting_approval immediately (Human-in-the-Loop).
+        store.setAgents([workingAgent])
+        store.setAlive([workerPid])
+        store.setScreen("""
+            Bash command
+            rm -rf /tmp/demo
+            Do you want to proceed?
+            ❯ 1. Yes, allow once
+              2. No, cancel
+            Enter to confirm · Esc to cancel
+            """, for: workerPid)
+
+        let approvalRes = try sendLocalHTTPRequest(
+            port: server.boundHTTPPort,
+            method: "POST",
+            path: "/agents/wait",
+            headers: auth,
+            body: waitBody
+        )
+        XCTAssertEqual(approvalRes.statusCode, 200)
+        let approvalJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: approvalRes.body) as? [String: Any])
+        let approvalResults = try XCTUnwrap(approvalJSON["results"] as? [[String: Any]])
+        XCTAssertEqual(approvalResults.first?["reason"] as? String, "waiting_approval")
+        XCTAssertEqual(approvalResults.first?["isWaitingApproval"] as? Bool, true)
+    }
+
+    func testControlServerSpawnSafetySendGuardsAndLargeOutputWriteAll() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-ctrl-misc-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        final class SendCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func inc() { lock.lock(); count += 1; lock.unlock() }
+        }
+        let sendCounter = SendCounter()
+
+        let trustScreen = """
+        Do you trust the files in this folder?
+        ❯ 1. Yes, I trust this folder
+          2. No, exit
+        Enter to confirm
+        """
+
+        // 1. Spawn returns 429 when maxManagedSessions (6) is reached.
+        let sixSessions = (0..<6).map { idx in
+            ManagedSessionSummary(pid: Int32(60000 + idx), sessionId: "ap-pty-\(60000 + idx)", providerId: "claude", directoryPath: tempDir.path)
+        }
+        let cappedControl = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [] },
+                activeManagedSessions: { sixSessions }
+            )
+        )
+        let spawnBody = try JSONSerialization.data(withJSONObject: [
+            "providerId": "claude",
+            "directoryPath": tempDir.path
+        ])
+        let cappedRes = cappedControl.handle(
+            request: .init(method: "POST", path: "/agents/spawn", body: spawnBody)
+        )
+        XCTAssertEqual(cappedRes.statusCode, 429)
+
+        // 2. Spawn with initialPrompt pauses cleanly with waiting_approval on folderTrust without sending prompt.
+        let trustControl = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [] },
+                activeManagedSessions: { [] },
+                isManagedPTY: { $0 == 61001 },
+                captureVisibleScreen: { $0 == 61001 ? trustScreen : nil },
+                sendText: { _, _ in sendCounter.inc(); return nil },
+                launchAgent: { _ in AgentLaunchResult(success: true, sessionName: "ap-pty-61001", launchedPid: 61001) },
+                isProcessAlive: { $0 == 61001 }
+            ),
+            configuration: .init(spawnReadyTimeoutSeconds: 1.0, spawnPollIntervalSeconds: 0.05)
+        )
+        let spawnWithPromptBody = try JSONSerialization.data(withJSONObject: [
+            "providerId": "claude",
+            "directoryPath": tempDir.path,
+            "initialPrompt": "Run swift test"
+        ])
+        let trustRes = trustControl.handle(
+            request: .init(method: "POST", path: "/agents/spawn", body: spawnWithPromptBody)
+        )
+        XCTAssertEqual(trustRes.statusCode, 200)
+        let trustJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: trustRes.body) as? [String: Any])
+        XCTAssertEqual(trustJSON["state"] as? String, "waiting_approval")
+        XCTAssertEqual(trustJSON["promptSent"] as? Bool, false)
+        XCTAssertEqual(sendCounter.count, 0)
+
+        // 3. Send blocks self-send (callerPid ancestor) and blocks send while waiting_approval.
+        let selfSendRes = trustControl.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/61001/send",
+                headers: ["x-agentpet-caller-pid": "61001"],
+                body: try JSONSerialization.data(withJSONObject: ["text": "hello"])
+            )
+        )
+        XCTAssertEqual(selfSendRes.statusCode, 403)
+
+        let approvalSendRes = trustControl.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/61001/send",
+                body: try JSONSerialization.data(withJSONObject: ["text": "1"])
+            )
+        )
+        XCTAssertEqual(approvalSendRes.statusCode, 409)
+        XCTAssertEqual(sendCounter.count, 0)
+
+        // 4. GET /agents/{pid}/output streams >150KB response over real TCP socket (verifies writeAll loop & query parsing).
+        let hugeText = String(repeating: "A", count: 160_000)
+        let outputAgent = AgentInstance(
+            pid: 62001,
+            providerId: "claude",
+            cliDisplayName: "Claude Code",
+            theme: .claude,
+            cwd: tempDir.path,
+            projectLabel: tempDir.lastPathComponent,
+            state: .idle,
+            statusDetail: "Idle",
+            statusSource: "claude-log",
+            lastActivity: Date()
+        )
+        let largeControl = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [outputAgent] },
+                isManagedPTY: { $0 == 62001 },
+                captureVisibleScreen: { _ in "❯ " },
+                loadHistory: { _, limit in
+                    let count = max(limit, 5)
+                    let msgs = (0..<count).map { idx in
+                        ChatMessage(role: .assistant, text: idx == count - 1 ? hugeText : "msg-\(idx)")
+                    }
+                    return ChatSessionHistory(sessionId: "sess-big", transcriptPath: nil, messages: msgs, currentModel: "sonnet")
+                }
+            )
+        )
+        let server = LocalHookServer(
+            socketPath: "",
+            httpPort: 0,
+            controlService: largeControl,
+            controlTokenPath: nil,
+            controlToken: "test-large-token",
+            bindEphemeralHTTPPort: true,
+            onEvent: { _ in }
+        )
+        server.start()
+        defer { server.stop() }
+
+        let outRes = try sendLocalHTTPRequest(
+            port: server.boundHTTPPort,
+            method: "GET",
+            path: "/agents/62001/output?limit=2&includeScreen=true",
+            headers: ["Authorization": "Bearer test-large-token"]
+        )
+        XCTAssertEqual(outRes.statusCode, 200)
+        XCTAssertGreaterThan(outRes.body.count, 150_000)
+        let outJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: outRes.body) as? [String: Any])
+        let msgs = try XCTUnwrap(outJSON["messages"] as? [[String: Any]])
+        XCTAssertEqual(msgs.count, 2)
+        XCTAssertEqual(outJSON["screen"] as? String, "❯ ")
+    }
 }

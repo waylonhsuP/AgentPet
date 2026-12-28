@@ -364,10 +364,14 @@ public final class ManagedPTYManager: @unchecked Sendable {
     private init() {}
 
     public var activeSessionCount: Int {
+        activeSessions().count
+    }
+
+    public func activeSessions() -> [ManagedPTYSession] {
         lock.lock()
         let sessions = Array(sessionsByPid.values)
         lock.unlock()
-        return sessions.filter(\.isAlive).count
+        return sessions.filter(\.isAlive)
     }
 
     public func spawn(

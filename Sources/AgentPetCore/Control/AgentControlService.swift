@@ -1,0 +1,1161 @@
+import Foundation
+import Darwin
+
+/// Manages the local bearer token file (`~/.config/agentpet/control.token`, chmod `0600`)
+/// used to authenticate control-plane requests to `LocalHookServer`.
+public enum ControlTokenStore {
+    public static var defaultTokenPath: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/agentpet/control.token")
+            .path
+    }
+
+    /// Generates a cryptographically strong random hex token (default: 32 bytes = 64 hex chars).
+    public static func generateToken(byteCount: Int = 32) -> String {
+        var rng = SystemRandomNumberGenerator()
+        let count = max(16, byteCount)
+        var hex = String()
+        hex.reserveCapacity(count * 2)
+        let alphabet: [Character] = Array("0123456789abcdef")
+        for _ in 0..<count {
+            let byte = UInt8.random(in: 0...255, using: &rng)
+            hex.append(alphabet[Int(byte >> 4)])
+            hex.append(alphabet[Int(byte & 0x0F)])
+        }
+        return hex
+    }
+
+    /// Atomically writes `token` to `path` with strict `0600` file permissions.
+    public static func writeToken(_ token: String, to path: String = defaultTokenPath) throws {
+        let targetURL = URL(fileURLWithPath: path)
+        let parentURL = targetURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: parentURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        let tmpPath = parentURL
+            .appendingPathComponent(".control.token.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)")
+            .path
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to create control token file at \(tmpPath)"
+            ])
+        }
+
+        var writeError: Int32 = 0
+        _ = Darwin.fchmod(fd, S_IRUSR | S_IWUSR)
+        let bytes = Array((token + "\n").utf8)
+        bytes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            var written = 0
+            while written < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), buf.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 {
+                    let err = errno
+                    if err == EINTR { continue }
+                    writeError = err
+                    break
+                } else {
+                    writeError = EIO
+                    break
+                }
+            }
+        }
+        Darwin.close(fd)
+
+        if writeError != 0 {
+            Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeError), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to write control token file"
+            ])
+        }
+
+        if Darwin.rename(tmpPath, path) != 0 {
+            let err = errno
+            Darwin.unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to install control token file at \(path)"
+            ])
+        }
+        _ = Darwin.chmod(path, S_IRUSR | S_IWUSR)
+    }
+
+    /// Reads and trims the bearer token from `path`, returning `nil` if absent or empty.
+    public static func readToken(from path: String = defaultTokenPath) -> String? {
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Removes the token file at `path`. If `expectedToken` is provided, only deletes when contents still match.
+    public static func removeToken(at path: String = defaultTokenPath, matching expectedToken: String? = nil) {
+        if let expectedToken {
+            guard let current = readToken(from: path), current == expectedToken else { return }
+        }
+        _ = Darwin.unlink(path)
+    }
+}
+
+/// Lightweight snapshot of a live `ManagedPTYSession` for control-plane orchestration.
+public struct ManagedSessionSummary: Equatable, Sendable {
+    public let pid: Int32
+    public let sessionId: String
+    public let providerId: String
+    public let directoryPath: String
+
+    public init(pid: Int32, sessionId: String, providerId: String, directoryPath: String) {
+        self.pid = pid
+        self.sessionId = sessionId
+        self.providerId = providerId
+        self.directoryPath = directoryPath
+    }
+}
+
+/// Local multi-agent orchestration control plane mounted onto `LocalHookServer`.
+/// Enforces Human-in-the-Loop approval safety and managed-PTY lifecycle boundaries.
+public final class AgentControlService: @unchecked Sendable {
+    public struct Configuration: Sendable {
+        public var maxManagedSessions: Int
+        public var spawnReadyTimeoutSeconds: TimeInterval
+        public var spawnPollIntervalSeconds: TimeInterval
+        public var waitPollIntervalSeconds: TimeInterval
+        public var minWaitTimeoutSeconds: TimeInterval
+        public var maxWaitTimeoutSeconds: TimeInterval
+        public var defaultWaitTimeoutSeconds: TimeInterval
+        public var allowedProviders: Set<String>
+
+        public init(
+            maxManagedSessions: Int = 6,
+            spawnReadyTimeoutSeconds: TimeInterval = 8.0,
+            spawnPollIntervalSeconds: TimeInterval = 0.2,
+            waitPollIntervalSeconds: TimeInterval = 0.5,
+            minWaitTimeoutSeconds: TimeInterval = 5.0,
+            maxWaitTimeoutSeconds: TimeInterval = 300.0,
+            defaultWaitTimeoutSeconds: TimeInterval = 120.0,
+            allowedProviders: Set<String> = ["claude", "codex", "agy"]
+        ) {
+            self.maxManagedSessions = maxManagedSessions
+            self.spawnReadyTimeoutSeconds = spawnReadyTimeoutSeconds
+            self.spawnPollIntervalSeconds = spawnPollIntervalSeconds
+            self.waitPollIntervalSeconds = waitPollIntervalSeconds
+            self.minWaitTimeoutSeconds = minWaitTimeoutSeconds
+            self.maxWaitTimeoutSeconds = maxWaitTimeoutSeconds
+            self.defaultWaitTimeoutSeconds = defaultWaitTimeoutSeconds
+            self.allowedProviders = allowedProviders
+        }
+    }
+
+    public struct Dependencies: Sendable {
+        public var listMonitorAgents: @Sendable () -> [AgentInstance]
+        public var triggerScan: @Sendable () -> Void
+        public var activeManagedSessions: @Sendable () -> [ManagedSessionSummary]
+        public var isManagedPTY: @Sendable (Int32) -> Bool
+        public var captureVisibleScreen: @Sendable (Int32) -> String?
+        public var detectChannel: @Sendable (Int32) -> ChatDeliveryChannel
+        public var sendText: @Sendable (String, ChatDeliveryChannel) -> String?
+        public var launchAgent: @Sendable (AgentLaunchRequest) -> AgentLaunchResult
+        public var terminateManagedPTY: @Sendable (Int32, Bool) -> Bool
+        public var loadHistory: @Sendable (AgentInstance, Int) -> ChatSessionHistory
+        public var isProcessAlive: @Sendable (Int32) -> Bool
+        public var resolveAncestors: @Sendable (Int32) -> [Int32]
+        public var currentProcessPid: @Sendable () -> Int32
+
+        public init(
+            listMonitorAgents: @escaping @Sendable () -> [AgentInstance],
+            triggerScan: @escaping @Sendable () -> Void = {},
+            activeManagedSessions: @escaping @Sendable () -> [ManagedSessionSummary] = { [] },
+            isManagedPTY: @escaping @Sendable (Int32) -> Bool = { _ in false },
+            captureVisibleScreen: @escaping @Sendable (Int32) -> String? = { _ in nil },
+            detectChannel: @escaping @Sendable (Int32) -> ChatDeliveryChannel = { _ in .resumeFallback },
+            sendText: @escaping @Sendable (String, ChatDeliveryChannel) -> String? = { _, _ in nil },
+            launchAgent: @escaping @Sendable (AgentLaunchRequest) -> AgentLaunchResult = { _ in
+                AgentLaunchResult(success: false, errorMessage: "Launcher unavailable")
+            },
+            terminateManagedPTY: @escaping @Sendable (Int32, Bool) -> Bool = { _, _ in false },
+            loadHistory: @escaping @Sendable (AgentInstance, Int) -> ChatSessionHistory = { _, _ in
+                ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
+            },
+            isProcessAlive: @escaping @Sendable (Int32) -> Bool = { pid in
+                guard pid > 1 else { return false }
+                return Darwin.kill(pid, 0) == 0 || errno == EPERM
+            },
+            resolveAncestors: @escaping @Sendable (Int32) -> [Int32] = { pid in
+                let table = ProcessTreeResolver.captureTable()
+                return ProcessTreeResolver.ancestors(of: pid, in: table).map(\.pid)
+            },
+            currentProcessPid: @escaping @Sendable () -> Int32 = {
+                ProcessInfo.processInfo.processIdentifier
+            }
+        ) {
+            self.listMonitorAgents = listMonitorAgents
+            self.triggerScan = triggerScan
+            self.activeManagedSessions = activeManagedSessions
+            self.isManagedPTY = isManagedPTY
+            self.captureVisibleScreen = captureVisibleScreen
+            self.detectChannel = detectChannel
+            self.sendText = sendText
+            self.launchAgent = launchAgent
+            self.terminateManagedPTY = terminateManagedPTY
+            self.loadHistory = loadHistory
+            self.isProcessAlive = isProcessAlive
+            self.resolveAncestors = resolveAncestors
+            self.currentProcessPid = currentProcessPid
+        }
+
+        public static func live(monitor: AgentMonitor) -> Dependencies {
+            Dependencies(
+                listMonitorAgents: { [weak monitor] in
+                    monitor?.currentAgentsSnapshot() ?? []
+                },
+                triggerScan: { [weak monitor] in
+                    Task { @MainActor in
+                        monitor?.scanOnce()
+                    }
+                },
+                activeManagedSessions: {
+                    ManagedPTYManager.shared.activeSessions().map {
+                        ManagedSessionSummary(
+                            pid: $0.pid,
+                            sessionId: $0.sessionId,
+                            providerId: $0.providerId,
+                            directoryPath: $0.directoryPath
+                        )
+                    }
+                },
+                isManagedPTY: { pid in
+                    ManagedPTYManager.shared.isManaged(pid: pid)
+                },
+                captureVisibleScreen: { pid in
+                    ManagedPTYManager.shared.captureVisibleScreen(for: pid)
+                },
+                detectChannel: { pid in
+                    TerminalInputInjector.detectChannel(for: pid)
+                },
+                sendText: { text, channel in
+                    TerminalInputInjector.sendText(text, via: channel)
+                },
+                launchAgent: { request in
+                    AgentLauncher.launch(request)
+                },
+                terminateManagedPTY: { pid, force in
+                    ManagedPTYManager.shared.terminate(pid: pid, force: force)
+                },
+                loadHistory: { agent, limit in
+                    ChatTranscriptReader.loadHistory(for: agent, maxMessages: limit)
+                }
+            )
+        }
+    }
+
+    public let configuration: Configuration
+    private let deps: Dependencies
+
+    public init(dependencies: Dependencies, configuration: Configuration = Configuration()) {
+        self.deps = dependencies
+        self.configuration = configuration
+    }
+
+    public convenience init(monitor: AgentMonitor, configuration: Configuration = Configuration()) {
+        self.init(dependencies: .live(monitor: monitor), configuration: configuration)
+    }
+
+    // MARK: - HTTP Router
+
+    public func handle(
+        request: LocalHookServer.ParsedHTTPRequest,
+        shouldCancel: @escaping @Sendable () -> Bool = { false }
+    ) -> LocalHTTPResponse {
+        let segments = request.path.split(separator: "/").map(String.init)
+        guard segments.first == "agents" else {
+            return .error(404, "Not Found", code: "not_found", message: "Unknown endpoint")
+        }
+
+        switch (request.method, segments.count) {
+        case ("GET", 1):
+            return handleListAgents()
+
+        case ("POST", 2) where segments[1] == "spawn":
+            return handleSpawnAgent(request: request, shouldCancel: shouldCancel)
+
+        case ("POST", 2) where segments[1] == "wait":
+            return handleWaitAgents(request: request, pathPid: nil, shouldCancel: shouldCancel)
+
+        case ("DELETE", 2):
+            guard let pid = parseValidPid(segments[1]) else {
+                return .error(400, "Bad Request", code: "invalid_pid", message: "Invalid target PID")
+            }
+            return handleDeleteAgent(pid: pid, request: request)
+
+        case ("POST", 3) where segments[2] == "send":
+            guard let pid = parseValidPid(segments[1]) else {
+                return .error(400, "Bad Request", code: "invalid_pid", message: "Invalid target PID")
+            }
+            return handleSendToAgent(pid: pid, request: request)
+
+        case ("GET", 3) where segments[2] == "output":
+            guard let pid = parseValidPid(segments[1]) else {
+                return .error(400, "Bad Request", code: "invalid_pid", message: "Invalid target PID")
+            }
+            return handleReadOutput(pid: pid, request: request)
+
+        case ("POST", 3) where segments[2] == "wait":
+            guard let pid = parseValidPid(segments[1]) else {
+                return .error(400, "Bad Request", code: "invalid_pid", message: "Invalid target PID")
+            }
+            return handleWaitAgents(request: request, pathPid: pid, shouldCancel: shouldCancel)
+
+        default:
+            return .error(404, "Not Found", code: "not_found", message: "Unknown control route: \(request.method) \(request.path)")
+        }
+    }
+
+    // MARK: - GET /agents
+
+    private func handleListAgents() -> LocalHTTPResponse {
+        let agents = resolvedAgents()
+        let items = agents.map { agent -> AgentDTO in
+            let isManaged = deps.isManagedPTY(agent.pid)
+            let screen = isManaged ? deps.captureVisibleScreen(agent.pid) : nil
+            let liveActivity = screen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
+            let waitingApproval = isWaitingApproval(agent: agent, liveActivity: liveActivity)
+
+            var effectiveState = agent.state.rawValue
+            var effectiveDetail = agent.statusDetail
+            if waitingApproval {
+                effectiveState = AgentState.waiting.rawValue
+                if let d = liveActivity?.detailText, !d.isEmpty {
+                    effectiveDetail = d
+                }
+            } else if let liveActivity {
+                switch liveActivity.kind {
+                case .working(let d):
+                    effectiveState = AgentState.working.rawValue
+                    if !d.isEmpty { effectiveDetail = d }
+                case .idlePrompt where agent.state != .working:
+                    effectiveState = AgentState.idle.rawValue
+                case .waitingApproval(let d):
+                    effectiveState = AgentState.waiting.rawValue
+                    if !d.isEmpty { effectiveDetail = d }
+                case .unknown, .idlePrompt:
+                    break
+                }
+            }
+
+            return AgentDTO(
+                pid: agent.pid,
+                providerId: agent.providerId,
+                cwd: agent.cwd,
+                projectLabel: agent.projectLabel,
+                state: effectiveState,
+                statusDetail: effectiveDetail,
+                isManagedPTY: isManaged,
+                isWaitingApproval: waitingApproval,
+                lastActivity: agent.lastActivity.map(Self.formatISO8601)
+            )
+        }
+
+        let payload = ListAgentsResponse(ok: true, count: items.count, agents: items)
+        return .encodable(200, "OK", payload)
+    }
+
+    // MARK: - POST /agents/spawn
+
+    private func handleSpawnAgent(
+        request: LocalHookServer.ParsedHTTPRequest,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) -> LocalHTTPResponse {
+        guard let body = try? JSONDecoder().decode(SpawnRequest.self, from: request.body) else {
+            return .error(400, "Bad Request", code: "invalid_json", message: "Invalid spawn request JSON body")
+        }
+
+        let providerId = body.providerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard configuration.allowedProviders.contains(providerId) else {
+            let allowed = configuration.allowedProviders.sorted().joined(separator: ", ")
+            return .error(400, "Bad Request", code: "invalid_provider", message: "providerId must be one of: \(allowed)")
+        }
+
+        let expandedDir = NSString(string: body.directoryPath.trimmingCharacters(in: .whitespacesAndNewlines)).expandingTildeInPath
+        var isDir: ObjCBool = false
+        guard !expandedDir.isEmpty,
+              FileManager.default.fileExists(atPath: expandedDir, isDirectory: &isDir),
+              isDir.boolValue else {
+            return .error(400, "Bad Request", code: "invalid_directory", message: "directoryPath does not exist or is not a directory")
+        }
+
+        let activeCount = deps.activeManagedSessions().count
+        guard activeCount < configuration.maxManagedSessions else {
+            return .error(
+                429,
+                "Too Many Requests",
+                code: "too_many_sessions",
+                message: "Managed PTY worker limit reached (\(configuration.maxManagedSessions)). Stop an existing worker before spawning another."
+            )
+        }
+
+        let launchRequest = AgentLaunchRequest(
+            providerId: providerId,
+            directoryPath: expandedDir,
+            mode: .backgroundBuiltIn,
+            model: body.model
+        )
+        let launchResult = deps.launchAgent(launchRequest)
+        guard launchResult.success, let pid = launchResult.launchedPid else {
+            return .error(
+                500,
+                "Internal Server Error",
+                code: "spawn_failed",
+                message: launchResult.errorMessage ?? "Failed to launch worker agent"
+            )
+        }
+
+        let sessionId = launchResult.sessionName ?? "ap-pty-\(pid)"
+        deps.triggerScan()
+
+        let trimmedPrompt = body.initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedPrompt.isEmpty {
+            let initialScreen = deps.captureVisibleScreen(pid)
+            let initialActivity = initialScreen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
+            let initialState: String
+            let needsApproval: Bool
+            if let initialActivity, initialActivity.isWaitingApproval || initialActivity.needsLogin {
+                initialState = "waiting_approval"
+                needsApproval = true
+            } else if initialActivity?.kind == .idlePrompt {
+                initialState = "idle"
+                needsApproval = false
+            } else {
+                initialState = "starting"
+                needsApproval = false
+            }
+
+            let response = SpawnResponse(
+                ok: true,
+                pid: pid,
+                sessionId: sessionId,
+                state: initialState,
+                promptSent: false,
+                needsHumanApproval: needsApproval ? true : nil,
+                interactivePrompt: initialActivity?.interactivePrompt.map(InteractivePromptDTO.init),
+                screenExcerpt: needsApproval ? (initialActivity?.rawPaneTail ?? initialScreen) : nil
+            )
+            return .encodable(200, "OK", response)
+        }
+
+        // Wait up to `spawnReadyTimeoutSeconds` (default 8s) for PTY to become input-ready,
+        // aborting immediately if a folderTrust / permission / login screen appears (Human-in-the-Loop).
+        let deadline = Date().addingTimeInterval(configuration.spawnReadyTimeoutSeconds)
+        let pollInterval = max(0.05, configuration.spawnPollIntervalSeconds)
+        var lastScreen = ""
+
+        while Date() < deadline && !shouldCancel() {
+            if !deps.isManagedPTY(pid) && !deps.isProcessAlive(pid) {
+                let response = SpawnResponse(
+                    ok: true,
+                    pid: pid,
+                    sessionId: sessionId,
+                    state: "exited",
+                    promptSent: false,
+                    needsHumanApproval: nil,
+                    interactivePrompt: nil,
+                    screenExcerpt: lastScreen.isEmpty ? nil : lastScreen
+                )
+                return .encodable(200, "OK", response)
+            }
+
+            if let screen = deps.captureVisibleScreen(pid) {
+                lastScreen = screen
+                if !screen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let activity = TerminalInputInjector.parsePaneActivity(paneTail: screen)
+                    if activity.isWaitingApproval || activity.needsLogin {
+                        let response = SpawnResponse(
+                            ok: true,
+                            pid: pid,
+                            sessionId: sessionId,
+                            state: "waiting_approval",
+                            promptSent: false,
+                            needsHumanApproval: true,
+                            interactivePrompt: activity.interactivePrompt.map(InteractivePromptDTO.init),
+                            screenExcerpt: activity.rawPaneTail ?? screen
+                        )
+                        return .encodable(200, "OK", response)
+                    }
+                    if activity.kind == .idlePrompt {
+                        break
+                    }
+                }
+            }
+
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { break }
+            Thread.sleep(forTimeInterval: min(pollInterval, remaining))
+        }
+
+        // Final safety check before sending `initialPrompt`.
+        if !deps.isManagedPTY(pid) && !deps.isProcessAlive(pid) {
+            let response = SpawnResponse(
+                ok: true,
+                pid: pid,
+                sessionId: sessionId,
+                state: "exited",
+                promptSent: false,
+                needsHumanApproval: nil,
+                interactivePrompt: nil,
+                screenExcerpt: lastScreen.isEmpty ? nil : lastScreen
+            )
+            return .encodable(200, "OK", response)
+        }
+
+        if let finalScreen = deps.captureVisibleScreen(pid),
+           !finalScreen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let activity = TerminalInputInjector.parsePaneActivity(paneTail: finalScreen)
+            if activity.isWaitingApproval || activity.needsLogin {
+                let response = SpawnResponse(
+                    ok: true,
+                    pid: pid,
+                    sessionId: sessionId,
+                    state: "waiting_approval",
+                    promptSent: false,
+                    needsHumanApproval: true,
+                    interactivePrompt: activity.interactivePrompt.map(InteractivePromptDTO.init),
+                    screenExcerpt: activity.rawPaneTail ?? finalScreen
+                )
+                return .encodable(200, "OK", response)
+            }
+        }
+
+        let channel = ChatDeliveryChannel.managedPTY(pid: pid, sessionId: sessionId)
+        if let sendError = deps.sendText(trimmedPrompt, channel) {
+            return .error(
+                500,
+                "Internal Server Error",
+                code: "initial_prompt_send_failed",
+                message: sendError
+            )
+        }
+
+        deps.triggerScan()
+        let response = SpawnResponse(
+            ok: true,
+            pid: pid,
+            sessionId: sessionId,
+            state: "working",
+            promptSent: true,
+            needsHumanApproval: nil,
+            interactivePrompt: nil,
+            screenExcerpt: nil
+        )
+        return .encodable(200, "OK", response)
+    }
+
+    // MARK: - POST /agents/{pid}/send
+
+    private func handleSendToAgent(pid: Int32, request: LocalHookServer.ParsedHTTPRequest) -> LocalHTTPResponse {
+        guard let body = try? JSONDecoder().decode(SendRequest.self, from: request.body) else {
+            return .error(400, "Bad Request", code: "invalid_json", message: "Invalid JSON body; expected {\"text\": \"...\"}")
+        }
+        let trimmed = body.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .error(400, "Bad Request", code: "empty_text", message: "text must not be empty")
+        }
+
+        // Prevent sending messages to AgentPet itself or to the calling manager agent.
+        if pid == deps.currentProcessPid() {
+            return .error(403, "Forbidden", code: "cannot_send_to_self", message: "Cannot send messages to AgentPet itself")
+        }
+        if let callerPid = extractCallerPid(from: request, bodyCallerPid: body.callerPid) {
+            if callerPid == pid || deps.resolveAncestors(callerPid).contains(pid) {
+                return .error(403, "Forbidden", code: "cannot_send_to_self", message: "Manager agent cannot send messages to itself")
+            }
+        }
+
+        let channel: ChatDeliveryChannel
+        if let managed = deps.activeManagedSessions().first(where: { $0.pid == pid }) {
+            channel = .managedPTY(pid: managed.pid, sessionId: managed.sessionId)
+        } else if deps.isManagedPTY(pid) {
+            channel = .managedPTY(pid: pid, sessionId: "ap-pty-\(pid)")
+        } else if resolvedAgents().contains(where: { $0.pid == pid }) {
+            let detected = deps.detectChannel(pid)
+            guard detected.isLiveOriginalProcess else {
+                return .error(
+                    409,
+                    "Conflict",
+                    code: "no_live_channel",
+                    message: "Target agent \(pid) does not have a live terminal channel (managedPTY / tmux / iTerm2 / Terminal)."
+                )
+            }
+            channel = detected
+        } else {
+            return .error(404, "Not Found", code: "agent_not_found", message: "No active agent found with PID \(pid)")
+        }
+
+        // Enforce Human-in-the-Loop: refuse to send input while target is showing an approval/question prompt.
+        if let screen = deps.captureVisibleScreen(pid) {
+            let activity = TerminalInputInjector.parsePaneActivity(paneTail: screen)
+            if activity.isWaitingApproval || activity.needsLogin {
+                return .error(
+                    409,
+                    "Conflict",
+                    code: "waiting_approval",
+                    message: "Target agent \(pid) is waiting for human approval or login confirmation. Please ask the user to confirm in AgentPet's desktop UI."
+                )
+            }
+        }
+
+        if let sendError = deps.sendText(trimmed, channel) {
+            return .error(500, "Internal Server Error", code: "send_failed", message: sendError)
+        }
+
+        deps.triggerScan()
+        let payload = SendResponse(ok: true, pid: pid, channel: Self.channelName(channel))
+        return .encodable(200, "OK", payload)
+    }
+
+    // MARK: - GET /agents/{pid}/output
+
+    private func handleReadOutput(pid: Int32, request: LocalHookServer.ParsedHTTPRequest) -> LocalHTTPResponse {
+        guard let agent = resolvedAgents().first(where: { $0.pid == pid }) else {
+            return .error(404, "Not Found", code: "agent_not_found", message: "No active agent found with PID \(pid)")
+        }
+
+        let rawLimit = request.queryItems["limit"].flatMap(Int.init) ?? 15
+        let limit = min(max(rawLimit, 1), 200)
+        let includeScreen = Self.parseBoolQuery(request.queryItems["includeScreen"], defaultValue: true)
+
+        let history = deps.loadHistory(agent, limit)
+        let messages = history.messages.suffix(limit).map { msg in
+            TranscriptMessageDTO(
+                role: msg.role.rawValue,
+                text: msg.text,
+                toolName: msg.toolName,
+                timestamp: msg.timestamp.map(Self.formatISO8601)
+            )
+        }
+
+        let screen: String? = includeScreen ? deps.captureVisibleScreen(pid) : nil
+        let promptDTO: InteractivePromptDTO?
+        let liveActivityDTO: LiveActivityDTO?
+        if let screen {
+            let activity = TerminalInputInjector.parsePaneActivity(paneTail: screen)
+            promptDTO = (activity.interactivePrompt ?? TerminalInputInjector.parseInteractivePrompt(paneTail: screen))
+                .map(InteractivePromptDTO.init)
+            liveActivityDTO = LiveActivityDTO(
+                kind: Self.activityKindLabel(activity.kind),
+                detail: activity.detailText,
+                isBusy: activity.isBusy,
+                isWaitingApproval: activity.isWaitingApproval,
+                needsLogin: activity.needsLogin
+            )
+        } else {
+            promptDTO = nil
+            liveActivityDTO = nil
+        }
+
+        let response = AgentOutputResponse(
+            ok: true,
+            pid: agent.pid,
+            providerId: agent.providerId,
+            state: agent.state.rawValue,
+            sessionId: history.sessionId,
+            currentModel: history.currentModel,
+            messages: messages,
+            screen: screen,
+            interactivePrompt: promptDTO,
+            liveActivity: liveActivityDTO
+        )
+        return .encodable(200, "OK", response)
+    }
+
+    // MARK: - POST /agents/wait & POST /agents/{pid}/wait
+
+    private func handleWaitAgents(
+        request: LocalHookServer.ParsedHTTPRequest,
+        pathPid: Int32?,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) -> LocalHTTPResponse {
+        let decodedBody: WaitRequest?
+        if request.body.isEmpty {
+            decodedBody = nil
+        } else {
+            guard let parsed = try? JSONDecoder().decode(WaitRequest.self, from: request.body) else {
+                return .error(400, "Bad Request", code: "invalid_json", message: "Invalid wait request JSON body")
+            }
+            decodedBody = parsed
+        }
+
+        var rawPids: [Int32] = []
+        if let bodyPids = decodedBody?.pids, !bodyPids.isEmpty {
+            rawPids = bodyPids
+        } else if let pathPid {
+            rawPids = [pathPid]
+        }
+
+        var targetPids: [Int32] = []
+        var seen = Set<Int32>()
+        for p in rawPids where p > 1 {
+            if seen.insert(p).inserted { targetPids.append(p) }
+        }
+        guard !targetPids.isEmpty else {
+            return .error(400, "Bad Request", code: "missing_pids", message: "At least one valid target PID is required")
+        }
+
+        let mode = (decodedBody?.mode ?? "any").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard mode == "any" || mode == "all" else {
+            return .error(400, "Bad Request", code: "invalid_mode", message: "mode must be \"any\" or \"all\"")
+        }
+
+        let requestedTimeout = decodedBody?.timeoutSeconds ?? configuration.defaultWaitTimeoutSeconds
+        let clampedTimeout = min(max(requestedTimeout, configuration.minWaitTimeoutSeconds), configuration.maxWaitTimeoutSeconds)
+        let pollInterval = max(0.05, configuration.waitPollIntervalSeconds)
+
+        let start = Date()
+        let deadline = start.addingTimeInterval(clampedTimeout)
+        var evaluations: [WaitEvaluation] = []
+        var conditionMet = false
+
+        while true {
+            let agentsByPid = Dictionary(uniqueKeysWithValues: resolvedAgents().map { ($0.pid, $0) })
+            evaluations = targetPids.map { evaluateWaitTarget(pid: $0, agent: agentsByPid[$0]) }
+
+            if mode == "any" {
+                conditionMet = evaluations.contains(where: \.isTerminal)
+            } else {
+                conditionMet = evaluations.allSatisfy(\.isTerminal)
+            }
+
+            if conditionMet || shouldCancel() || Date() >= deadline {
+                break
+            }
+
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { break }
+            Thread.sleep(forTimeInterval: min(pollInterval, remaining))
+        }
+
+        let timedOut = !conditionMet
+        let elapsed = max(0, Date().timeIntervalSince(start))
+
+        let results = evaluations.map { eval -> WaitTargetResultDTO in
+            let finalReason: String
+            if eval.isTerminal {
+                finalReason = eval.reason
+            } else {
+                finalReason = timedOut ? "timeout" : "in_progress"
+            }
+
+            let lastAssistantSummary = eval.agent.flatMap { lastAssistantExcerpt(for: $0) }
+            return WaitTargetResultDTO(
+                pid: eval.pid,
+                providerId: eval.agent?.providerId,
+                state: eval.state,
+                reason: finalReason,
+                statusDetail: eval.statusDetail,
+                isWaitingApproval: eval.isWaitingApproval,
+                lastAssistantMessage: lastAssistantSummary,
+                interactivePrompt: eval.interactivePrompt.map(InteractivePromptDTO.init)
+            )
+        }
+
+        let response = WaitResponse(
+            ok: true,
+            mode: mode,
+            timedOut: timedOut,
+            elapsedSeconds: (elapsed * 100).rounded() / 100,
+            results: results
+        )
+        return .encodable(200, "OK", response)
+    }
+
+    // MARK: - DELETE /agents/{pid}
+
+    private func handleDeleteAgent(pid: Int32, request: LocalHookServer.ParsedHTTPRequest) -> LocalHTTPResponse {
+        guard deps.isManagedPTY(pid) else {
+            return .error(
+                403,
+                "Forbidden",
+                code: "forbidden_unmanaged_pid",
+                message: "Refusing to terminate PID \(pid): only AgentPet-managed PTY workers can be stopped via the control API."
+            )
+        }
+
+        let force = Self.parseBoolQuery(request.queryItems["force"], defaultValue: false)
+        let terminated = deps.terminateManagedPTY(pid, force)
+        deps.triggerScan()
+
+        let response = DeleteAgentResponse(ok: true, pid: pid, terminated: terminated)
+        return .encodable(200, "OK", response)
+    }
+
+    // MARK: - Internal Helpers
+
+    private struct WaitEvaluation {
+        let pid: Int32
+        let agent: AgentInstance?
+        let state: String
+        let reason: String
+        let statusDetail: String?
+        let isWaitingApproval: Bool
+        let isTerminal: Bool
+        let interactivePrompt: InteractivePromptSnapshot?
+    }
+
+    private func evaluateWaitTarget(pid: Int32, agent: AgentInstance?) -> WaitEvaluation {
+        let isManaged = deps.isManagedPTY(pid)
+        if agent == nil && !isManaged && !deps.isProcessAlive(pid) {
+            return WaitEvaluation(
+                pid: pid,
+                agent: nil,
+                state: "exited",
+                reason: "exited",
+                statusDetail: "進程已結束",
+                isWaitingApproval: false,
+                isTerminal: true,
+                interactivePrompt: nil
+            )
+        }
+
+        let screen = isManaged ? deps.captureVisibleScreen(pid) : nil
+        let liveActivity = screen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
+        let waitingApproval = isWaitingApproval(agent: agent, liveActivity: liveActivity)
+
+        if waitingApproval {
+            let detail = liveActivity?.detailText ?? agent?.statusDetail ?? "等待使用者確認"
+            return WaitEvaluation(
+                pid: pid,
+                agent: agent,
+                state: "waiting_approval",
+                reason: "waiting_approval",
+                statusDetail: detail,
+                isWaitingApproval: true,
+                isTerminal: true,
+                interactivePrompt: liveActivity?.interactivePrompt
+            )
+        }
+
+        if agent?.state == .idle || (liveActivity?.kind == .idlePrompt && agent?.state != .working) {
+            return WaitEvaluation(
+                pid: pid,
+                agent: agent,
+                state: AgentState.idle.rawValue,
+                reason: "completed",
+                statusDetail: agent?.statusDetail ?? "回合完成",
+                isWaitingApproval: false,
+                isTerminal: true,
+                interactivePrompt: nil
+            )
+        }
+
+        let stateStr = agent?.state.rawValue ?? (liveActivity?.isBusy == true ? AgentState.working.rawValue : "working")
+        let detail = liveActivity?.detailText ?? agent?.statusDetail
+        return WaitEvaluation(
+            pid: pid,
+            agent: agent,
+            state: stateStr,
+            reason: "in_progress",
+            statusDetail: detail,
+            isWaitingApproval: false,
+            isTerminal: false,
+            interactivePrompt: nil
+        )
+    }
+
+    private func resolvedAgents() -> [AgentInstance] {
+        var list = deps.listMonitorAgents()
+        var seenPids = Set(list.map(\.pid))
+
+        for session in deps.activeManagedSessions() where !seenPids.contains(session.pid) {
+            seenPids.insert(session.pid)
+            let screen = deps.captureVisibleScreen(session.pid)
+            let activity = screen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
+            let state: AgentState
+            let detail: String
+            if let activity {
+                if activity.isWaitingApproval || activity.needsLogin {
+                    state = .waiting
+                    detail = activity.detailText ?? "等待使用者確認"
+                } else if activity.isBusy {
+                    state = .working
+                    detail = activity.detailText ?? "運作中"
+                } else if activity.kind == .idlePrompt {
+                    state = .idle
+                    detail = "待命，可接收指令"
+                } else {
+                    state = .working
+                    detail = "啟動中"
+                }
+            } else {
+                state = .working
+                detail = "啟動中"
+            }
+
+            list.append(
+                AgentInstance(
+                    pid: session.pid,
+                    providerId: session.providerId,
+                    cliDisplayName: Self.displayName(for: session.providerId),
+                    theme: Self.theme(for: session.providerId),
+                    cwd: session.directoryPath,
+                    projectLabel: CwdResolver.projectLabel(for: session.directoryPath, fallbackPid: session.pid),
+                    state: state,
+                    statusDetail: detail,
+                    statusSource: "managed-pty",
+                    lastActivity: Date()
+                )
+            )
+        }
+
+        return list.sorted { $0.providerId != $1.providerId ? $0.providerId < $1.providerId : $0.pid < $1.pid }
+    }
+
+    private func isWaitingApproval(agent: AgentInstance?, liveActivity: LivePaneActivity?) -> Bool {
+        if let liveActivity {
+            if liveActivity.isWaitingApproval || liveActivity.needsLogin {
+                return true
+            }
+            if liveActivity.kind == .idlePrompt || liveActivity.isBusy {
+                return false
+            }
+        }
+        guard let agent, agent.state == .waiting else { return false }
+        return Self.isApprovalStatusDetail(agent.statusDetail)
+    }
+
+    public static func isApprovalStatusDetail(_ detail: String) -> Bool {
+        let lower = detail.lowercased()
+        let cues = [
+            "等待確認", "等待權限", "等待信任", "等待使用者回答", "提問",
+            "waiting_approval", "approval", "permission", "confirm", "folder trust", "login"
+        ]
+        return cues.contains { lower.contains($0) }
+    }
+
+    private func lastAssistantExcerpt(for agent: AgentInstance, maxLength: Int = 2000) -> String? {
+        let history = deps.loadHistory(agent, 20)
+        guard let last = history.messages.last(where: { $0.role == .assistant }) else { return nil }
+        let trimmed = last.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count <= maxLength { return trimmed }
+        return String(trimmed.prefix(maxLength)) + "…"
+    }
+
+    private func extractCallerPid(from request: LocalHookServer.ParsedHTTPRequest, bodyCallerPid: Int32?) -> Int32? {
+        if let bodyCallerPid, bodyCallerPid > 1 { return bodyCallerPid }
+        if let header = request.headers["x-agentpet-caller-pid"], let pid = Int32(header.trimmingCharacters(in: .whitespaces)), pid > 1 {
+            return pid
+        }
+        return nil
+    }
+
+    private func parseValidPid(_ raw: String) -> Int32? {
+        guard let pid = Int32(raw), pid > 1 else { return nil }
+        return pid
+    }
+
+    private static func parseBoolQuery(_ value: String?, defaultValue: Bool) -> Bool {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !value.isEmpty else {
+            return defaultValue
+        }
+        switch value {
+        case "1", "true", "yes", "on": return true
+        case "0", "false", "no", "off": return false
+        default: return defaultValue
+        }
+    }
+
+    private static func formatISO8601(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    private static func displayName(for providerId: String) -> String {
+        switch providerId.lowercased() {
+        case "claude": return "Claude Code"
+        case "codex": return "Codex CLI"
+        case "agy": return "Antigravity (agy)"
+        default: return providerId
+        }
+    }
+
+    private static func theme(for providerId: String) -> AgentTheme {
+        switch providerId.lowercased() {
+        case "claude": return .claude
+        case "codex": return .codex
+        case "agy": return .agy
+        default: return .generic
+        }
+    }
+
+    private static func channelName(_ channel: ChatDeliveryChannel) -> String {
+        switch channel {
+        case .managedPTY: return "managedPTY"
+        case .tmux: return "tmux"
+        case .iTerm2: return "iTerm2"
+        case .appleTerminal: return "appleTerminal"
+        case .resumeFallback: return "resumeFallback"
+        }
+    }
+
+    private static func activityKindLabel(_ kind: LivePaneActivity.Kind) -> String {
+        switch kind {
+        case .unknown: return "unknown"
+        case .working: return "working"
+        case .waitingApproval: return "waiting_approval"
+        case .idlePrompt: return "idle_prompt"
+        }
+    }
+
+    // MARK: - Wire DTOs
+
+    private struct SpawnRequest: Decodable {
+        let providerId: String
+        let directoryPath: String
+        let model: String?
+        let initialPrompt: String?
+    }
+
+    private struct SendRequest: Decodable {
+        let text: String
+        let callerPid: Int32?
+    }
+
+    private struct WaitRequest: Decodable {
+        let pids: [Int32]?
+        let timeoutSeconds: Double?
+        let mode: String?
+    }
+
+    private struct ListAgentsResponse: Encodable {
+        let ok: Bool
+        let count: Int
+        let agents: [AgentDTO]
+    }
+
+    private struct AgentDTO: Encodable {
+        let pid: Int32
+        let providerId: String
+        let cwd: String?
+        let projectLabel: String
+        let state: String
+        let statusDetail: String
+        let isManagedPTY: Bool
+        let isWaitingApproval: Bool
+        let lastActivity: String?
+    }
+
+    private struct SpawnResponse: Encodable {
+        let ok: Bool
+        let pid: Int32
+        let sessionId: String
+        let state: String
+        let promptSent: Bool
+        let needsHumanApproval: Bool?
+        let interactivePrompt: InteractivePromptDTO?
+        let screenExcerpt: String?
+    }
+
+    private struct SendResponse: Encodable {
+        let ok: Bool
+        let pid: Int32
+        let channel: String
+    }
+
+    private struct TranscriptMessageDTO: Encodable {
+        let role: String
+        let text: String
+        let toolName: String?
+        let timestamp: String?
+    }
+
+    private struct InteractivePromptOptionDTO: Encodable {
+        let id: Int
+        let number: Int?
+        let label: String
+        let description: String?
+        let isSelected: Bool
+        let isChecked: Bool?
+        let isFreeText: Bool
+
+        init(_ option: InteractivePromptOption) {
+            self.id = option.id
+            self.number = option.number
+            self.label = option.label
+            self.description = option.description
+            self.isSelected = option.isSelected
+            self.isChecked = option.isChecked
+            self.isFreeText = option.isFreeText
+        }
+    }
+
+    private struct InteractivePromptDTO: Encodable {
+        let kind: String
+        let header: String?
+        let question: String
+        let options: [InteractivePromptOptionDTO]
+        let isMultiSelect: Bool
+        let footerHint: String?
+        let summaryDetail: String
+        let rawExcerpt: String
+
+        init(_ snapshot: InteractivePromptSnapshot) {
+            self.kind = snapshot.kind.rawValue
+            self.header = snapshot.header
+            self.question = snapshot.question
+            self.options = snapshot.options.map(InteractivePromptOptionDTO.init)
+            self.isMultiSelect = snapshot.isMultiSelect
+            self.footerHint = snapshot.footerHint
+            self.summaryDetail = snapshot.summaryDetail
+            self.rawExcerpt = snapshot.rawExcerpt
+        }
+    }
+
+    private struct LiveActivityDTO: Encodable {
+        let kind: String
+        let detail: String?
+        let isBusy: Bool
+        let isWaitingApproval: Bool
+        let needsLogin: Bool
+    }
+
+    private struct AgentOutputResponse: Encodable {
+        let ok: Bool
+        let pid: Int32
+        let providerId: String
+        let state: String
+        let sessionId: String?
+        let currentModel: String?
+        let messages: [TranscriptMessageDTO]
+        let screen: String?
+        let interactivePrompt: InteractivePromptDTO?
+        let liveActivity: LiveActivityDTO?
+    }
+
+    private struct WaitTargetResultDTO: Encodable {
+        let pid: Int32
+        let providerId: String?
+        let state: String
+        let reason: String
+        let statusDetail: String?
+        let isWaitingApproval: Bool
+        let lastAssistantMessage: String?
+        let interactivePrompt: InteractivePromptDTO?
+    }
+
+    private struct WaitResponse: Encodable {
+        let ok: Bool
+        let mode: String
+        let timedOut: Bool
+        let elapsedSeconds: Double
+        let results: [WaitTargetResultDTO]
+    }
+
+    private struct DeleteAgentResponse: Encodable {
+        let ok: Bool
+        let pid: Int32
+        let terminated: Bool
+    }
+}
