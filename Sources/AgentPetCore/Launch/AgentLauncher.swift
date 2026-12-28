@@ -96,6 +96,7 @@ public enum AgentLauncher {
     ) -> [String] {
         var args: [String] = [
             "new-session", "-d",
+            "-x", "140", "-y", "40",
             "-s", sessionName,
             "-c", directoryPath,
             "-e", "PATH=\(pathEnv)"
@@ -115,6 +116,44 @@ public enum AgentLauncher {
             "set-option", "-t", sessionName, "mouse", "on"
         ])
         return args
+    }
+
+    /// Safely switches model for an AgentPet-managed detached background tmux session (`ap-gui-*`)
+    /// by starting a new detached tmux session with `--model`/`-m` (+ `--resume <sid>` when available)
+    /// and then closing the old session — avoiding TUI `/model` crashes completely.
+    public static func relaunchBackgroundTmux(
+        oldSessionName: String,
+        providerId: String,
+        directoryPath: String,
+        sessionId: String?,
+        model: String?
+    ) -> AgentLaunchResult {
+        let commandName = providerId.lowercased()
+        guard let cliURL = AgentResumeCommandBuilder.resolveExecutableURL(named: commandName) else {
+            return AgentLaunchResult(
+                success: false,
+                errorMessage: "找不到 `\(commandName)` 指令，無法重啟切換模型。"
+            )
+        }
+
+        let cliArgs = AgentModelCatalog.interactiveResumeLaunchArguments(
+            for: commandName,
+            sessionId: sessionId,
+            model: model
+        )
+        if let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            AgentModelCatalog.recordCustomModel(model, for: commandName)
+        }
+
+        let launchResult = launchInDetachedTmux(
+            cliURL: cliURL,
+            cliArguments: cliArgs,
+            directoryPath: directoryPath
+        )
+        if launchResult.success {
+            _ = TerminalInputInjector.killTmuxSession(named: oldSessionName)
+        }
+        return launchResult
     }
 
     /// Escapes a path safely for single-quoted POSIX shell usage.

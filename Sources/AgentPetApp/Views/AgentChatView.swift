@@ -119,7 +119,11 @@ struct AgentChatView: View {
 
                 Spacer(minLength: 4)
 
-                Text(store.deliveryChannel.isLiveOriginalProcess ? "即時 /model" : "續聊指定模型")
+                Text(
+                    store.isBackgroundManagedTmux
+                        ? "安全重啟切換"
+                        : (store.deliveryChannel.isLiveOriginalProcess ? "外部終端執行中" : "續聊指定模型")
+                )
                     .font(.system(size: 9.5, design: .rounded))
                     .foregroundColor(.white.opacity(0.45))
             }
@@ -278,7 +282,7 @@ struct AgentChatView: View {
                 // Use eager VStack (not LazyVStack) so macOS computes exact bubble heights up-front
                 // and `scrollTo` never bounces or jumps due to lazy height estimation.
                 VStack(alignment: .leading, spacing: 8) {
-                    if store.messages.isEmpty && store.pendingUserPrompt == nil {
+                    if store.messages.isEmpty && store.pendingMessages.isEmpty {
                         VStack(spacing: 6) {
                             Image(systemName: "bubble.left.and.bubble.right")
                                 .font(.system(size: 22))
@@ -288,7 +292,7 @@ struct AgentChatView: View {
                                 .foregroundColor(.white.opacity(0.60))
                             Text(
                                 store.deliveryChannel.isLiveOriginalProcess
-                                    ? "輸入訊息將直接送進原本的終端機並即時同步。"
+                                    ? "輸入訊息將排隊依序送進終端機並即時同步。"
                                     : "可直接於下方輸入訊息，透過 `--resume` 開始續聊。"
                             )
                             .font(.system(size: 10.5))
@@ -304,12 +308,14 @@ struct AgentChatView: View {
                         }
                     }
 
-                    if let pending = store.pendingUserPrompt {
-                        ChatBubbleRow(
-                            message: ChatMessage(id: "pending-user", role: .user, text: pending),
-                            accent: store.agent.theme.bodyPrimary.swiftUIColor
+                    ForEach(store.pendingMessages) { pending in
+                        PendingOutgoingBubble(
+                            item: pending,
+                            accent: store.agent.theme.bodyPrimary.swiftUIColor,
+                            onRetry: { store.retryPendingMessage(id: pending.id) },
+                            onDismiss: { store.dismissPendingMessage(id: pending.id) }
                         )
-                        .id("pending-user")
+                        .id("pending-\(pending.id)")
                     }
 
                     if store.isSending {
@@ -345,8 +351,8 @@ struct AgentChatView: View {
                 guard store.hasLoadedInitialHistory else { return }
                 scrollToBottom(proxy: proxy, animated: false)
             }
-            .onChange(of: store.pendingUserPrompt) { prompt in
-                if prompt != nil {
+            .onChange(of: store.pendingMessages.count) { count in
+                if count > 0 {
                     scrollToBottom(proxy: proxy, animated: false)
                 }
             }
@@ -534,9 +540,74 @@ struct AgentChatView: View {
 
     private func submitDraft() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !store.isSending else { return }
+        guard !text.isEmpty else { return }
         draftText = ""
         store.sendMessage(text)
+    }
+}
+
+private struct PendingOutgoingBubble: View {
+    let item: PendingOutgoingMessage
+    let accent: Color
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 44)
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(item.text)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(
+                                item.state.isFailed
+                                    ? Color(red: 0.55, green: 0.16, blue: 0.16).opacity(0.92)
+                                    : accent.opacity(0.70)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(
+                                        item.state.isFailed
+                                            ? Color(red: 1.0, green: 0.45, blue: 0.42).opacity(0.85)
+                                            : Color.white.opacity(0.18),
+                                        lineWidth: 0.9
+                                    )
+                            )
+                    )
+
+                HStack(spacing: 6) {
+                    if case .sending = item.state {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.6)
+                    }
+                    Text(item.state.statusLabel)
+                        .font(.system(size: 9, weight: .medium, design: .rounded))
+                        .foregroundColor(
+                            item.state.isFailed
+                                ? Color(red: 1.0, green: 0.58, blue: 0.55)
+                                : Color.white.opacity(0.50)
+                        )
+
+                    if item.state.isFailed {
+                        Button("重試", action: onRetry)
+                            .buttonStyle(.plain)
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(Color(red: 0.52, green: 0.85, blue: 1.0))
+
+                        Button("移除", action: onDismiss)
+                            .buttonStyle(.plain)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                }
+            }
+        }
     }
 }
 

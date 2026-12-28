@@ -698,7 +698,7 @@ final class AgentPetCoreTests: XCTestCase {
         )
         XCTAssertEqual(agyResumeWithModel.arguments, ["--model", "flash", "-p", "Hello"])
 
-        // 6. Detached tmux launcher places `--` before CLI path when passing `-m` / `--model`
+        // 6. Detached tmux launcher places `-x 140 -y 40` and `--` before CLI path when passing `-m` / `--model`
         let tmuxArgs = AgentLauncher.buildDetachedTmuxArguments(
             sessionName: "ap-gui-999",
             directoryPath: "/Users/demo/repo",
@@ -706,6 +706,10 @@ final class AgentPetCoreTests: XCTestCase {
             cliArguments: ["-m", "gpt-5.4"],
             pathEnv: "/opt/homebrew/bin:/usr/bin"
         )
+        XCTAssertTrue(tmuxArgs.contains("-x"))
+        XCTAssertTrue(tmuxArgs.contains("140"))
+        XCTAssertTrue(tmuxArgs.contains("-y"))
+        XCTAssertTrue(tmuxArgs.contains("40"))
         XCTAssertTrue(tmuxArgs.contains("--"))
         if let sepIdx = tmuxArgs.firstIndex(of: "--") {
             XCTAssertEqual(tmuxArgs[sepIdx + 1], "/opt/homebrew/bin/codex")
@@ -714,5 +718,41 @@ final class AgentPetCoreTests: XCTestCase {
         } else {
             XCTFail("Expected `--` separator before CLI arguments")
         }
+
+        // 7. Interactive resume relaunch args (for safe background model switching without `/model`)
+        XCTAssertEqual(
+            AgentModelCatalog.interactiveResumeLaunchArguments(for: "claude", sessionId: "s-1", model: "opus"),
+            ["--resume", "s-1", "--model", "opus"]
+        )
+        XCTAssertEqual(
+            AgentModelCatalog.interactiveResumeLaunchArguments(for: "codex", sessionId: "s-2", model: "gpt-5.4"),
+            ["-m", "gpt-5.4", "resume", "s-2"]
+        )
+        XCTAssertEqual(
+            AgentModelCatalog.interactiveResumeLaunchArguments(for: "codex", sessionId: nil, model: "gpt-5.4"),
+            ["-m", "gpt-5.4"]
+        )
+
+        // 8. SlashCommandGuard blocks crash-prone interactive TUI commands & intercepts `/model`
+        XCTAssertEqual(SlashCommandGuard.evaluate("/model"), .routeToModelSwitch(model: nil))
+        XCTAssertEqual(SlashCommandGuard.evaluate("/model opus"), .routeToModelSwitch(model: "opus"))
+        XCTAssertEqual(SlashCommandGuard.evaluate("/config"), .blockInteractiveTUI(command: "/config"))
+        XCTAssertEqual(SlashCommandGuard.evaluate("/mcp"), .blockInteractiveTUI(command: "/mcp"))
+        XCTAssertEqual(SlashCommandGuard.evaluate("/clear"), .allow)
+        XCTAssertEqual(SlashCommandGuard.evaluate("幫我檢查一下這個檔案"), .allow)
+
+        // 9. Capture-pane unsubmitted prompt detection (catches swallowed Enter in Ink/Ratatui)
+        XCTAssertTrue(
+            TerminalInputInjector.isTextStillUnsubmitted(
+                sentText: "幫我檢查測試",
+                paneTail: "Claude Code\n❯ 幫我檢查測試\n"
+            )
+        )
+        XCTAssertFalse(
+            TerminalInputInjector.isTextStillUnsubmitted(
+                sentText: "幫我檢查測試",
+                paneTail: "❯ \nThinking...\n"
+            )
+        )
     }
 }

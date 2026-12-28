@@ -32,7 +32,7 @@ public enum AgentModelCatalog {
                 AgentModelOption(id: "opus", label: "Opus", detail: "最強推理 / 複雜架構"),
                 AgentModelOption(id: "sonnet", label: "Sonnet", detail: "日常開發主力（平衡）"),
                 AgentModelOption(id: "haiku", label: "Haiku", detail: "極速輕量任務"),
-                AgentModelOption(id: "fable", label: "Fable", detail: "旗艦深度思考")
+                AgentModelOption(id: "opusplan", label: "Opus Plan", detail: "規劃用 Opus、執行用 Sonnet")
             ]
 
         case "codex":
@@ -111,8 +111,36 @@ public enum AgentModelCatalog {
         }
     }
 
-    /// Builds the interactive slash command to switch models inside a live terminal session.
-    /// Returns `"/model <model>"`, or `"/model default"` / `"/model"` when resetting to default.
+    /// Returns CLI arguments to relaunch an interactive session in a detached tmux pane with a new model,
+    /// resuming the previous conversation when `sessionId` is known (never sends TUI `/model`!).
+    public static func interactiveResumeLaunchArguments(
+        for providerId: String,
+        sessionId: String?,
+        model: String?
+    ) -> [String] {
+        let trimmedSid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSid = trimmedSid.map { !$0.isEmpty } ?? false
+        let modelArgs = launchArguments(for: providerId, model: model)
+
+        switch providerId.lowercased() {
+        case "codex":
+            var args = modelArgs
+            if hasSid, let sid = trimmedSid {
+                args += ["resume", sid]
+            }
+            return args
+
+        default:
+            var args: [String] = []
+            if hasSid, let sid = trimmedSid {
+                args += ["--resume", sid]
+            }
+            args += modelArgs
+            return args
+        }
+    }
+
+    /// Builds the interactive slash command text (used only when explicitly displayed as a hint).
     public static func interactiveSwitchCommand(for providerId: String, model: String?) -> String {
         let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if trimmed.isEmpty {
@@ -140,6 +168,43 @@ public enum AgentModelCatalog {
             }
         }
         return cleaned
+    }
+}
+
+/// Guards background/detached terminal sessions against interactive TUI slash commands
+/// (such as `/model`, `/config`, `/mcp`, `/resume`, `/login`) that open full-screen TUI modals
+/// or crash detached PTY processes.
+public enum SlashCommandGuard {
+    public enum Decision: Equatable, Sendable {
+        case allow
+        case routeToModelSwitch(model: String?)
+        case blockInteractiveTUI(command: String)
+    }
+
+    private static let blockedInteractiveCommands: Set<String> = [
+        "/config", "/mcp", "/permissions", "/login", "/logout",
+        "/resume", "/vim", "/hooks", "/theme", "/help",
+        "/status", "/init", "/exit", "/quit", "/agents",
+        "/memory", "/terminal-setup", "/doctor", "/review"
+    ]
+
+    public static func evaluate(_ rawInput: String) -> Decision {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return .allow }
+
+        let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let first = parts.first?.lowercased() else { return .allow }
+
+        if first == "/model" {
+            let arg = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            return .routeToModelSwitch(model: arg.isEmpty ? nil : arg)
+        }
+
+        if blockedInteractiveCommands.contains(first) {
+            return .blockInteractiveTUI(command: first)
+        }
+
+        return .allow
     }
 }
 

@@ -131,9 +131,50 @@ private final class LockedDataBuffer: @unchecked Sendable {
     }
 }
 
+/// Represents an outgoing user message tracked in strict FIFO order so rapid messages never overwrite or vanish.
+public struct PendingOutgoingMessage: Identifiable, Equatable, Sendable {
+    public enum DeliveryState: Equatable, Sendable {
+        case queued
+        case sending
+        case sent(Date)
+        case failed(String)
+
+        public var isFailed: Bool {
+            if case .failed = self { return true }
+            return false
+        }
+
+        public var statusLabel: String {
+            switch self {
+            case .queued: return "排隊中..."
+            case .sending: return "傳送中..."
+            case .sent: return "已送達"
+            case .failed: return "傳送失敗"
+            }
+        }
+    }
+
+    public let id: String
+    public let text: String
+    public let enqueuedAt: Date
+    public var state: DeliveryState
+
+    public init(
+        id: String = UUID().uuidString,
+        text: String,
+        enqueuedAt: Date = Date(),
+        state: DeliveryState = .queued
+    ) {
+        self.id = id
+        self.text = text
+        self.enqueuedAt = enqueuedAt
+        self.state = state
+    }
+}
+
 /// Observable store powering the floating mini chat drawer for a selected agent.
-/// Automatically prefers live injection (`tmux` -> `iTerm2` -> `Terminal.app`) so the original
-/// terminal/Zed UI stays in sync, falling back seamlessly to headless CLI `--resume`.
+/// Automatically prefers live injection (`tmux` -> `iTerm2` -> `Terminal.app`) with a strict FIFO send queue
+/// so rapid inputs never collide or disappear, falling back seamlessly to headless CLI `--resume`.
 @MainActor
 public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var agent: AgentInstance
@@ -144,7 +185,7 @@ public final class AgentChatSessionStore: ObservableObject {
     @Published public var selectedModelOverride: String?
     @Published public private(set) var deliveryChannel: ChatDeliveryChannel = .resumeFallback
     @Published public private(set) var isSending: Bool = false
-    @Published public private(set) var pendingUserPrompt: String?
+    @Published public private(set) var pendingMessages: [PendingOutgoingMessage] = []
     @Published public private(set) var streamingReply: String = ""
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var quickActionFeedback: String?
@@ -157,13 +198,22 @@ public final class AgentChatSessionStore: ObservableObject {
         AgentModelCatalog.shortDisplayName(for: effectiveModel) ?? "預設"
     }
 
+    public var isBackgroundManagedTmux: Bool {
+        if case .tmux(_, let sessionName) = deliveryChannel {
+            return sessionName.hasPrefix("ap-gui-")
+        }
+        return false
+    }
+
     public var onTurnActivity: (() -> Void)?
     public var onResumeBusyChanged: ((Int32, Bool) -> Void)?
+    /// Fired when a background `ap-gui-*` session is safely relaunched with a new model so ChatPanel can auto-rebind.
+    public var onBackgroundRelaunched: ((_ cwd: String, _ providerId: String, _ newModel: String?) -> Void)?
 
     private var refreshTimer: Timer?
     private var fastRefreshUntil: Date = .distantPast
-    private var pendingSentAt: Date = .distantPast
     private var isRefreshingHistory = false
+    private var isDrainingQueue = false
     private var activeChildPid: Int32?
     private var demoMessages: [ChatMessage] = []
 
@@ -259,16 +309,31 @@ public final class AgentChatSessionStore: ObservableObject {
                     self.hasLoadedInitialHistory = true
                 }
 
-                // Clear optimistic user bubble once the transcript on disk includes it (or after 20s grace).
-                if let pending = self.pendingUserPrompt, !self.isSending {
-                    let appearedInLog = history.messages.suffix(8).contains {
-                        $0.role == .user && $0.text.contains(pending)
-                    }
-                    if appearedInLog || Date().timeIntervalSince(self.pendingSentAt) > 20.0 {
-                        self.pendingUserPrompt = nil
-                    }
-                }
+                self.reconcileSentPendingMessages(with: history.messages)
             }
+        }
+    }
+
+    /// Removes `.sent` pending bubbles individually once each text appears in the on-disk transcript (or after 35s grace).
+    private func reconcileSentPendingMessages(with diskMessages: [ChatMessage]) {
+        guard !pendingMessages.isEmpty else { return }
+        let now = Date()
+        let recentUserTexts = diskMessages.suffix(12)
+            .filter { $0.role == .user }
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        let filtered = pendingMessages.filter { item in
+            guard case .sent(let sentAt) = item.state else {
+                // Keep `.queued`, `.sending`, and `.failed` items visible until processed/dismissed!
+                return true
+            }
+            let appearedInLog = recentUserTexts.contains { $0.contains(item.text) }
+            if appearedInLog { return false }
+            if now.timeIntervalSince(sentAt) > 35.0 { return false }
+            return true
+        }
+        if filtered != pendingMessages {
+            pendingMessages = filtered
         }
     }
 
@@ -282,12 +347,32 @@ public final class AgentChatSessionStore: ObservableObject {
         }
         activeChildPid = nil
         isSending = false
-        pendingUserPrompt = nil
+        isDrainingQueue = false
+        pendingMessages.removeAll { item in
+            if case .queued = item.state { return true }
+            if case .sending = item.state { return true }
+            return false
+        }
         streamingReply = ""
     }
 
-    /// Switches the agent's model: injects `/model <id>` directly when running in a live terminal
-    /// (`tmux` / `iTerm2` / `Terminal.app`), or persists the model override for headless `--resume` turns.
+    /// Retries a failed outgoing message by moving it back to `.queued`.
+    public func retryPendingMessage(id: String) {
+        guard let idx = pendingMessages.firstIndex(where: { $0.id == id }) else { return }
+        errorMessage = nil
+        pendingMessages[idx].state = .queued
+        drainOutgoingQueue()
+    }
+
+    /// Dismisses a failed outgoing message bubble from the drawer.
+    public func dismissPendingMessage(id: String) {
+        pendingMessages.removeAll { $0.id == id }
+    }
+
+    /// Switches the agent's model safely WITHOUT injecting crash-prone `/model` commands into background TUIs:
+    /// - Background `ap-gui-*` tmux session: cleanly relaunches with `--model`/`-m` (+ `--resume <sid>`).
+    /// - Headless `--resume` mode: stores override for the next turn (`--model` / `codex exec -m`).
+    /// - User's own external terminal: saves override and prompts user to switch directly in their terminal window.
     public func switchModel(to rawModel: String) {
         errorMessage = nil
         let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -309,27 +394,44 @@ public final class AgentChatSessionStore: ObservableObject {
             return
         }
 
-        if deliveryChannel.isLiveOriginalProcess {
-            let channel = deliveryChannel
-            let cmd = AgentModelCatalog.interactiveSwitchCommand(for: agent.providerId, model: normalized)
-            fastRefreshUntil = Date().addingTimeInterval(15)
+        // Case 1: AgentPet-managed detached background tmux session (`ap-gui-*`) -> safe relaunch with `--resume` + `--model`/`-m`!
+        if case .tmux(_, let sessionName) = deliveryChannel,
+           sessionName.hasPrefix("ap-gui-"),
+           let cwd = agent.cwd, !cwd.isEmpty {
+            let providerId = agent.providerId
+            let currentSid = sessionId
+            showQuickFeedback("正以 \(display) 安全重啟背景會話...")
 
             Task.detached(priority: .userInitiated) { [weak self] in
-                let err = TerminalInputInjector.sendText(cmd, via: channel)
+                let result = AgentLauncher.relaunchBackgroundTmux(
+                    oldSessionName: sessionName,
+                    providerId: providerId,
+                    directoryPath: cwd,
+                    sessionId: currentSid,
+                    model: normalized
+                )
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    if let err {
-                        self.errorMessage = err
-                    } else {
-                        self.showQuickFeedback("已送出 \(cmd)")
-                        self.refreshHistory()
+                    if result.success {
+                        self.showQuickFeedback("已切換至 \(display)（接續對話中）")
+                        self.onBackgroundRelaunched?(cwd, providerId, normalized)
                         self.onTurnActivity?()
+                    } else {
+                        self.errorMessage = result.errorMessage ?? "無法以新模型重啟背景會話"
                     }
                 }
             }
-        } else {
-            showQuickFeedback(normalized == nil ? "下次續聊使用 CLI 預設" : "下次續聊使用 \(display)")
+            return
         }
+
+        // Case 2: External terminal (Zed / Ghostty / iTerm2 / Terminal) -> NEVER blindly inject `/model` into PTY!
+        if deliveryChannel.isLiveOriginalProcess {
+            errorMessage = "為避免背景進程崩潰，不在外部終端直接注入 /model；請點右上角「跳轉」至原視窗切換，或由「+ 新增 Agent」指定 Model 啟動。"
+            return
+        }
+
+        // Case 3: Headless `--resume` fallback -> applies automatically on the next prompt!
+        showQuickFeedback(normalized == nil ? "下次續聊使用 CLI 預設" : "下次續聊使用 \(display)")
     }
 
     /// Sends a quick confirmation/interrupt key (`Enter`, `y`, `n`, `Esc`) directly to the live terminal.
@@ -362,53 +464,96 @@ public final class AgentChatSessionStore: ObservableObject {
         }
     }
 
-    /// Sends a user message via live injection (`tmux` / `iTerm2` / `Terminal`) when available,
-    /// otherwise falls back to headless CLI `--resume`.
+    /// Enqueues a user message into the strict FIFO send queue so rapid inputs never collide, vanish, or overwrite.
+    /// Automatically intercepts interactive TUI slash commands (`/model`, `/config`, `/mcp`, etc.) before they can crash background PTYs.
     public func sendMessage(_ rawPrompt: String) {
         let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, !isSending else { return }
+        guard !prompt.isEmpty else { return }
 
         errorMessage = nil
 
+        // Guard against interactive TUI slash commands that crash or lock up detached background PTYs.
+        switch SlashCommandGuard.evaluate(prompt) {
+        case .routeToModelSwitch(let targetModel):
+            if let targetModel, !targetModel.isEmpty {
+                switchModel(to: targetModel)
+            } else {
+                errorMessage = "為避免背景進程崩潰，請直接點上方「Model」選單切換模型，不要直接送出 /model。"
+            }
+            return
+
+        case .blockInteractiveTUI(let cmd):
+            errorMessage = "「\(cmd)」屬於終端互動選單指令，送入背景進程容易導致崩潰或無反應；請點右上角「跳轉」至終端機操作。"
+            return
+
+        case .allow:
+            break
+        }
+
         if agent.isDemo {
-            isSending = true
-            pendingUserPrompt = prompt
-            streamingReply = ""
-            runDemoReply(for: prompt)
+            pendingMessages.append(PendingOutgoingMessage(text: prompt, state: .queued))
+            drainOutgoingQueue()
             return
         }
 
-        // Fast path: live injection directly into the original process (updates Zed / Terminal live!).
+        pendingMessages.append(PendingOutgoingMessage(text: prompt, state: .queued))
+        drainOutgoingQueue()
+    }
+
+    // MARK: - Strict Serial FIFO Delivery Queue
+
+    private func drainOutgoingQueue() {
+        guard !isDrainingQueue else { return }
+        guard let nextIdx = pendingMessages.firstIndex(where: { $0.state == .queued }) else { return }
+
+        isDrainingQueue = true
+        let item = pendingMessages[nextIdx]
+        pendingMessages[nextIdx].state = .sending
+
+        if agent.isDemo {
+            isSending = true
+            streamingReply = ""
+            runDemoReply(for: item)
+            return
+        }
+
         if deliveryChannel.isLiveOriginalProcess {
             let channel = deliveryChannel
-            pendingUserPrompt = prompt
-            pendingSentAt = Date()
             fastRefreshUntil = Date().addingTimeInterval(25)
 
             Task.detached(priority: .userInitiated) { [weak self] in
-                let err = TerminalInputInjector.sendText(prompt, via: channel)
+                let err = TerminalInputInjector.sendText(item.text, via: channel)
+                // Give the TUI a clean inter-message breathing gap before draining the next queued message.
+                if err == nil {
+                    Thread.sleep(forTimeInterval: 0.35)
+                }
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    if let err {
-                        self.pendingUserPrompt = nil
-                        self.errorMessage = err
-                    } else {
-                        self.showQuickFeedback("已送進原視窗")
-                        self.refreshHistory()
-                        self.onTurnActivity?()
+                    self.isDrainingQueue = false
+                    if let idx = self.pendingMessages.firstIndex(where: { $0.id == item.id }) {
+                        if let err {
+                            self.pendingMessages[idx].state = .failed(err)
+                            self.errorMessage = err
+                        } else {
+                            self.pendingMessages[idx].state = .sent(Date())
+                            self.showQuickFeedback("已送進原視窗")
+                            self.refreshHistory()
+                            self.onTurnActivity?()
+                        }
                     }
+                    self.drainOutgoingQueue()
                 }
             }
             return
         }
 
-        // Fallback path: headless `--resume` (hidden from dock via `-p` filter, marks original buddy working).
-        sendViaHeadlessResume(prompt: prompt)
+        // Fallback path: headless `--resume` processed one-by-one from the FIFO queue.
+        sendViaHeadlessResume(item: item)
     }
 
-    private func sendViaHeadlessResume(prompt: String) {
+    private func sendViaHeadlessResume(item: PendingOutgoingMessage) {
+        let prompt = item.text
         isSending = true
-        pendingUserPrompt = prompt
         streamingReply = ""
 
         let targetAgentPid = agent.pid
@@ -430,9 +575,13 @@ public final class AgentChatSessionStore: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isSending = false
-                    self.pendingUserPrompt = nil
+                    self.isDrainingQueue = false
+                    let msg = "找不到 `\(spec.executableName)` 指令，請確認已安裝於 PATH 中。"
+                    if let idx = self.pendingMessages.firstIndex(where: { $0.id == item.id }) {
+                        self.pendingMessages[idx].state = .failed(msg)
+                    }
                     self.onResumeBusyChanged?(targetAgentPid, false)
-                    self.errorMessage = "找不到 `\(spec.executableName)` 指令，請確認已安裝於 PATH 中。"
+                    self.errorMessage = msg
                 }
                 return
             }
@@ -494,9 +643,13 @@ public final class AgentChatSessionStore: ObservableObject {
                     guard let self else { return }
                     self.activeChildPid = nil
                     self.isSending = false
-                    self.pendingUserPrompt = nil
+                    self.isDrainingQueue = false
+                    let msg = "無法啟動 `\(spec.executableName)`：\(error.localizedDescription)"
+                    if let idx = self.pendingMessages.firstIndex(where: { $0.id == item.id }) {
+                        self.pendingMessages[idx].state = .failed(msg)
+                    }
                     self.onResumeBusyChanged?(targetAgentPid, false)
-                    self.errorMessage = "無法啟動 `\(spec.executableName)`：\(error.localizedDescription)"
+                    self.errorMessage = msg
                 }
                 return
             }
@@ -519,25 +672,30 @@ public final class AgentChatSessionStore: ObservableObject {
                 guard let self else { return }
                 self.activeChildPid = nil
                 self.isSending = false
+                self.isDrainingQueue = false
                 self.onResumeBusyChanged?(targetAgentPid, false)
 
                 if exitCode != 0 && finalOut.isEmpty {
-                    self.errorMessage = finalErr.isEmpty
-                        ? "`\(spec.executableName) --resume` 結束碼 \(exitCode)"
+                    let msg = finalErr.isEmpty
+                        ? "`\(spec.executableName)` 結束碼 \(exitCode)"
                         : finalErr
-                    self.pendingUserPrompt = nil
+                    self.errorMessage = msg
+                    if let idx = self.pendingMessages.firstIndex(where: { $0.id == item.id }) {
+                        self.pendingMessages[idx].state = .failed(msg)
+                    }
                     self.streamingReply = ""
                 } else {
+                    self.pendingMessages.removeAll { $0.id == item.id }
                     if !finalOut.isEmpty {
                         self.messages.append(ChatMessage(role: .user, text: prompt, timestamp: Date()))
                         self.messages.append(ChatMessage(role: .assistant, text: finalOut, timestamp: Date()))
                     }
-                    self.pendingUserPrompt = nil
                     self.streamingReply = ""
                 }
 
                 self.refreshHistory()
                 self.onTurnActivity?()
+                self.drainOutgoingQueue()
             }
         }
     }
@@ -545,20 +703,20 @@ public final class AgentChatSessionStore: ObservableObject {
     private func showQuickFeedback(_ text: String) {
         quickActionFeedback = text
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
             if self?.quickActionFeedback == text {
                 self?.quickActionFeedback = nil
             }
         }
     }
 
-    private func runDemoReply(for prompt: String) {
-        demoMessages.append(ChatMessage(role: .user, text: prompt, timestamp: Date()))
+    private func runDemoReply(for item: PendingOutgoingMessage) {
+        demoMessages.append(ChatMessage(role: .user, text: item.text, timestamp: Date()))
         messages = demoMessages
-        pendingUserPrompt = nil
+        pendingMessages.removeAll { $0.id == item.id }
 
         Task { @MainActor [weak self] in
-            let demoText = "（Demo 模擬）已透過 `tmux` 即時送進原視窗：「\(prompt)」！"
+            let demoText = "（Demo 模擬）已透過 FIFO 佇列送進原視窗：「\(item.text)」！"
             self?.streamingReply = "思考中..."
             try? await Task.sleep(nanoseconds: 450_000_000)
             self?.streamingReply = demoText
@@ -568,6 +726,8 @@ public final class AgentChatSessionStore: ObservableObject {
             self.messages = self.demoMessages
             self.streamingReply = ""
             self.isSending = false
+            self.isDrainingQueue = false
+            self.drainOutgoingQueue()
         }
     }
 }

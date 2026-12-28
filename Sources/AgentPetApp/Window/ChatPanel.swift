@@ -43,6 +43,8 @@ final class ChatPanelController {
 
     private var store: AgentChatSessionStore?
     private(set) var activeAgentId: String?
+    private var lastAnchorRect: NSRect = .zero
+    private var pendingRelaunchRebind: (cwd: String, providerId: String, oldAgentId: String, model: String?, expiresAt: Date)?
 
     var onTurnActivity: (() -> Void)?
     var onResumeBusyChanged: ((Int32, Bool) -> Void)?
@@ -75,6 +77,8 @@ final class ChatPanelController {
 
     func open(for agent: AgentInstance, anchorRect: NSRect) {
         store?.stop()
+        lastAnchorRect = anchorRect
+        pendingRelaunchRebind = nil
 
         let newStore = AgentChatSessionStore(agent: agent)
         newStore.onTurnActivity = { [weak self] in
@@ -82,6 +86,25 @@ final class ChatPanelController {
         }
         newStore.onResumeBusyChanged = { [weak self] pid, isBusy in
             self?.onResumeBusyChanged?(pid, isBusy)
+        }
+        newStore.onBackgroundRelaunched = { [weak self] cwd, providerId, newModel in
+            guard let self else { return }
+            self.pendingRelaunchRebind = (
+                cwd: cwd,
+                providerId: providerId,
+                oldAgentId: agent.id,
+                model: newModel,
+                expiresAt: Date().addingTimeInterval(6.0)
+            )
+            // Trigger quick staggered scans so the relaunched PID is picked up smoothly.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                self?.onTurnActivity?()
+                try? await Task.sleep(nanoseconds: 950_000_000)
+                self?.onTurnActivity?()
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                self?.onTurnActivity?()
+            }
         }
         self.store = newStore
         self.activeAgentId = agent.id
@@ -118,6 +141,7 @@ final class ChatPanelController {
         store?.stop()
         store = nil
         activeAgentId = nil
+        pendingRelaunchRebind = nil
         onActiveAgentChanged?(nil)
         panel.orderOut(nil)
     }
@@ -131,9 +155,30 @@ final class ChatPanelController {
     }
 
     /// Keeps the header status / avatar in sync when AgentMonitor refreshes live agents,
-    /// and closes the drawer automatically if the underlying agent process has exited.
+    /// seamlessly re-binding after a safe background model relaunch, or closing if the process exited.
     func syncAgents(_ agents: [AgentInstance]) {
         guard let activeAgentId, let store else { return }
+
+        if let rebind = pendingRelaunchRebind {
+            if let replacement = agents.first(where: {
+                $0.id != rebind.oldAgentId && $0.providerId == rebind.providerId && $0.cwd == rebind.cwd
+            }) {
+                AgentModelOverrideStore.shared.setModel(rebind.model, for: replacement.id)
+                let savedRect = lastAnchorRect
+                pendingRelaunchRebind = nil
+                open(for: replacement, anchorRect: savedRect)
+                return
+            }
+            if Date() < rebind.expiresAt {
+                // Keep drawer open briefly while the replacement background tmux process starts up.
+                if let existing = agents.first(where: { $0.id == activeAgentId }) {
+                    store.updateAgent(existing)
+                }
+                return
+            }
+            pendingRelaunchRebind = nil
+        }
+
         if let updated = agents.first(where: { $0.id == activeAgentId }) {
             store.updateAgent(updated)
         } else {

@@ -110,9 +110,15 @@ public enum TerminalInputInjector {
         return .resumeFallback
     }
 
+    /// Serializes all TTY writes so rapid bursts of messages or quick keys never interleave bytes.
+    private static let injectionLock = NSLock()
+
     /// Sends a chat message directly to a live channel (`tmux`, `iTerm2`, or `Terminal.app`).
     /// Returns `nil` on success, or an error description on failure.
     public static func sendText(_ text: String, via channel: ChatDeliveryChannel) -> String? {
+        injectionLock.lock()
+        defer { injectionLock.unlock() }
+
         switch channel {
         case .tmux(let paneId, _):
             return sendTextToTmux(paneId: paneId, text: text)
@@ -130,6 +136,9 @@ public enum TerminalInputInjector {
 
     /// Sends a quick control key (Enter, y, n, Escape) directly to a live channel.
     public static func sendQuickKey(_ key: QuickTerminalKey, via channel: ChatDeliveryChannel) -> String? {
+        injectionLock.lock()
+        defer { injectionLock.unlock() }
+
         switch channel {
         case .tmux(let paneId, _):
             return sendQuickKeyToTmux(paneId: paneId, key: key)
@@ -153,6 +162,30 @@ public enum TerminalInputInjector {
         case .resumeFallback:
             return "僅支援在 tmux / iTerm2 / Terminal 即時模式使用快捷鍵"
         }
+    }
+
+    /// Terminates a detached tmux session cleanly (used when relaunching a background agent with a new model).
+    public static func killTmuxSession(named sessionName: String) -> String? {
+        guard let tmuxURL = resolveTmuxURL() else { return "找不到 tmux 指令" }
+        return runTmux(tmuxURL, args: ["kill-session", "-t", sessionName])
+    }
+
+    /// Pure helper checking if a captured pane tail still shows our text sitting unsubmitted at a prompt line.
+    public static func isTextStillUnsubmitted(sentText: String, paneTail: String) -> Bool {
+        let trimmed = sentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let probe = String(trimmed.suffix(min(24, trimmed.count)))
+        let nonEmptyLines = paneTail
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        for line in nonEmptyLines.suffix(4) {
+            let isPromptLine = line.hasPrefix("❯") || line.hasPrefix("›") || line.hasPrefix(">")
+            if isPromptLine && line.contains(probe) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Pure Parsers & Matchers (Unit-Testable)
@@ -265,27 +298,71 @@ public enum TerminalInputInjector {
         }
     }
 
-    private static func runTmux(_ tmuxURL: URL, args: [String]) -> String? {
+    private static func runTmux(_ tmuxURL: URL, args: [String], stdinData: Data? = nil) -> String? {
         let process = Process()
         process.executableURL = tmuxURL
         process.arguments = args
         let stderr = Pipe()
         process.standardOutput = Pipe()
         process.standardError = stderr
+
+        if let stdinData {
+            let stdinPipe = Pipe()
+            process.standardInput = stdinPipe
+            do {
+                try process.run()
+                stdinPipe.fileHandleForWriting.write(stdinData)
+                try? stdinPipe.fileHandleForWriting.close()
+            } catch {
+                return "無法執行 tmux：\(error.localizedDescription)"
+            }
+        } else {
+            process.standardInput = FileHandle.nullDevice
+            do {
+                try process.run()
+            } catch {
+                return "無法執行 tmux：\(error.localizedDescription)"
+            }
+        }
+
+        let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            let err = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return err?.isEmpty == false ? err : "tmux 指令失敗 (exit \(process.terminationStatus))"
+        }
+        return nil
+    }
+
+    private static func runTmuxOutput(_ tmuxURL: URL, args: [String]) -> String? {
+        let process = Process()
+        process.executableURL = tmuxURL
+        process.arguments = args
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = Pipe()
         process.standardInput = FileHandle.nullDevice
 
         do {
             try process.run()
-            let errData = stderr.fileHandleForReading.readDataToEndOfFile()
+            let data = stdout.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            if process.terminationStatus != 0 {
-                let err = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                return err?.isEmpty == false ? err : "tmux 指令失敗 (exit \(process.terminationStatus))"
-            }
-            return nil
+            guard process.terminationStatus == 0 else { return nil }
+            return String(data: data, encoding: .utf8)
         } catch {
-            return "無法執行 tmux：\(error.localizedDescription)"
+            return nil
         }
+    }
+
+    private static func isTmuxPaneAlive(tmuxURL: URL, paneId: String) -> Bool {
+        guard let output = runTmuxOutput(tmuxURL, args: ["display-message", "-p", "-t", paneId, "#{pane_dead}"]) else {
+            return false
+        }
+        return output.trimmingCharacters(in: .whitespacesAndNewlines) == "0"
+    }
+
+    private static func captureTmuxPaneTail(tmuxURL: URL, paneId: String, lines: Int = 8) -> String? {
+        runTmuxOutput(tmuxURL, args: ["capture-pane", "-t", paneId, "-p", "-S", "-\(lines)"])
     }
 
     private static func sendTextToTmux(paneId: String, text: String) -> String? {
@@ -293,18 +370,53 @@ public enum TerminalInputInjector {
             return "找不到 tmux 指令"
         }
 
-        // Send literal text first (safe for UTF-8, quotes, dashes, and key names like "Enter").
-        // Replace internal newlines with spaces so interactive CLIs receive a single clean prompt.
+        guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else {
+            return "目標終端機進程已結束，訊息未送出"
+        }
+
+        // Collapse CRLF/LF into spaces so single-turn submissions never split prematurely.
         let singleLine = text.replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
 
-        if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", singleLine]) {
+        let isSlashCommand = singleLine.trimmingCharacters(in: .whitespaces).hasPrefix("/")
+
+        if isSlashCommand {
+            // Slash commands must arrive as literal keystrokes so the CLI parses them as commands.
+            if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", singleLine]) {
+                return err
+            }
+        } else {
+            // Use bracketed paste (`load-buffer` + `paste-buffer -d -p`) so CJK UTF-8, long prompts,
+            // and post-Esc Claude Code sessions never drop bytes (unlike raw `send-keys -l`).
+            let bufferName = "ap-\(UUID().uuidString.prefix(8))"
+            let payload = Data(singleLine.utf8)
+            let loaded = runTmux(tmuxURL, args: ["load-buffer", "-b", bufferName, "-"], stdinData: payload)
+            let pasted = loaded ?? runTmux(tmuxURL, args: ["paste-buffer", "-d", "-p", "-b", bufferName, "-t", paneId])
+            if pasted != nil {
+                // Fallback to literal send-keys if paste-buffer is unavailable.
+                if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", singleLine]) {
+                    return err
+                }
+            }
+        }
+
+        // Ink (Claude Code) and Ratatui (Codex) need ~250–350ms to exit paste-burst mode before accepting Enter.
+        let settleSeconds: TimeInterval = (singleLine.count > 180 || isSlashCommand) ? 0.34 : 0.25
+        Thread.sleep(forTimeInterval: settleSeconds)
+
+        if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"]) {
             return err
         }
 
-        // Small pause before Enter so Ink-based TUIs (Claude Code) submit instead of inserting a newline.
-        Thread.sleep(forTimeInterval: 0.05)
-        return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Enter"])
+        // Verify via capture-pane that Enter wasn't swallowed by Ink's input buffer; retry once if needed.
+        Thread.sleep(forTimeInterval: 0.22)
+        if let tail = captureTmuxPaneTail(tmuxURL: tmuxURL, paneId: paneId, lines: 6),
+           isTextStillUnsubmitted(sentText: singleLine, paneTail: tail) {
+            _ = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+            Thread.sleep(forTimeInterval: 0.20)
+        }
+
+        return nil
     }
 
     private static func sendQuickKeyToTmux(paneId: String, key: QuickTerminalKey) -> String? {
@@ -312,21 +424,25 @@ public enum TerminalInputInjector {
             return "找不到 tmux 指令"
         }
 
+        guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else {
+            return "目標終端機進程已結束"
+        }
+
         switch key {
         case .confirmEnter:
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Enter"])
+            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
         case .yes:
             if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "y"]) {
                 return err
             }
-            Thread.sleep(forTimeInterval: 0.04)
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Enter"])
+            Thread.sleep(forTimeInterval: 0.08)
+            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
         case .no:
             if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "n"]) {
                 return err
             }
-            Thread.sleep(forTimeInterval: 0.04)
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Enter"])
+            Thread.sleep(forTimeInterval: 0.08)
+            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
         case .escape:
             return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Escape"])
         }

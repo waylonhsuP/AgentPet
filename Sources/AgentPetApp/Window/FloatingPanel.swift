@@ -209,15 +209,31 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         guard !agent.isDemo else { return }
 
-        let pid = agent.pid
-        let providerId = agent.providerId
-        let cmd = AgentModelCatalog.interactiveSwitchCommand(for: providerId, model: normalized)
+        let targetAgent = agent
         Task.detached(priority: .userInitiated) { [weak monitor] in
-            let channel = TerminalInputInjector.detectChannel(for: pid)
-            if channel.isLiveOriginalProcess {
-                _ = TerminalInputInjector.sendText(cmd, via: channel)
-                await MainActor.run {
-                    monitor?.scanOnce()
+            let channel = TerminalInputInjector.detectChannel(for: targetAgent.pid)
+            // Safely relaunch AgentPet-managed background tmux sessions (`ap-gui-*`) with `--resume` + `--model`/`-m`
+            // rather than injecting `/model` into a detached PTY (which crashes TUI processes).
+            if case .tmux(_, let sessionName) = channel,
+               sessionName.hasPrefix("ap-gui-"),
+               let cwd = targetAgent.cwd, !cwd.isEmpty {
+                let history = ChatTranscriptReader.loadHistory(for: targetAgent, maxMessages: 10)
+                let result = AgentLauncher.relaunchBackgroundTmux(
+                    oldSessionName: sessionName,
+                    providerId: targetAgent.providerId,
+                    directoryPath: cwd,
+                    sessionId: history.sessionId,
+                    model: normalized
+                )
+                if result.success {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    await MainActor.run {
+                        monitor?.scanOnce()
+                    }
+                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    await MainActor.run {
+                        monitor?.scanOnce()
+                    }
                 }
             }
         }
