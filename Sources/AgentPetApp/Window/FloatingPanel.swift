@@ -73,6 +73,10 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             }
         }
 
+        chatController.onActiveAgentChanged = { [weak monitor] activeId in
+            monitor?.activeViewingAgentId = activeId
+        }
+
         let rootView = AgentDockView(
             monitor: monitor,
             onHoverAgent: { [weak self] agent, screenRect in
@@ -93,11 +97,16 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             },
             onFocusHost: { [weak self] agent in
                 self?.tooltipController.hide(forAgentId: nil)
+                self?.monitor.markAsRead(agentId: agent.id)
                 WindowFocusService.focus(agent: agent)
             },
             onFocusInZed: { [weak self] agent in
                 self?.tooltipController.hide(forAgentId: nil)
+                self?.monitor.markAsRead(agentId: agent.id)
                 WindowFocusService.focusInZed(cwd: agent.cwd)
+            },
+            onMarkAsRead: { [weak self] agent in
+                self?.monitor.markAsRead(agentId: agent.id)
             },
             onRerollAgent: { [weak self] agent in
                 self?.monitor.rerollAvatar(for: agent.id)

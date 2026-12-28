@@ -175,6 +175,7 @@ public struct AgentInstance: Identifiable, Equatable, Hashable, Sendable {
     public let lastActivity: Date?
     public let startedAt: Date?
     public let launchArgs: String
+    public let hasUnread: Bool
     public let isDemo: Bool
 
     public init(
@@ -191,6 +192,7 @@ public struct AgentInstance: Identifiable, Equatable, Hashable, Sendable {
         lastActivity: Date?,
         startedAt: Date? = nil,
         launchArgs: String = "",
+        hasUnread: Bool = false,
         isDemo: Bool = false
     ) {
         self.pid = pid
@@ -206,6 +208,7 @@ public struct AgentInstance: Identifiable, Equatable, Hashable, Sendable {
         self.lastActivity = lastActivity
         self.startedAt = startedAt
         self.launchArgs = launchArgs
+        self.hasUnread = hasUnread
         self.isDemo = isDemo
     }
 }

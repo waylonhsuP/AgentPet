@@ -33,6 +33,7 @@ struct AgentBuddyCard: View {
     let onOpenChat: (AgentInstance, NSRect) -> Void
     let onFocusHost: (AgentInstance) -> Void
     let onFocusInZed: (AgentInstance) -> Void
+    let onMarkAsRead: (AgentInstance) -> Void
     let onRerollAvatar: (AgentInstance) -> Void
     let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
     let onTerminateAgent: (AgentInstance, Bool) -> Void
@@ -42,12 +43,29 @@ struct AgentBuddyCard: View {
     @State private var isHovered = false
     @State private var clickPulse = false
 
+    private var isIdleUnread: Bool {
+        agent.state == .idle && agent.hasUnread
+    }
+
     private var stateDotColor: Color {
+        if isIdleUnread {
+            return Color(red: 1.0, green: 0.30, blue: 0.38)
+        }
         switch agent.state {
         case .working: return Color(red: 0.30, green: 0.90, blue: 0.56)
         case .waiting: return Color(red: 1.0, green: 0.80, blue: 0.25)
         case .idle: return Color(red: 0.65, green: 0.72, blue: 0.85)
         }
+    }
+
+    private var pillBorderColor: Color {
+        if isHovered {
+            return agent.theme.accentColor.swiftUIColor.opacity(0.95)
+        }
+        if isIdleUnread {
+            return Color(red: 1.0, green: 0.34, blue: 0.42).opacity(0.95)
+        }
+        return agent.theme.bodyPrimary.swiftUIColor.opacity(0.45)
     }
 
     var body: some View {
@@ -60,7 +78,7 @@ struct AgentBuddyCard: View {
             HStack(spacing: 4) {
                 Circle()
                     .fill(stateDotColor)
-                    .frame(width: 5, height: 5)
+                    .frame(width: isIdleUnread ? 6 : 5, height: isIdleUnread ? 6 : 5)
 
                 Text(agent.projectLabel)
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
@@ -72,14 +90,16 @@ struct AgentBuddyCard: View {
             .padding(.vertical, 2.5)
             .background(
                 Capsule()
-                    .fill(Color.black.opacity(isHovered ? 0.84 : 0.66))
+                    .fill(
+                        isIdleUnread
+                            ? Color(red: 0.26, green: 0.08, blue: 0.12).opacity(isHovered ? 0.92 : 0.82)
+                            : Color.black.opacity(isHovered ? 0.84 : 0.66)
+                    )
                     .overlay(
                         Capsule()
                             .strokeBorder(
-                                isHovered
-                                    ? agent.theme.accentColor.swiftUIColor.opacity(0.95)
-                                    : agent.theme.bodyPrimary.swiftUIColor.opacity(0.45),
-                                lineWidth: 1
+                                pillBorderColor,
+                                lineWidth: isIdleUnread ? 1.3 : 1.0
                             )
                     )
             )
@@ -126,6 +146,13 @@ struct AgentBuddyCard: View {
     private func showContextMenu(event: NSEvent, in view: NSView) {
         let menu = NSMenu()
         menu.autoenablesItems = false
+
+        if agent.hasUnread {
+            menu.addItem(ActionMenuItem(title: "標記為已讀") {
+                onMarkAsRead(agent)
+            })
+            menu.addItem(.separator())
+        }
 
         menu.addItem(ActionMenuItem(title: "聚焦所屬視窗 (Terminal / Zed)") {
             onFocusHost(agent)

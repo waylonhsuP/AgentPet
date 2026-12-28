@@ -115,14 +115,26 @@ struct AgentCharacterView: View {
 
         switch source {
         case .proceduralPixel(let theme):
-            PixelBuddyView(theme: theme, avatar: agent.avatar, state: agent.state, seed: Int(agent.pid))
+            PixelBuddyView(
+                theme: theme,
+                avatar: agent.avatar,
+                state: agent.state,
+                hasUnread: agent.hasUnread,
+                seed: Int(agent.pid)
+            )
 
         case .animatedGIF(let url):
             if let sequence = GIFAnimationCache.shared.sequence(for: url) {
                 AnimatedGIFView(sequence: sequence)
                     .frame(width: 64, height: 64)
             } else {
-                PixelBuddyView(theme: agent.theme, avatar: agent.avatar, state: agent.state, seed: Int(agent.pid))
+                PixelBuddyView(
+                    theme: agent.theme,
+                    avatar: agent.avatar,
+                    state: agent.state,
+                    hasUnread: agent.hasUnread,
+                    seed: Int(agent.pid)
+                )
             }
 
         case .staticImage(let url):
@@ -133,7 +145,13 @@ struct AgentCharacterView: View {
                     .scaledToFit()
                     .frame(width: 64, height: 64)
             } else {
-                PixelBuddyView(theme: agent.theme, avatar: agent.avatar, state: agent.state, seed: Int(agent.pid))
+                PixelBuddyView(
+                    theme: agent.theme,
+                    avatar: agent.avatar,
+                    state: agent.state,
+                    hasUnread: agent.hasUnread,
+                    seed: Int(agent.pid)
+                )
             }
         }
     }

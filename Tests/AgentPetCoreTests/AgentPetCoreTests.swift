@@ -378,4 +378,102 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertEqual(parsedAfterClear.messages[2].text, "Second reply")
         XCTAssertNotEqual(parsedAfterClear.messages[1].id, parsedAfterClear.messages[2].id)
     }
+
+    func testUnreadStateTrackerLifecycle() {
+        var tracker = UnreadStateTracker()
+        let t0 = Date()
+        let id = "claude-42"
+
+        // 1. Pre-existing idle session at app startup -> NOT unread (no false alarm spam)
+        XCTAssertFalse(
+            tracker.evaluate(
+                agentId: id,
+                state: .idle,
+                lastActivity: t0.addingTimeInterval(-180),
+                isDemo: false,
+                demoDefaultUnread: false,
+                isCurrentlyViewing: false,
+                now: t0
+            )
+        )
+
+        // 2. Agent starts working -> not unread yet
+        XCTAssertFalse(
+            tracker.evaluate(
+                agentId: id,
+                state: .working,
+                lastActivity: t0.addingTimeInterval(2),
+                isDemo: false,
+                demoDefaultUnread: false,
+                isCurrentlyViewing: false,
+                now: t0.addingTimeInterval(2)
+            )
+        )
+
+        // 3. Agent finishes working -> waiting -> becomes unread!
+        XCTAssertTrue(
+            tracker.evaluate(
+                agentId: id,
+                state: .waiting,
+                lastActivity: t0.addingTimeInterval(10),
+                isDemo: false,
+                demoDefaultUnread: false,
+                isCurrentlyViewing: false,
+                now: t0.addingTimeInterval(12)
+            )
+        )
+
+        // 4. Agent transitions from waiting -> idle without user reading -> STAYS unread!
+        XCTAssertTrue(
+            tracker.evaluate(
+                agentId: id,
+                state: .idle,
+                lastActivity: t0.addingTimeInterval(10),
+                isDemo: false,
+                demoDefaultUnread: false,
+                isCurrentlyViewing: false,
+                now: t0.addingTimeInterval(60)
+            )
+        )
+
+        // 5. User clicks to open chat (markAsRead) -> clears unread immediately!
+        tracker.markAsRead(agentId: id, lastActivity: t0.addingTimeInterval(10), now: t0.addingTimeInterval(65))
+        XCTAssertFalse(
+            tracker.evaluate(
+                agentId: id,
+                state: .idle,
+                lastActivity: t0.addingTimeInterval(10),
+                isDemo: false,
+                demoDefaultUnread: false,
+                isCurrentlyViewing: false,
+                now: t0.addingTimeInterval(66)
+            )
+        )
+
+        // 6. Fast reply finishes between polls (lastActivity jumps ahead of lastRead) -> becomes unread!
+        XCTAssertTrue(
+            tracker.evaluate(
+                agentId: id,
+                state: .idle,
+                lastActivity: t0.addingTimeInterval(90),
+                isDemo: false,
+                demoDefaultUnread: false,
+                isCurrentlyViewing: false,
+                now: t0.addingTimeInterval(130)
+            )
+        )
+
+        // 7. Opening chat drawer (`isCurrentlyViewing = true`) keeps it read!
+        XCTAssertFalse(
+            tracker.evaluate(
+                agentId: id,
+                state: .idle,
+                lastActivity: t0.addingTimeInterval(90),
+                isDemo: false,
+                demoDefaultUnread: false,
+                isCurrentlyViewing: true,
+                now: t0.addingTimeInterval(131)
+            )
+        )
+    }
 }

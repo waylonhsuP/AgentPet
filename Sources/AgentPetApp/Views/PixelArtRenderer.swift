@@ -31,6 +31,7 @@ struct PixelBuddyView: View {
     let theme: AgentTheme
     let avatar: PetAvatar
     let state: AgentState
+    var hasUnread: Bool = false
     let seed: Int
 
     var body: some View {
@@ -39,6 +40,8 @@ struct PixelBuddyView: View {
             let t = timeline.date.timeIntervalSinceReferenceDate + Double(seed % 7) * 0.37
             let tick = Int(floor(t * 8.0))
             let swayX: CGFloat = state == .waiting ? CGFloat(sin(t * 3.0) * 2.2) : 0
+            // Idle agents with unread messages stay awake instead of closing eyes to sleep.
+            let faceState: AgentState = (state == .idle && hasUnread) ? .waiting : state
 
             Canvas { context, size in
                 let grid = 16.0
@@ -57,7 +60,12 @@ struct PixelBuddyView: View {
                 case .waiting:
                     bodyDY = (tick % 12 == 0) ? -1 : 0
                 case .idle:
-                    bodyDY = (Int(floor(t * 0.85)) % 2 == 0) ? 1 : 0
+                    if hasUnread {
+                        // Subtle eager hop to catch your eye when there's an unread reply
+                        bodyDY = (tick % 10 == 0) ? -1 : 0
+                    } else {
+                        bodyDY = (Int(floor(t * 0.85)) % 2 == 0) ? 1 : 0
+                    }
                 }
 
                 // 1. Soft ground shadow
@@ -71,7 +79,7 @@ struct PixelBuddyView: View {
                         character: character,
                         on: canvas,
                         theme: theme,
-                        state: state,
+                        state: faceState,
                         bodyDY: bodyDY,
                         tick: tick,
                         outline: outline
@@ -81,6 +89,7 @@ struct PixelBuddyView: View {
                     typingHandColor = drawMinecraftFace(
                         mcAvatar,
                         on: canvas,
+                        faceState: faceState,
                         bodyDY: bodyDY,
                         tick: tick,
                         outline: outline
@@ -100,7 +109,11 @@ struct PixelBuddyView: View {
                 case .waiting:
                     drawQuestionBubble(on: canvas, tick: tick, outline: outline)
                 case .idle:
-                    drawSleepingZzz(on: canvas, t: t)
+                    if hasUnread {
+                        drawUnreadMessageBadge(on: canvas, tick: tick, t: t, outline: outline)
+                    } else {
+                        drawSleepingZzz(on: canvas, t: t)
+                    }
                 }
             }
             .offset(x: swayX)
@@ -111,6 +124,7 @@ struct PixelBuddyView: View {
     private func drawMinecraftFace(
         _ mcAvatar: MinecraftAvatar,
         on canvas: PixelCanvas,
+        faceState: AgentState,
         bodyDY: Int,
         tick: Int,
         outline: Color
@@ -157,6 +171,7 @@ struct PixelBuddyView: View {
             headX: headX,
             headY: headY,
             iris: irisColor,
+            faceState: faceState,
             outline: outline,
             tick: tick
         )
@@ -181,10 +196,11 @@ struct PixelBuddyView: View {
         headX: Int,
         headY: Int,
         iris: Color,
+        faceState: AgentState,
         outline: Color,
         tick: Int
     ) {
-        switch state {
+        switch faceState {
         case .working:
             // Classic Minecraft Steve/Alex 2×1 eyes: outer sclera white + inner colored iris
             canvas.px(headX + 1, headY + 4, 1, 1, color: .white)
@@ -489,5 +505,51 @@ struct PixelBuddyView: View {
                 canvas.px(zx, zy + 2, 3, 1, color: color)
             }
         }
+    }
+
+    private func drawUnreadMessageBadge(
+        on canvas: PixelCanvas,
+        tick: Int,
+        t: TimeInterval,
+        outline: Color
+    ) {
+        let bob = ((tick / 3) % 2 == 0) ? 0 : 1
+        let y0 = bob
+
+        // Soft pulsing coral glow behind the unread notification bubble
+        let pulse = 0.28 + 0.18 * sin(t * 5.0)
+        let glowCenter = CGPoint(
+            x: canvas.originX + 12.5 * canvas.cell,
+            y: canvas.originY + (Double(y0) + 2.5) * canvas.cell
+        )
+        let glowRect = CGRect(
+            x: glowCenter.x - 4.0 * canvas.cell,
+            y: glowCenter.y - 4.0 * canvas.cell,
+            width: 8.0 * canvas.cell,
+            height: 8.0 * canvas.cell
+        )
+        let coral = Color(red: 1.0, green: 0.28, blue: 0.36)
+        canvas.context.fill(
+            Path(ellipseIn: glowRect),
+            with: .radialGradient(
+                Gradient(colors: [coral.opacity(pulse), coral.opacity(0.0)]),
+                center: glowCenter,
+                startRadius: 1,
+                endRadius: 4.0 * canvas.cell
+            )
+        )
+
+        // Crisp coral-red pixel notification bubble at top-right of head
+        canvas.px(11, y0, 4, 1, color: outline)
+        canvas.px(10, y0 + 1, 1, 4, color: outline)
+        canvas.px(15, y0 + 1, 1, 4, color: outline)
+        canvas.px(11, y0 + 5, 4, 1, color: outline)
+        canvas.px(11, y0 + 1, 4, 4, color: coral)
+        // Tiny speech tail pointing toward character
+        canvas.px(10, y0 + 5, 1, 1, color: outline)
+
+        // Bold white pixel '!' exclamation glyph inside bubble
+        canvas.px(12, y0 + 1, 2, 2, color: .white)
+        canvas.px(12, y0 + 4, 2, 1, color: .white)
     }
 }

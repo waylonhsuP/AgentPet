@@ -46,6 +46,7 @@ final class ChatPanelController {
 
     var onTurnActivity: (() -> Void)?
     var onResumeBusyChanged: ((Int32, Bool) -> Void)?
+    var onActiveAgentChanged: ((String?) -> Void)?
 
     init() {
         self.panel = ChatPanel(size: panelSize)
@@ -84,6 +85,7 @@ final class ChatPanelController {
         }
         self.store = newStore
         self.activeAgentId = agent.id
+        onActiveAgentChanged?(agent.id)
 
         let view = AgentChatView(
             store: newStore,
@@ -116,6 +118,7 @@ final class ChatPanelController {
         store?.stop()
         store = nil
         activeAgentId = nil
+        onActiveAgentChanged?(nil)
         panel.orderOut(nil)
     }
 

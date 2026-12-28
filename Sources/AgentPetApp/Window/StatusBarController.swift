@@ -14,6 +14,7 @@ final class StatusBarController: NSObject {
     private let toggleVisibilityItem = NSMenuItem(title: "隱藏浮動視窗", action: #selector(toggleVisibility), keyEquivalent: "")
     private let autoHideItem = NSMenuItem(title: "無 Agent 時自動隱藏", action: #selector(toggleAutoHide), keyEquivalent: "")
     private let demoModeItem = NSMenuItem(title: "模擬預覽模式 (Demo)", action: #selector(toggleDemoMode), keyEquivalent: "")
+    private let markAllReadItem = NSMenuItem(title: "全部標記已讀", action: #selector(markAllAsRead), keyEquivalent: "")
     private let styleMenuItem = NSMenuItem(title: "角色風格", action: nil, keyEquivalent: "")
     private var styleOptionItems: [(mode: AvatarStyleMode, item: NSMenuItem)] = []
     private let rerollFacesItem = NSMenuItem(title: "隨機換臉", action: #selector(rerollAllFaces), keyEquivalent: "")
@@ -63,12 +64,13 @@ final class StatusBarController: NSObject {
 
     private func setupMenu() {
         let menu = NSMenu()
+        menu.autoenablesItems = false
 
         summaryItem.isEnabled = false
         menu.addItem(summaryItem)
         menu.addItem(.separator())
 
-        for item in [toggleVisibilityItem, autoHideItem, demoModeItem, rerollFacesItem, resetPosItem, openSpritesItem, quitItem] {
+        for item in [toggleVisibilityItem, autoHideItem, demoModeItem, markAllReadItem, rerollFacesItem, resetPosItem, openSpritesItem, quitItem] {
             item.target = self
         }
 
@@ -87,6 +89,7 @@ final class StatusBarController: NSObject {
         menu.addItem(toggleVisibilityItem)
         menu.addItem(autoHideItem)
         menu.addItem(demoModeItem)
+        menu.addItem(markAllReadItem)
         menu.addItem(.separator())
         menu.addItem(styleMenuItem)
         menu.addItem(rerollFacesItem)
@@ -106,8 +109,17 @@ final class StatusBarController: NSObject {
     }
 
     private func updateStatusDisplay(agents: [AgentInstance]) {
+        let idleUnread = agents.filter { $0.state == .idle && $0.hasUnread }.count
+        let anyUnread = agents.filter { $0.hasUnread }.count
+
         if let button = statusItem.button {
-            button.title = agents.isEmpty ? "" : " \(agents.count)"
+            if agents.isEmpty {
+                button.title = ""
+            } else if idleUnread > 0 {
+                button.title = " \(agents.count) (•\(idleUnread))"
+            } else {
+                button.title = " \(agents.count)"
+            }
         }
 
         if agents.isEmpty {
@@ -115,11 +127,13 @@ final class StatusBarController: NSObject {
         } else {
             let working = agents.filter { $0.state == .working }.count
             let waiting = agents.filter { $0.state == .waiting }.count
-            let idle = agents.filter { $0.state == .idle }.count
+            let idleRead = agents.filter { $0.state == .idle && !$0.hasUnread }.count
             let prefix = monitor.demoModeEnabled ? "[Demo] " : ""
-            summaryItem.title = "\(prefix)共 \(agents.count) 個（⚡\(working) ❓\(waiting) 💤\(idle)）"
+            summaryItem.title = "\(prefix)共 \(agents.count) 個（⚡\(working) ❓\(waiting) 📩\(idleUnread) 💤\(idleRead)）"
         }
 
+        markAllReadItem.isEnabled = anyUnread > 0
+        markAllReadItem.title = anyUnread > 0 ? "全部標記已讀（\(anyUnread)）" : "全部標記已讀"
         demoModeItem.state = monitor.demoModeEnabled ? .on : .off
         autoHideItem.state = panelController.autoHideWhenEmpty ? .on : .off
     }
@@ -139,6 +153,10 @@ final class StatusBarController: NSObject {
         if monitor.demoModeEnabled {
             panelController.show()
         }
+    }
+
+    @objc private func markAllAsRead() {
+        monitor.markAllAsRead()
     }
 
     @objc private func selectStyleMode(_ sender: NSMenuItem) {

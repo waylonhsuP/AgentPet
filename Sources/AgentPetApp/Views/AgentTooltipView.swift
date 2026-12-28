@@ -5,12 +5,26 @@ import AgentPetCore
 struct AgentTooltipView: View {
     let agent: AgentInstance
 
+    private var isIdleUnread: Bool {
+        agent.state == .idle && agent.hasUnread
+    }
+
     private var statusBadgeColor: Color {
+        if isIdleUnread {
+            return Color(red: 1.0, green: 0.34, blue: 0.42)
+        }
         switch agent.state {
         case .working: return Color(red: 0.22, green: 0.85, blue: 0.50)
         case .waiting: return Color(red: 1.0, green: 0.78, blue: 0.22)
         case .idle: return Color(red: 0.62, green: 0.70, blue: 0.84)
         }
+    }
+
+    private var statusTitle: String {
+        if isIdleUnread {
+            return "有未讀訊息（閒置中）"
+        }
+        return agent.state.displayName
     }
 
     var body: some View {
@@ -64,7 +78,7 @@ struct AgentTooltipView: View {
                     Circle()
                         .fill(statusBadgeColor)
                         .frame(width: 6, height: 6)
-                    Text(agent.state.displayName)
+                    Text(statusTitle)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(statusBadgeColor)
                 }
@@ -80,9 +94,9 @@ struct AgentTooltipView: View {
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundColor(.white.opacity(0.48))
                 Spacer(minLength: 4)
-                Text("點擊對話 · 右鍵選單")
+                Text(isIdleUnread ? "點擊閱讀回覆 · 右鍵已讀" : "點擊對話 · 右鍵選單")
                     .font(.system(size: 9.5))
-                    .foregroundColor(agent.theme.accentColor.swiftUIColor.opacity(0.85))
+                    .foregroundColor(isIdleUnread ? statusBadgeColor : agent.theme.accentColor.swiftUIColor.opacity(0.85))
             }
         }
         .padding(.horizontal, 11)

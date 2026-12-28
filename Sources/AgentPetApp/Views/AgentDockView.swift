@@ -10,6 +10,7 @@ struct AgentDockView: View {
     let onOpenChat: (AgentInstance, NSRect) -> Void
     let onFocusHost: (AgentInstance) -> Void
     let onFocusInZed: (AgentInstance) -> Void
+    let onMarkAsRead: (AgentInstance) -> Void
     let onRerollAgent: (AgentInstance) -> Void
     let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
     let onTerminateAgent: (AgentInstance, Bool) -> Void
@@ -36,6 +37,7 @@ struct AgentDockView: View {
                             onOpenChat: onOpenChat,
                             onFocusHost: onFocusHost,
                             onFocusInZed: onFocusInZed,
+                            onMarkAsRead: onMarkAsRead,
                             onRerollAvatar: onRerollAgent,
                             onSelectAvatar: onSelectAvatar,
                             onTerminateAgent: onTerminateAgent,

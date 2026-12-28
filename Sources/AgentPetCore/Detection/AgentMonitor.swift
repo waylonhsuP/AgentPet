@@ -214,6 +214,31 @@ public final class AgentMonitor: ObservableObject {
         refreshDisplayList()
     }
 
+    /// Tracks which agent's mini chat drawer is currently open so incoming replies stay read.
+    public var activeViewingAgentId: String? {
+        didSet {
+            if let id = activeViewingAgentId {
+                markAsRead(agentId: id)
+            }
+        }
+    }
+
+    private var unreadTracker = UnreadStateTracker()
+
+    /// Marks a single agent as read (called when opening its chat, focusing its window, or via right-click).
+    public func markAsRead(agentId: String, now: Date = Date()) {
+        let latestActivity = agents.first(where: { $0.id == agentId })?.lastActivity
+            ?? liveAgents.first(where: { $0.id == agentId })?.lastActivity
+        unreadTracker.markAsRead(agentId: agentId, lastActivity: latestActivity, now: now)
+        refreshDisplayList(now: now)
+    }
+
+    /// Marks all currently active agents as read.
+    public func markAllAsRead(now: Date = Date()) {
+        unreadTracker.markAllAsRead(agents: agents, now: now)
+        refreshDisplayList(now: now)
+    }
+
     /// Rerolls all currently visible agents' avatars.
     public func rerollAllAvatars() {
         avatarByAgentId.removeAll()
@@ -249,13 +274,42 @@ public final class AgentMonitor: ObservableObject {
 
         let baseList = demoModeEnabled ? Self.demoAgents(now: now) : liveAgents
 
-        // Prune exited agents from avatar memory (preserve current active/demo IDs).
+        // Prune exited agents from avatar & unread memory (preserve current active/demo IDs).
         let activeIds = Set(baseList.map(\.id))
         avatarByAgentId = avatarByAgentId.filter { activeIds.contains($0.key) }
+        if !demoModeEnabled {
+            unreadTracker.prune(keeping: activeIds)
+        }
 
         agents = baseList.map { raw in
             let avatar = avatarForAgent(id: raw.id)
-            return applyOverrides(to: raw, avatar: avatar)
+            let overridden = applyOverrides(to: raw, avatar: avatar)
+            let hasUnread = unreadTracker.evaluate(
+                agentId: overridden.id,
+                state: overridden.state,
+                lastActivity: overridden.lastActivity,
+                isDemo: overridden.isDemo,
+                demoDefaultUnread: overridden.hasUnread,
+                isCurrentlyViewing: activeViewingAgentId == overridden.id,
+                now: now
+            )
+            return AgentInstance(
+                pid: overridden.pid,
+                providerId: overridden.providerId,
+                cliDisplayName: overridden.cliDisplayName,
+                theme: overridden.theme,
+                avatar: overridden.avatar,
+                cwd: overridden.cwd,
+                projectLabel: overridden.projectLabel,
+                state: overridden.state,
+                statusDetail: overridden.statusDetail,
+                statusSource: overridden.statusSource,
+                lastActivity: overridden.lastActivity,
+                startedAt: overridden.startedAt,
+                launchArgs: overridden.launchArgs,
+                hasUnread: hasUnread,
+                isDemo: overridden.isDemo
+            )
         }
     }
 
@@ -293,6 +347,7 @@ public final class AgentMonitor: ObservableObject {
                 lastActivity: agent.lastActivity,
                 startedAt: agent.startedAt,
                 launchArgs: agent.launchArgs,
+                hasUnread: agent.hasUnread,
                 isDemo: agent.isDemo
             )
         }
@@ -311,11 +366,12 @@ public final class AgentMonitor: ObservableObject {
             lastActivity: matched.receivedAt,
             startedAt: agent.startedAt,
             launchArgs: agent.launchArgs,
+            hasUnread: agent.hasUnread,
             isDemo: agent.isDemo
         )
     }
 
-    /// Sample agents showing all 3 states across Claude Code and Antigravity for quick visual preview.
+    /// Sample agents showing all 4 visual states (working, waiting, idle+unread, idle+read).
     public static func demoAgents(now: Date = Date()) -> [AgentInstance] {
         [
             AgentInstance(
@@ -329,6 +385,7 @@ public final class AgentMonitor: ObservableObject {
                 statusDetail: "呼叫 Edit（1s 前）",
                 statusSource: "demo",
                 lastActivity: now,
+                hasUnread: false,
                 isDemo: true
             ),
             AgentInstance(
@@ -342,10 +399,25 @@ public final class AgentMonitor: ObservableObject {
                 statusDetail: "等待確認指令（14s 前）",
                 statusSource: "demo",
                 lastActivity: now.addingTimeInterval(-14),
+                hasUnread: true,
                 isDemo: true
             ),
             AgentInstance(
                 pid: 10003,
+                providerId: "claude",
+                cliDisplayName: "Claude Code",
+                theme: .claude,
+                cwd: "/Users/demo/Workspace/notify-server",
+                projectLabel: "notify-server",
+                state: .idle,
+                statusDetail: "有未讀回覆（2m 前）",
+                statusSource: "demo",
+                lastActivity: now.addingTimeInterval(-120),
+                hasUnread: true,
+                isDemo: true
+            ),
+            AgentInstance(
+                pid: 10004,
                 providerId: "claude",
                 cliDisplayName: "Claude Code",
                 theme: .claude,
@@ -355,6 +427,7 @@ public final class AgentMonitor: ObservableObject {
                 statusDetail: "已閒置（6m 前）",
                 statusSource: "demo",
                 lastActivity: now.addingTimeInterval(-360),
+                hasUnread: false,
                 isDemo: true
             )
         ]
