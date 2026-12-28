@@ -27,6 +27,13 @@ public enum AgentResumeCommandBuilder {
                 return CommandSpec(executableName: "claude", arguments: ["--continue", "-p", prompt])
             }
 
+        case "codex":
+            if hasSession, let sid = trimmedSession {
+                return CommandSpec(executableName: "codex", arguments: ["exec", "resume", sid, prompt])
+            } else {
+                return CommandSpec(executableName: "codex", arguments: ["exec", prompt])
+            }
+
         case "agy":
             if hasSession, let sid = trimmedSession {
                 return CommandSpec(executableName: "agy", arguments: ["--resume", sid, "-p", prompt])

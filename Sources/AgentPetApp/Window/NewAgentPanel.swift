@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import AgentPetCore
 
-/// Floating borderless dark-glass panel for spawning a new Claude / agy agent on any folder
+/// Floating borderless dark-glass panel for spawning a new Claude / Codex / agy agent on any folder
 /// without opening a terminal or typing commands.
 final class NewAgentPanel: NSPanel {
     var onEscape: (() -> Void)?
@@ -36,7 +36,7 @@ final class NewAgentPanel: NSPanel {
 
 @MainActor
 final class NewAgentPanelController {
-    private let panelSize = NSSize(width: 350, height: 340)
+    private let panelSize = NSSize(width: 390, height: 345)
     private let panel: NewAgentPanel
     private let hostingView = NSHostingView(rootView: AnyView(EmptyView()))
 

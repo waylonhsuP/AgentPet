@@ -404,9 +404,9 @@ public final class AgentMonitor: ObservableObject {
             ),
             AgentInstance(
                 pid: 10003,
-                providerId: "claude",
-                cliDisplayName: "Claude Code",
-                theme: .claude,
+                providerId: "codex",
+                cliDisplayName: "Codex CLI",
+                theme: .codex,
                 cwd: "/Users/demo/Workspace/notify-server",
                 projectLabel: "notify-server",
                 state: .idle,

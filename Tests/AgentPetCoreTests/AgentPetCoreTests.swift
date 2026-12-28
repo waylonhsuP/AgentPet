@@ -497,4 +497,125 @@ final class AgentPetCoreTests: XCTestCase {
             "'/Users/o'\\''neil/my repo'"
         )
     }
+
+    func testCodexProviderTranscriptAndResume() throws {
+        let provider = CodexAgentProvider()
+        let registry = AgentRegistry()
+
+        // 1. Process matching (native binary, vendor binary, node wrapper) & headless filtering
+        let nativeCodex = ProcessEntry(pid: 2001, comm: "codex", args: "codex")
+        let vendorCodex = ProcessEntry(pid: 2002, comm: "codex-aarch64-apple-darwin", args: "/opt/homebrew/lib/node_modules/@openai/codex/vendor/codex-aarch64-apple-darwin")
+        let nodeCodex = ProcessEntry(pid: 2003, comm: "node", args: "node /opt/homebrew/bin/codex")
+        let headlessExec = ProcessEntry(pid: 2004, comm: "codex", args: "codex exec resume abc-123 hello")
+        let headlessNodeExec = ProcessEntry(pid: 2005, comm: "node", args: "node /opt/homebrew/bin/codex exec hello")
+        let grepCodex = ProcessEntry(pid: 2006, comm: "grep", args: "grep codex")
+
+        XCTAssertTrue(provider.matches(process: nativeCodex))
+        XCTAssertTrue(provider.matches(process: vendorCodex))
+        XCTAssertTrue(provider.matches(process: nodeCodex))
+        XCTAssertEqual(registry.match(process: nativeCodex)?.id, "codex")
+        XCTAssertFalse(provider.matches(process: headlessExec))
+        XCTAssertFalse(provider.matches(process: headlessNodeExec))
+        XCTAssertFalse(provider.matches(process: grepCodex))
+
+        // 2. Transcript status evaluation
+        let now = Date()
+        let workingSnap = CodexAgentProvider.evaluateTranscript(
+            lines: [#"{"type":"event_msg","payload":{"type":"user_message","message":"Fix build"}}"#],
+            mtime: now.addingTimeInterval(-3),
+            now: now
+        )
+        XCTAssertEqual(workingSnap.state, .working)
+
+        let toolRunning = CodexAgentProvider.evaluateTranscript(
+            lines: [#"{"type":"response_item","payload":{"type":"function_call","name":"shell_command","arguments":"{\"command\":\"swift test\"}"}}"#],
+            mtime: now.addingTimeInterval(-2),
+            now: now
+        )
+        XCTAssertEqual(toolRunning.state, .working)
+
+        let toolWaiting = CodexAgentProvider.evaluateTranscript(
+            lines: [#"{"type":"response_item","payload":{"type":"function_call","name":"shell_command","arguments":"{\"command\":\"swift test\"}"}}"#],
+            mtime: now.addingTimeInterval(-12),
+            now: now
+        )
+        XCTAssertEqual(toolWaiting.state, .waiting)
+
+        let turnDoneWaiting = CodexAgentProvider.evaluateTranscript(
+            lines: [#"{"type":"event_msg","payload":{"type":"task_complete"}}"#],
+            mtime: now.addingTimeInterval(-8),
+            now: now
+        )
+        XCTAssertEqual(turnDoneWaiting.state, .waiting)
+
+        let turnDoneIdle = CodexAgentProvider.evaluateTranscript(
+            lines: [#"{"type":"event_msg","payload":{"type":"task_complete"}}"#],
+            mtime: now.addingTimeInterval(-60),
+            now: now
+        )
+        XCTAssertEqual(turnDoneIdle.state, .idle)
+
+        let abortedIdle = CodexAgentProvider.evaluateTranscript(
+            lines: [#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#],
+            mtime: now.addingTimeInterval(-1),
+            now: now
+        )
+        XCTAssertEqual(abortedIdle.state, .idle)
+
+        // 3. Session discovery by cwd + fresh session isolation
+        let fm = FileManager.default
+        let tempSessions = fm.temporaryDirectory.appendingPathComponent("agentpet-codex-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempSessions) }
+
+        let dayDir = tempSessions.appendingPathComponent("2026/12/28", isDirectory: true)
+        try fm.createDirectory(at: dayDir, withIntermediateDirectories: true)
+
+        let targetCwd = "/Users/demo/repo/codex-app"
+        let oldRollout = dayDir.appendingPathComponent("rollout-2026-12-28T01-00-00-0196c3a4-8b2f-7d31-9a1e-4b5c6d7e8f90.jsonl")
+        let rolloutContent = #"{"type":"session_meta","payload":{"id":"0196c3a4-8b2f-7d31-9a1e-4b5c6d7e8f90","cwd":"/Users/demo/repo/codex-app"}}"# + "\n"
+        try rolloutContent.write(to: oldRollout, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-300)], ofItemAtPath: oldRollout.path)
+
+        let scopedProvider = CodexAgentProvider(sessionsRootURL: tempSessions)
+        XCTAssertNil(scopedProvider.locateLatestSessionLog(for: targetCwd, startedAt: now.addingTimeInterval(-10), launchArgs: "codex"))
+        let resumedLog = scopedProvider.locateLatestSessionLog(for: targetCwd, startedAt: now.addingTimeInterval(-10), launchArgs: "codex resume")
+        XCTAssertEqual(resumedLog?.lastPathComponent, oldRollout.lastPathComponent)
+
+        // 4. Codex chat transcript parsing (session_meta ID, noise filtering, deduplication, tool call summary)
+        let codexLines = [
+            #"{"type":"session_meta","payload":{"id":"codex-sess-777","cwd":"/Users/demo/repo/codex-app"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>/Users/demo/repo/codex-app</cwd>\n</environment_context>"}]}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"幫我跑測試"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"幫我跑測試"}]}}"#,
+            #"{"type":"response_item","payload":{"type":"function_call","call_id":"call_1","name":"shell_command","arguments":"{\"cmd\":\"swift test\"}"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"全部測試通過！"}]}}"#,
+            #"{"type":"event_msg","payload":{"type":"agent_message","message":"全部測試通過！"}}"#
+        ]
+        let parsed = ChatTranscriptReader.parseCodexTranscript(lines: codexLines)
+        XCTAssertEqual(parsed.sessionId, "codex-sess-777")
+        XCTAssertEqual(parsed.messages.count, 3)
+        XCTAssertEqual(parsed.messages[0].role, .user)
+        XCTAssertEqual(parsed.messages[0].text, "幫我跑測試")
+        XCTAssertEqual(parsed.messages[1].role, .tool)
+        XCTAssertEqual(parsed.messages[1].text, "shell_command: swift test")
+        XCTAssertEqual(parsed.messages[2].role, .assistant)
+        XCTAssertEqual(parsed.messages[2].text, "全部測試通過！")
+
+        // 5. Codex headless resume command builder
+        let codexResume = AgentResumeCommandBuilder.build(
+            providerId: "codex",
+            sessionId: "codex-sess-777",
+            prompt: "繼續優化"
+        )
+        XCTAssertEqual(codexResume.executableName, "codex")
+        XCTAssertEqual(codexResume.arguments, ["exec", "resume", "codex-sess-777", "繼續優化"])
+
+        let codexNewExec = AgentResumeCommandBuilder.build(
+            providerId: "codex",
+            sessionId: nil,
+            prompt: "檢查 README"
+        )
+        XCTAssertEqual(codexNewExec.executableName, "codex")
+        XCTAssertEqual(codexNewExec.arguments, ["exec", "檢查 README"])
+    }
 }

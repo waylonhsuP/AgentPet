@@ -31,7 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.start()
         panelController.show()
 
-        print("[AgentPet] 啟動完成（每 2 秒掃描 claude / agy）")
+        print("[AgentPet] 啟動完成（每 2 秒掃描 claude / codex / agy）")
         print("[AgentPet] Hook Unix Socket: \(hookServer.socketPath)")
         if hookServer.httpPort > 0 {
             print("[AgentPet] Hook HTTP API:    http://127.0.0.1:\(hookServer.httpPort)/event")

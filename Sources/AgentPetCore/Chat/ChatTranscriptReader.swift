@@ -44,7 +44,8 @@ public struct ChatSessionHistory: Equatable, Sendable {
 }
 
 /// Read-only parser extracting recent conversation messages and session IDs
-/// for Claude Code (`~/.claude/projects/*.jsonl`) and Antigravity CLI (`~/.gemini/antigravity-cli/brain/`).
+/// for Claude Code (`~/.claude/projects/*.jsonl`), OpenAI Codex CLI (`~/.codex/sessions/`),
+/// and Antigravity CLI (`~/.gemini/antigravity-cli/brain/`).
 public enum ChatTranscriptReader {
     /// Loads recent messages and session ID for the given live (or demo) agent.
     public static func loadHistory(for agent: AgentInstance, maxMessages: Int = 120) -> ChatSessionHistory {
@@ -68,6 +69,24 @@ public enum ChatTranscriptReader {
             }
             let fallbackSessionId = logURL.deletingPathExtension().lastPathComponent
             let parsed = parseClaudeTranscript(lines: tail.lines, fallbackSessionId: fallbackSessionId, maxMessages: maxMessages)
+            return ChatSessionHistory(
+                sessionId: parsed.sessionId,
+                transcriptPath: logURL.path,
+                messages: parsed.messages
+            )
+
+        case "codex":
+            let provider = CodexAgentProvider()
+            guard let logURL = provider.locateLatestSessionLog(
+                for: agent.cwd,
+                startedAt: agent.startedAt,
+                launchArgs: agent.launchArgs
+            ),
+                  let tail = LogTailReader.readTail(of: logURL, maxBytes: maxReadBytes) else {
+                return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
+            }
+            let fallbackSessionId = extractCodexSessionId(from: logURL)
+            let parsed = parseCodexTranscript(lines: tail.lines, fallbackSessionId: fallbackSessionId, maxMessages: maxMessages)
             return ChatSessionHistory(
                 sessionId: parsed.sessionId,
                 transcriptPath: logURL.path,
@@ -191,6 +210,112 @@ public enum ChatTranscriptReader {
         return (sessionId, messages)
     }
 
+    // MARK: - OpenAI Codex CLI Transcript Parsing
+
+    public static func parseCodexTranscript(
+        lines: [String],
+        fallbackSessionId: String? = nil,
+        maxMessages: Int = 120
+    ) -> (sessionId: String?, messages: [ChatMessage]) {
+        var sessionId: String? = fallbackSessionId
+        var messages: [ChatMessage] = []
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let fallbackISO = ISO8601DateFormatter()
+
+        for (index, line) in lines.enumerated() {
+            guard let json = LogTailReader.parseJSONObject(line) else { continue }
+
+            let type = (json["type"] as? String)?.lowercased() ?? ""
+            let payload = json["payload"] as? [String: Any]
+            let payloadType = (payload?["type"] as? String)?.lowercased() ?? ""
+            let timestamp: Date? = (json["timestamp"] as? String).flatMap {
+                isoFormatter.date(from: $0) ?? fallbackISO.date(from: $0)
+            }
+
+            if type == "session_meta" {
+                if let sid = payload?["id"] as? String, !sid.isEmpty {
+                    sessionId = sid
+                }
+                continue
+            }
+
+            if type == "event_msg", let payload {
+                if payloadType == "user_message", let raw = payload["message"] as? String {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty && !isNoisyCodexUserText(trimmed) {
+                        appendOrDeduplicateCodexMessage(
+                            id: "codex-\(index)-eu",
+                            role: .user,
+                            text: trimmed,
+                            timestamp: timestamp,
+                            into: &messages
+                        )
+                    }
+                } else if payloadType == "agent_message", let raw = payload["message"] as? String {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        appendOrDeduplicateCodexMessage(
+                            id: "codex-\(index)-ea",
+                            role: .assistant,
+                            text: trimmed,
+                            timestamp: timestamp,
+                            into: &messages
+                        )
+                    }
+                }
+                continue
+            }
+
+            if type == "response_item", let payload {
+                if payloadType == "message" {
+                    let role = (payload["role"] as? String)?.lowercased() ?? ""
+                    let text = extractCodexContentText(from: payload["content"])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
+
+                    if role == "user" {
+                        if !isNoisyCodexUserText(text) {
+                            appendOrDeduplicateCodexMessage(
+                                id: "codex-\(index)-ru",
+                                role: .user,
+                                text: text,
+                                timestamp: timestamp,
+                                into: &messages
+                            )
+                        }
+                    } else if role == "assistant" {
+                        appendOrDeduplicateCodexMessage(
+                            id: "codex-\(index)-ra",
+                            role: .assistant,
+                            text: text,
+                            timestamp: timestamp,
+                            into: &messages
+                        )
+                    }
+                } else if payloadType == "function_call" || payloadType == "custom_tool_call" || payloadType == "local_shell_call" {
+                    let name = (payload["name"] as? String) ?? (payloadType == "local_shell_call" ? "shell" : "Tool")
+                    let summary = summarizeCodexToolCall(name: name, payload: payload)
+                    let callId = (payload["call_id"] as? String) ?? "codex-tool"
+                    messages.append(
+                        ChatMessage(
+                            id: "\(callId)-\(index)",
+                            role: .tool,
+                            text: summary,
+                            toolName: name,
+                            timestamp: timestamp
+                        )
+                    )
+                }
+            }
+        }
+
+        if messages.count > maxMessages {
+            messages = Array(messages.suffix(maxMessages))
+        }
+        return (sessionId, messages)
+    }
+
     // MARK: - Antigravity (agy) Transcript Parsing
 
     public static func parseAgyTranscript(
@@ -214,14 +339,14 @@ public enum ChatTranscriptReader {
 
             if role == "user" {
                 if !text.isEmpty {
-                    messages.append(ChatMessage(id: "\(entryId)-u", role: .user, text: text))
+                    messages.append(ChatMessage(id: "\(entryId)-\(index)-u", role: .user, text: text))
                 }
             } else if role == "model" || role == "assistant" || role == "response" {
                 if !text.isEmpty {
-                    messages.append(ChatMessage(id: "\(entryId)-a", role: .assistant, text: text))
+                    messages.append(ChatMessage(id: "\(entryId)-\(index)-a", role: .assistant, text: text))
                 }
                 if let toolName = extractAgyToolName(from: json) {
-                    messages.append(ChatMessage(id: "\(entryId)-tool", role: .tool, text: toolName, toolName: toolName))
+                    messages.append(ChatMessage(id: "\(entryId)-\(index)-tool", role: .tool, text: toolName, toolName: toolName))
                 }
             }
         }
@@ -233,6 +358,95 @@ public enum ChatTranscriptReader {
     }
 
     // MARK: - Helpers
+
+    private static func appendOrDeduplicateCodexMessage(
+        id: String,
+        role: ChatMessage.Role,
+        text: String,
+        timestamp: Date?,
+        into messages: inout [ChatMessage]
+    ) {
+        if let last = messages.last, last.role == role, last.text == text {
+            return
+        }
+        messages.append(ChatMessage(id: id, role: role, text: text, timestamp: timestamp))
+    }
+
+    private static func extractCodexContentText(from rawContent: Any?) -> String {
+        if let str = rawContent as? String {
+            return str
+        }
+        if let blocks = rawContent as? [[String: Any]] {
+            let parts = blocks.compactMap { block -> String? in
+                let blockType = (block["type"] as? String)?.lowercased() ?? ""
+                if blockType == "input_text" || blockType == "output_text" || blockType == "text" {
+                    return block["text"] as? String
+                }
+                return nil
+            }
+            return parts.joined(separator: "\n")
+        }
+        return ""
+    }
+
+    private static func isNoisyCodexUserText(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let prefixes = [
+            "<environment_context>",
+            "<user_instructions>",
+            "<permissions instructions>",
+            "<collaboration_mode>",
+            "<instructions>",
+            "<agents.md>",
+            "<turn_aborted>",
+            "# agents.md instructions"
+        ]
+        return prefixes.contains { lower.hasPrefix($0) }
+    }
+
+    private static func summarizeCodexToolCall(name: String, payload: [String: Any]) -> String {
+        if let action = payload["action"] as? [String: Any],
+           let cmdArray = action["command"] as? [String], !cmdArray.isEmpty {
+            let joined = cmdArray.joined(separator: " ")
+            let short = joined.count > 64 ? String(joined.prefix(64)) + "…" : joined
+            return "\(name): \(short)"
+        }
+
+        var argsDict: [String: Any]?
+        if let dict = payload["arguments"] as? [String: Any] {
+            argsDict = dict
+        } else if let str = payload["arguments"] as? String,
+                  let parsed = LogTailReader.parseJSONObject(str) {
+            argsDict = parsed
+        }
+
+        if let argsDict {
+            if let cmd = (argsDict["cmd"] as? String) ?? (argsDict["command"] as? String), !cmd.isEmpty {
+                let short = cmd.count > 64 ? String(cmd.prefix(64)) + "…" : cmd
+                return "\(name): \(short)"
+            }
+            if let cmdArray = argsDict["command"] as? [String], !cmdArray.isEmpty {
+                let joined = cmdArray.joined(separator: " ")
+                let short = joined.count > 64 ? String(joined.prefix(64)) + "…" : joined
+                return "\(name): \(short)"
+            }
+            return summarizeToolInput(name: name, input: argsDict)
+        }
+
+        return name
+    }
+
+    private static func extractCodexSessionId(from url: URL) -> String? {
+        // Expected filename: rollout-YYYY-MM-DDTHH-MM-SS-<uuid>.jsonl
+        let stem = url.deletingPathExtension().lastPathComponent
+        if stem.count >= 36 {
+            let suffix = String(stem.suffix(36))
+            if UUID(uuidString: suffix) != nil {
+                return suffix
+            }
+        }
+        return nil
+    }
 
     private static func appendOrMergeAssistant(
         text: String,

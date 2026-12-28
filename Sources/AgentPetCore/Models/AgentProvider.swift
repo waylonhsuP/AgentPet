@@ -31,6 +31,7 @@ public final class AgentRegistry: Sendable {
     public static var defaultProviders: [any AgentProvider] {
         [
             ClaudeAgentProvider(),
+            CodexAgentProvider(),
             AgyAgentProvider()
         ]
     }

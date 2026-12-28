@@ -101,6 +101,17 @@ public struct AgentTheme: Equatable, Hashable, Sendable {
         accessory: .halo
     )
 
+    /// Emerald-teal palette for OpenAI Codex CLI (`codex`).
+    public static let codex = AgentTheme(
+        bodyPrimary: PetColor(hex: 0x10A37F),
+        bodyHighlight: PetColor(hex: 0x3FD6B0),
+        bodyShadow: PetColor(hex: 0x0A7057),
+        bellyColor: PetColor(hex: 0xDDFBF2),
+        cheekColor: PetColor(hex: 0x7CF7D4),
+        accentColor: PetColor(hex: 0x6FFFE9),
+        accessory: .antenna
+    )
+
     /// Mint green default palette for custom future CLI providers.
     public static let generic = AgentTheme(
         bodyPrimary: PetColor(hex: 0x4ECDC4),

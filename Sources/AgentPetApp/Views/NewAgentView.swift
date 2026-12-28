@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import AgentPetCore
 
-/// Floating form allowing the user to spawn a new `claude` or `agy` agent directly on any chosen folder
+/// Floating form allowing the user to spawn a new `claude`, `codex`, or `agy` agent directly on any chosen folder
 /// without opening a terminal or typing commands.
 struct NewAgentView: View {
     let suggestedFolders: [String]
@@ -13,6 +13,7 @@ struct NewAgentView: View {
     @State private var selectedFolderPath: String = ""
     @State private var selectedMode: AgentLaunchMode = .backgroundTmux
     @State private var claudeAvailable: Bool = true
+    @State private var codexAvailable: Bool = true
     @State private var agyAvailable: Bool = true
     @State private var tmuxAvailable: Bool = true
     @State private var recentFolders: [String] = []
@@ -55,7 +56,7 @@ struct NewAgentView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 14)
         }
-        .frame(width: 350, height: 340)
+        .frame(width: 390, height: 345)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Color(red: 0.09, green: 0.10, blue: 0.14).opacity(0.96))
@@ -105,13 +106,20 @@ struct NewAgentView: View {
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundColor(.white.opacity(0.62))
 
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 providerCard(
                     id: "claude",
-                    title: "Claude Code",
+                    title: "Claude",
                     subtitle: claudeAvailable ? "claude" : "未偵測到",
                     accent: AgentTheme.claude.bodyPrimary.swiftUIColor,
                     available: claudeAvailable
+                )
+                providerCard(
+                    id: "codex",
+                    title: "Codex",
+                    subtitle: codexAvailable ? "codex" : "未偵測到",
+                    accent: AgentTheme.codex.bodyPrimary.swiftUIColor,
+                    available: codexAvailable
                 )
                 providerCard(
                     id: "agy",
@@ -133,22 +141,25 @@ struct NewAgentView: View {
     ) -> some View {
         let isSelected = (selectedProviderId == id)
         return Button(action: { selectedProviderId = id }) {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Circle()
                     .fill(available ? accent : Color.gray.opacity(0.45))
-                    .frame(width: 9, height: 9)
+                    .frame(width: 8, height: 8)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
-                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     Text(subtitle)
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundColor(available ? .white.opacity(0.55) : Color(red: 1.0, green: 0.58, blue: 0.52))
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -364,14 +375,20 @@ struct NewAgentView: View {
 
         Task.detached(priority: .userInitiated) {
             let hasClaude = AgentLauncher.isCommandAvailable("claude")
+            let hasCodex = AgentLauncher.isCommandAvailable("codex")
             let hasAgy = AgentLauncher.isCommandAvailable("agy")
             let hasTmux = AgentLauncher.isCommandAvailable("tmux")
             await MainActor.run {
                 claudeAvailable = hasClaude
+                codexAvailable = hasCodex
                 agyAvailable = hasAgy
                 tmuxAvailable = hasTmux
-                if !hasClaude && hasAgy {
-                    selectedProviderId = "agy"
+                if !hasClaude {
+                    if hasCodex {
+                        selectedProviderId = "codex"
+                    } else if hasAgy {
+                        selectedProviderId = "agy"
+                    }
                 }
                 if !hasTmux {
                     selectedMode = .terminalWindow
