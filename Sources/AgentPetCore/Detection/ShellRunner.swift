@@ -156,14 +156,14 @@ public enum ShellRunner {
             ]
 
             let shell = userShellPath()
-            let script = "printf '__AP_ENV_BEGIN__\\0'; /usr/bin/env -0; printf '__AP_ENV_END__\\0'"
+            let script = "printf '__AP_ENV_BEGIN__\\n'; /usr/bin/env; printf '__AP_ENV_END__\\n'"
             let candidates: [[String]] = [["-lic", script], ["-lc", script]]
 
             var parsed: [String: String] = [:]
             for args in candidates {
                 let res = run(URL(fileURLWithPath: shell), arguments: args)
                 guard res.succeeded, !res.stdout.isEmpty else { continue }
-                let extracted = parseNullDelimitedEnvironment(res.stdout)
+                let extracted = parseLineDelimitedEnvironment(res.stdout)
                 if !extracted.isEmpty {
                     parsed = extracted
                     break
@@ -184,18 +184,20 @@ public enum ShellRunner {
         }
     }
 
-    public static func parseNullDelimitedEnvironment(_ raw: String) -> [String: String] {
-        let entries = raw.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
-        let beginIdx = entries.firstIndex(of: "__AP_ENV_BEGIN__").map { $0 + 1 } ?? 0
-        let endIdx = entries.lastIndex(of: "__AP_ENV_END__") ?? entries.count
+    public static func parseLineDelimitedEnvironment(_ raw: String) -> [String: String] {
+        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false).map {
+            String($0).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+        }
+        let beginIdx = lines.firstIndex(of: "__AP_ENV_BEGIN__").map { $0 + 1 } ?? 0
+        let endIdx = lines.lastIndex(of: "__AP_ENV_END__") ?? lines.count
         guard beginIdx < endIdx else { return [:] }
 
         var dict: [String: String] = [:]
-        for item in entries[beginIdx..<endIdx] {
-            guard let eq = item.firstIndex(of: "=") else { continue }
-            let key = String(item[..<eq])
-            guard !key.isEmpty, !key.contains("\n"), !key.contains(" ") else { continue }
-            let value = String(item[item.index(after: eq)...])
+        for line in lines[beginIdx..<endIdx] {
+            guard !line.isEmpty, let eq = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<eq])
+            guard !key.isEmpty, !key.contains(where: \.isWhitespace) else { continue }
+            let value = String(line[line.index(after: eq)...])
             dict[key] = value
         }
         return dict

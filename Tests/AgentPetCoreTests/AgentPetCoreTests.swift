@@ -1311,13 +1311,35 @@ final class AgentPetCoreTests: XCTestCase {
     }
 
     func testShellRunnerLoginEnvParsing() {
-        let raw = "noisy motd\0__AP_ENV_BEGIN__\0PATH=/opt/nvm/bin:/usr/bin\0FOO=bar=baz\0__AP_ENV_END__\0trailing\0"
-        let parsed = ShellRunner.parseNullDelimitedEnvironment(raw)
+        let raw = """
+        noisy motd line
+        __AP_ENV_BEGIN__
+        PATH=/opt/nvm/bin:/usr/bin
+        FOO=bar=baz
+
+        not_a_kv_line
+        BAD KEY=should_skip
+        =empty_key
+        __AP_ENV_END__
+        trailing=ignored
+        """
+        let parsed = ShellRunner.parseLineDelimitedEnvironment(raw)
         XCTAssertEqual(parsed["PATH"], "/opt/nvm/bin:/usr/bin")
         XCTAssertEqual(parsed["FOO"], "bar=baz")
-        XCTAssertNil(parsed["noisy motd"])
+        XCTAssertNil(parsed["noisy motd line"])
+        XCTAssertNil(parsed["BAD KEY"])
+        XCTAssertNil(parsed["trailing"])
+        XCTAssertEqual(parsed.count, 2)
 
         let merged = ShellRunner.mergePaths(["/custom/bin", "/usr/bin:/custom/bin", "/opt/homebrew/bin"])
         XCTAssertEqual(merged, "/custom/bin:/usr/bin:/opt/homebrew/bin")
+    }
+
+    func testShellRunnerLoginShellEnvironmentLive() {
+        let env = ShellRunner.loginShellEnvironment()
+        XCTAssertFalse(env.isEmpty)
+        let path = env["PATH"] ?? ""
+        XCTAssertFalse(path.isEmpty)
+        XCTAssertTrue(path.split(separator: ":").contains("/usr/bin"))
     }
 }
