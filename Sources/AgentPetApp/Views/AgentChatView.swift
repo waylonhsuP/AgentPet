@@ -384,7 +384,7 @@ private struct ChatBubbleRow: View {
             }
         case .assistant:
             HStack {
-                Text(message.text).font(.system(size: 11.5)).foregroundColor(.white.opacity(0.93)).textSelection(.enabled)
+                MarkdownMessageView(text: message.text)
                     .padding(.horizontal, 10).padding(.vertical, 7)
                     .glassBox(radius: 11, fill: Color.white.opacity(0.09), stroke: Color.white.opacity(0.10), lineWidth: 0.7)
                 Spacer(minLength: 28)
@@ -429,7 +429,7 @@ private struct AgentReplyingBubble: View {
                     Text(statusText).font(.system(size: 10, design: .monospaced)).foregroundColor(.white.opacity(0.68)).lineLimit(2)
                 }
                 if !streamingText.isEmpty {
-                    Text(streamingText).font(.system(size: 11.5)).foregroundColor(.white.opacity(0.92)).textSelection(.enabled)
+                    MarkdownMessageView(text: streamingText, baseColor: .white.opacity(0.92))
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 8)

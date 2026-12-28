@@ -949,4 +949,42 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertEqual(r3.remaining.map(\.id), ["p3"])
         XCTAssertEqual(r3.reconciledIds, ["p2"])
     }
+
+    func testMarkdownBlockParser() {
+        let sample = """
+        查單正常了：從 500 變成 `404 NOT_FOUND`，**`SELECT` 權限和表都沒問題**。
+
+        ```bash
+        ! curl -sS -X POST 'http://example.com'
+        ```
+
+        - **成功**：會回傳 `clientId`。
+        - **逾時或 `UNKNOWN`**：先別重送。
+        """
+
+        let blocks = MarkdownBlockParser.parse(sample)
+        XCTAssertEqual(blocks, [
+            .paragraph(text: "查單正常了：從 500 變成 `404 NOT_FOUND`，**`SELECT` 權限和表都沒問題**。"),
+            .codeBlock(language: "bash", code: "! curl -sS -X POST 'http://example.com'"),
+            .bulletItem(indent: 0, text: "**成功**：會回傳 `clientId`。"),
+            .bulletItem(indent: 0, text: "**逾時或 `UNKNOWN`**：先別重送。")
+        ])
+
+        // Headings, blockquotes, dividers, ordered items, and unclosed streaming fences
+        let rich = """
+        ## 驗證步驟
+        > 注意事項
+        ---
+        1. 第一步
+        ```swift
+        let x = 1
+        """
+        XCTAssertEqual(MarkdownBlockParser.parse(rich), [
+            .heading(level: 2, text: "驗證步驟"),
+            .blockquote(text: "注意事項"),
+            .thematicBreak,
+            .orderedItem(number: "1", indent: 0, text: "第一步"),
+            .codeBlock(language: "swift", code: "let x = 1")
+        ])
+    }
 }
