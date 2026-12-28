@@ -93,9 +93,9 @@ final class ChatPanelController {
                 WindowFocusService.focus(agent: currentAgent)
                 self?.close()
             },
-            onFocusInZed: { [weak self] currentAgent in
-                WindowFocusService.focusInZed(cwd: currentAgent.cwd)
+            onOpenInIDE: { [weak self] currentAgent in
                 self?.close()
+                WindowFocusService.openOrFocusInIDE(cwd: currentAgent.cwd)
             },
             onClose: { [weak self] in
                 self?.close()

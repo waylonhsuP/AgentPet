@@ -11,6 +11,7 @@ final class StatusBarController: NSObject {
     private var cancellables: Set<AnyCancellable> = []
 
     private let summaryItem = NSMenuItem(title: "掃描中...", action: nil, keyEquivalent: "")
+    private let newAgentItem = NSMenuItem(title: "新增 Agent...", action: #selector(openNewAgent), keyEquivalent: "n")
     private let toggleVisibilityItem = NSMenuItem(title: "隱藏浮動視窗", action: #selector(toggleVisibility), keyEquivalent: "")
     private let autoHideItem = NSMenuItem(title: "無 Agent 時自動隱藏", action: #selector(toggleAutoHide), keyEquivalent: "")
     private let demoModeItem = NSMenuItem(title: "模擬預覽模式 (Demo)", action: #selector(toggleDemoMode), keyEquivalent: "")
@@ -70,7 +71,7 @@ final class StatusBarController: NSObject {
         menu.addItem(summaryItem)
         menu.addItem(.separator())
 
-        for item in [toggleVisibilityItem, autoHideItem, demoModeItem, markAllReadItem, rerollFacesItem, resetPosItem, openSpritesItem, quitItem] {
+        for item in [newAgentItem, toggleVisibilityItem, autoHideItem, demoModeItem, markAllReadItem, rerollFacesItem, resetPosItem, openSpritesItem, quitItem] {
             item.target = self
         }
 
@@ -86,6 +87,8 @@ final class StatusBarController: NSObject {
         styleMenuItem.submenu = styleSubmenu
         updateStyleCheckmarks(current: monitor.avatarStyleMode)
 
+        menu.addItem(newAgentItem)
+        menu.addItem(.separator())
         menu.addItem(toggleVisibilityItem)
         menu.addItem(autoHideItem)
         menu.addItem(demoModeItem)
@@ -136,6 +139,11 @@ final class StatusBarController: NSObject {
         markAllReadItem.title = anyUnread > 0 ? "全部標記已讀（\(anyUnread)）" : "全部標記已讀"
         demoModeItem.state = monitor.demoModeEnabled ? .on : .off
         autoHideItem.state = panelController.autoHideWhenEmpty ? .on : .off
+    }
+
+    @objc private func openNewAgent() {
+        panelController.show()
+        panelController.toggleNewAgentPanel(anchorRect: panelController.panel.frame)
     }
 
     @objc private func toggleVisibility() {

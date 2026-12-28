@@ -32,7 +32,9 @@ struct AgentBuddyCard: View {
     let onHoverExit: (String) -> Void
     let onOpenChat: (AgentInstance, NSRect) -> Void
     let onFocusHost: (AgentInstance) -> Void
-    let onFocusInZed: (AgentInstance) -> Void
+    let onOpenInIDE: (AgentInstance) -> Void
+    let onOpenInSpecificIDE: (AgentInstance, IDEAppInfo) -> Void
+    let onPickCustomIDE: (AgentInstance) -> Void
     let onMarkAsRead: (AgentInstance) -> Void
     let onRerollAvatar: (AgentInstance) -> Void
     let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
@@ -154,12 +156,46 @@ struct AgentBuddyCard: View {
             menu.addItem(.separator())
         }
 
-        menu.addItem(ActionMenuItem(title: "聚焦所屬視窗 (Terminal / Zed)") {
+        menu.addItem(ActionMenuItem(title: "聚焦所屬視窗 (Terminal / IDE)") {
             onFocusHost(agent)
         })
-        menu.addItem(ActionMenuItem(title: "在 Zed 開啟 / 聚焦此專案") {
-            onFocusInZed(agent)
+
+        // Smart generic IDE action: focuses an already-running IDE, or prompts to pick one if none is open.
+        let running = IDEService.runningIDEs()
+        let ideTitle: String
+        if let preferred = IDEService.preferredBundleId,
+           let matched = running.first(where: { $0.bundleId == preferred }) {
+            ideTitle = "用 \(matched.name) 開啟 / 聚焦此專案"
+        } else if let firstRunning = running.first {
+            ideTitle = "用 \(firstRunning.name) 開啟 / 聚焦此專案"
+        } else {
+            ideTitle = "用 IDE 開啟此專案..."
+        }
+        menu.addItem(ActionMenuItem(title: ideTitle) {
+            onOpenInIDE(agent)
         })
+
+        // Submenu listing all installed IDEs so the user can always pick a specific editor explicitly.
+        let chooseIDEParent = NSMenuItem(title: "選擇指定 IDE 開啟", action: nil, keyEquivalent: "")
+        let chooseIDESubmenu = NSMenu()
+        chooseIDESubmenu.autoenablesItems = false
+        let installed = IDEService.installedIDEs()
+        let preferredId = IDEService.preferredBundleId
+        for ide in installed {
+            let isPreferred = (ide.bundleId == preferredId)
+            chooseIDESubmenu.addItem(ActionMenuItem(title: ide.name, isChecked: isPreferred) {
+                onOpenInSpecificIDE(agent, ide)
+            })
+        }
+        if !installed.isEmpty {
+            chooseIDESubmenu.addItem(.separator())
+        }
+        chooseIDESubmenu.addItem(ActionMenuItem(title: "選擇其他應用程式...") {
+            onPickCustomIDE(agent)
+        })
+        chooseIDEParent.submenu = chooseIDESubmenu
+        menu.addItem(chooseIDEParent)
+
         menu.addItem(.separator())
 
         menu.addItem(ActionMenuItem(title: "隨機換一張臉") {

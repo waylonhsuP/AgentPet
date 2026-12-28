@@ -8,7 +8,7 @@ import AgentPetCore
 struct AgentChatView: View {
     @ObservedObject var store: AgentChatSessionStore
     let onFocusHost: (AgentInstance) -> Void
-    let onFocusInZed: (AgentInstance) -> Void
+    let onOpenInIDE: (AgentInstance) -> Void
     let onClose: () -> Void
 
     @State private var draftText: String = ""
@@ -87,7 +87,7 @@ struct AgentChatView: View {
 
             Spacer(minLength: 4)
 
-            // Jump to owning Terminal / Zed window
+            // Jump to owning Terminal / IDE window
             Button(action: { onFocusHost(store.agent) }) {
                 HStack(spacing: 3) {
                     Image(systemName: "arrow.up.forward.app.fill")
@@ -107,10 +107,10 @@ struct AgentChatView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help("跳轉至所屬 Terminal / Zed 視窗")
+            .help("跳轉至所屬 Terminal / IDE 視窗")
 
-            // Quick open in Zed button
-            Button(action: { onFocusInZed(store.agent) }) {
+            // Generic IDE open/focus button (prompts to choose IDE if none is running)
+            Button(action: { onOpenInIDE(store.agent) }) {
                 Image(systemName: "chevron.left.forwardslash.chevron.right")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundColor(.white.opacity(0.75))
@@ -118,7 +118,7 @@ struct AgentChatView: View {
                     .background(Circle().fill(Color.white.opacity(0.08)))
             }
             .buttonStyle(.plain)
-            .help("在 Zed 編輯器開啟 / 聚焦此專案")
+            .help("用 IDE 開啟 / 聚焦此專案（未開 IDE 時可選擇）")
 
             // Close drawer button
             Button(action: onClose) {

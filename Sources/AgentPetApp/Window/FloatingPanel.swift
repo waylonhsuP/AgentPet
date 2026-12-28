@@ -35,6 +35,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     let panel: FloatingPanel
     let tooltipController = TooltipPanelController()
     let chatController = ChatPanelController()
+    let newAgentController = NewAgentPanelController()
 
     private let monitor: AgentMonitor
     private let hostingView: NSHostingView<AnyView>
@@ -52,7 +53,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     init(monitor: AgentMonitor) {
         self.monitor = monitor
-        self.panel = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 120, height: 96))
+        self.panel = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 140, height: 96))
         self.hostingView = NSHostingView(rootView: AnyView(EmptyView()))
         super.init()
 
@@ -72,9 +73,19 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                 )
             }
         }
-
         chatController.onActiveAgentChanged = { [weak monitor] activeId in
             monitor?.activeViewingAgentId = activeId
+        }
+
+        newAgentController.onLaunched = { [weak monitor] in
+            Task { @MainActor [weak monitor] in
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                monitor?.scanOnce()
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                monitor?.scanOnce()
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                monitor?.scanOnce()
+            }
         }
 
         let rootView = AgentDockView(
@@ -93,6 +104,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             },
             onOpenChat: { [weak self] agent, screenRect in
                 self?.tooltipController.hide(forAgentId: nil)
+                self?.newAgentController.close()
                 self?.chatController.toggle(for: agent, anchorRect: screenRect)
             },
             onFocusHost: { [weak self] agent in
@@ -100,10 +112,21 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                 self?.monitor.markAsRead(agentId: agent.id)
                 WindowFocusService.focus(agent: agent)
             },
-            onFocusInZed: { [weak self] agent in
+            onOpenInIDE: { [weak self] agent in
                 self?.tooltipController.hide(forAgentId: nil)
                 self?.monitor.markAsRead(agentId: agent.id)
-                WindowFocusService.focusInZed(cwd: agent.cwd)
+                IDEService.openOrFocusProjectInIDE(cwd: agent.cwd)
+            },
+            onOpenInSpecificIDE: { [weak self] agent, ide in
+                self?.tooltipController.hide(forAgentId: nil)
+                self?.monitor.markAsRead(agentId: agent.id)
+                IDEService.preferredBundleId = ide.bundleId
+                IDEService.openProject(cwd: agent.cwd, in: ide)
+            },
+            onPickCustomIDE: { [weak self] agent in
+                self?.tooltipController.hide(forAgentId: nil)
+                self?.monitor.markAsRead(agentId: agent.id)
+                IDEService.pickCustomIDEAndOpen(cwd: agent.cwd)
             },
             onMarkAsRead: { [weak self] agent in
                 self?.monitor.markAsRead(agentId: agent.id)
@@ -120,6 +143,9 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                     self?.chatController.close()
                 }
                 self?.monitor.terminateAgent(agent, force: force)
+            },
+            onOpenNewAgent: { [weak self] screenRect in
+                self?.toggleNewAgentPanel(anchorRect: screenRect)
             },
             onDragEnd: { [weak self] in
                 guard let self else { return }
@@ -149,6 +175,13 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             .store(in: &cancellables)
     }
 
+    func toggleNewAgentPanel(anchorRect: NSRect? = nil) {
+        tooltipController.hide(forAgentId: nil)
+        chatController.close()
+        let activeCwds = monitor.agents.compactMap(\.cwd)
+        newAgentController.toggle(anchorRect: anchorRect, suggestedFolders: activeCwds)
+    }
+
     func show() {
         isHiddenByUser = false
         updateVisibility()
@@ -158,6 +191,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         isHiddenByUser = true
         tooltipController.hide(forAgentId: nil)
         chatController.close()
+        newAgentController.close()
         panel.orderOut(nil)
         onVisibilityChanged?(false)
     }

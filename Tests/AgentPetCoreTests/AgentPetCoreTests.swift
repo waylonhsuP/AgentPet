@@ -476,4 +476,25 @@ final class AgentPetCoreTests: XCTestCase {
             )
         )
     }
+
+    func testAgentLauncherCommandBuilding() {
+        let args = AgentLauncher.buildDetachedTmuxArguments(
+            sessionName: "ap-gui-12345",
+            directoryPath: "/Users/demo/My Project",
+            cliPath: "/opt/homebrew/bin/claude",
+            pathEnv: "/opt/homebrew/bin:/usr/bin"
+        )
+        XCTAssertEqual(args.first, "new-session")
+        XCTAssertTrue(args.contains("-d"))
+        XCTAssertTrue(args.contains("ap-gui-12345"))
+        XCTAssertTrue(args.contains("/Users/demo/My Project"))
+        XCTAssertTrue(args.contains("/opt/homebrew/bin/claude"))
+        XCTAssertTrue(args.contains("status"))
+        XCTAssertTrue(args.contains("mouse"))
+
+        XCTAssertEqual(
+            AgentLauncher.shellSingleQuoted("/Users/o'neil/my repo"),
+            "'/Users/o'\\''neil/my repo'"
+        )
+    }
 }

@@ -2,20 +2,17 @@ import AppKit
 import ApplicationServices
 import AgentPetCore
 
-/// Focuses the owning Terminal emulator or Zed editor window when the user clicks an agent's face.
+/// Focuses the owning Terminal emulator or IDE window for an agent,
+/// and delegates generic IDE opening/choosing to `IDEService`.
 @MainActor
 enum WindowFocusService {
-    /// Known Zed and Terminal bundle identifiers in fallback priority order.
-    private static let zedBundleIds: [String] = [
-        "dev.zed.Zed",
-        "dev.zed.Zed-Preview",
-        "dev.zed.Zed-Nightly"
-    ]
-
     private static let preferredHostBundleIds: [String] = [
+        "com.microsoft.VSCode",
+        "com.todesktop.230313mzl4w4u92", // Cursor
         "dev.zed.Zed",
         "dev.zed.Zed-Preview",
-        "dev.zed.Zed-Nightly",
+        "com.exafunction.windsurf",
+        "com.google.antigravity",
         "com.mitchellh.ghostty",
         "com.googlecode.iterm2",
         "com.apple.Terminal",
@@ -23,19 +20,18 @@ enum WindowFocusService {
         "com.github.wez.wezterm",
         "org.alacritty",
         "net.kovidgoyal.kitty",
-        "co.zeit.hyper",
-        "com.todesktop.230313mzl4w4u92", // Cursor
-        "com.microsoft.VSCode"
+        "co.zeit.hyper"
     ]
 
-    /// Focuses the Terminal or Zed window hosting `agent`.
+    /// Focuses the Terminal or IDE window hosting `agent`.
+    /// If the agent is running in a detached background `tmux` session (spawned by AgentPet with no terminal),
+    /// opens/focuses its project folder in the user's running or selected IDE.
     static func focus(agent: AgentInstance) {
         let regularApps = NSWorkspace.shared.runningApplications.filter {
             $0.activationPolicy == .regular && !$0.isTerminated
         }
         let appByPid = Dictionary(uniqueKeysWithValues: regularApps.map { ($0.processIdentifier, $0) })
 
-        // 1. Real agent: trace `ppid` ancestry to find exact host app (Zed, Ghostty, iTerm2, Terminal, etc.).
         if !agent.isDemo {
             let table = ProcessTreeResolver.captureTable()
             let guiPids = Set(appByPid.keys)
@@ -57,9 +53,15 @@ enum WindowFocusService {
                 focusApplication(hostApp, matching: agent)
                 return
             }
+
+            // Detached AgentPet-launched tmux session (no attached terminal window) -> open in IDE!
+            if tmuxSession != nil {
+                IDEService.openOrFocusProjectInIDE(cwd: agent.cwd)
+                return
+            }
         }
 
-        // 2. Fallback: look for a running Zed / Terminal app whose window title matches `projectLabel`.
+        // Fallback: look for a running IDE / Terminal app whose window title matches `projectLabel`.
         let knownRunning = preferredHostBundleIds.compactMap { bundleId in
             regularApps.first { $0.bundleIdentifier == bundleId }
         }
@@ -73,51 +75,52 @@ enum WindowFocusService {
             }
         }
 
-        // 3. Final fallback: focus running Zed (opening `cwd` if valid) or the first running Terminal app.
         if let fallbackApp = knownRunning.first {
             focusApplication(fallbackApp, matching: agent)
+        } else {
+            IDEService.openOrFocusProjectInIDE(cwd: agent.cwd)
         }
     }
 
-    /// Explicitly focuses or opens the agent's project folder in Zed editor.
-    static func focusInZed(cwd: String?) {
-        let zedURL = zedBundleIds.compactMap {
-            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
-        }.first
+    /// Focuses an already-running IDE for `cwd`, or prompts the user to select an IDE if none is open.
+    static func openOrFocusInIDE(cwd: String?) {
+        IDEService.openOrFocusProjectInIDE(cwd: cwd)
+    }
 
-        if let cwd, !cwd.isEmpty, FileManager.default.fileExists(atPath: cwd), let zedURL {
-            let folderURL = URL(fileURLWithPath: cwd)
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.open([folderURL], withApplicationAt: zedURL, configuration: config, completionHandler: nil)
-            return
-        }
-
-        if let runningZed = NSWorkspace.shared.runningApplications.first(where: { app in
-            guard let id = app.bundleIdentifier else { return false }
-            return zedBundleIds.contains(id)
-        }) {
-            activate(runningZed)
-        } else if let zedURL {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: zedURL, configuration: config, completionHandler: nil)
-        }
+    /// Opens a Terminal.app window attached directly to an existing `tmux` session (useful for detached agents).
+    static func attachTmuxInTerminal(sessionName: String) {
+        guard let tmuxURL = AgentResumeCommandBuilder.resolveExecutableURL(named: "tmux") else { return }
+        let cmd = "\(AgentLauncher.shellSingleQuoted(tmuxURL.path)) attach -t \(AgentLauncher.shellSingleQuoted(sessionName))"
+        let script = """
+        on run argv
+            set cmdText to item 1 of argv
+            tell application "Terminal"
+                activate
+                do script cmdText
+            end tell
+        end run
+        """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script, "--", cmd]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try? process.run()
     }
 
     // MARK: - Internal Focusing Helpers
 
     private static func focusApplication(_ app: NSRunningApplication, matching agent: AgentInstance) {
-        let isZed = (app.bundleIdentifier.map { zedBundleIds.contains($0) } ?? false)
-            || app.localizedName?.lowercased() == "zed"
-
-        // If Accessibility is granted, raise the specific window matching the project name first.
         let raisedSpecificWindow = AXIsProcessTrusted()
             && raiseMatchingWindow(in: app, projectLabel: agent.projectLabel, cwd: agent.cwd)
 
-        // For Zed, passing the project directory via NSWorkspace focuses that exact workspace window
-        // even when Accessibility permission has not been granted.
-        if isZed, !raisedSpecificWindow, let cwd = agent.cwd, !cwd.isEmpty,
+        // If the host is a known IDE and Accessibility didn't raise a specific window,
+        // opening the folder URL focuses that exact workspace window cleanly.
+        let installedIDEBundleIds = Set(IDEService.installedIDEs().map(\.bundleId))
+        let isIDE = app.bundleIdentifier.map { installedIDEBundleIds.contains($0) } ?? false
+
+        if isIDE, !raisedSpecificWindow, let cwd = agent.cwd, !cwd.isEmpty,
            FileManager.default.fileExists(atPath: cwd),
            let appURL = app.bundleURL {
             let config = NSWorkspace.OpenConfiguration()
@@ -137,8 +140,6 @@ enum WindowFocusService {
         }
     }
 
-    /// Uses macOS Accessibility API (only when already trusted; never triggers a prompt)
-    /// to raise the exact window whose title matches `projectLabel` or `cwd`.
     @discardableResult
     private static func raiseMatchingWindow(
         in app: NSRunningApplication,
