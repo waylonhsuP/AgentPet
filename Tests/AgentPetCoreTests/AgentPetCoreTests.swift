@@ -361,14 +361,21 @@ final class AgentPetCoreTests: XCTestCase {
         )
         XCTAssertEqual(explicitResume?.lastPathComponent, "old-session-id.jsonl")
 
-        // 3. `/clear` inside a transcript clears earlier messages from the mini chat drawer.
+        // 3. `/clear` inside a transcript clears earlier messages from the mini chat drawer,
+        //    but a `tool_result` merely quoting `<command-name>/clear</command-name>` must NOT wipe history!
         let clearLines = [
             #"{"type":"user","uuid":"1","message":{"role":"user","content":"Before clear"}}"#,
             #"{"type":"user","uuid":"2","message":{"role":"user","content":"<command-name>/clear</command-name>"}}"#,
-            #"{"type":"user","uuid":"3","message":{"role":"user","content":"After clear"}}"#
+            #"{"type":"user","uuid":"3","message":{"role":"user","content":"First after clear"}}"#,
+            #"{"type":"user","uuid":"4","message":{"role":"user","content":[{"type":"tool_result","content":"code mentions <command-name>/clear</command-name>"}]}}"#,
+            #"{"type":"assistant","uuid":"5","message":{"id":"same-msg","role":"assistant","content":[{"type":"text","text":"First reply"}]}}"#,
+            #"{"type":"assistant","uuid":"6","message":{"id":"same-msg","role":"assistant","content":[{"type":"text","text":"Second reply"}]}}"#
         ]
         let parsedAfterClear = ChatTranscriptReader.parseClaudeTranscript(lines: clearLines)
-        XCTAssertEqual(parsedAfterClear.messages.count, 1)
-        XCTAssertEqual(parsedAfterClear.messages.first?.text, "After clear")
+        XCTAssertEqual(parsedAfterClear.messages.count, 3)
+        XCTAssertEqual(parsedAfterClear.messages[0].text, "First after clear")
+        XCTAssertEqual(parsedAfterClear.messages[1].text, "First reply")
+        XCTAssertEqual(parsedAfterClear.messages[2].text, "Second reply")
+        XCTAssertNotEqual(parsedAfterClear.messages[1].id, parsedAfterClear.messages[2].id)
     }
 }

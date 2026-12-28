@@ -47,10 +47,13 @@ public struct ChatSessionHistory: Equatable, Sendable {
 /// for Claude Code (`~/.claude/projects/*.jsonl`) and Antigravity CLI (`~/.gemini/antigravity-cli/brain/`).
 public enum ChatTranscriptReader {
     /// Loads recent messages and session ID for the given live (or demo) agent.
-    public static func loadHistory(for agent: AgentInstance, maxMessages: Int = 40) -> ChatSessionHistory {
+    public static func loadHistory(for agent: AgentInstance, maxMessages: Int = 120) -> ChatSessionHistory {
         if agent.isDemo {
             return demoHistory(for: agent)
         }
+
+        // Read up to 2 MB so large tool outputs never chop off the first messages of a conversation.
+        let maxReadBytes = 2_097_152
 
         switch agent.providerId {
         case "claude":
@@ -60,7 +63,7 @@ public enum ChatTranscriptReader {
                 startedAt: agent.startedAt,
                 launchArgs: agent.launchArgs
             ),
-                  let tail = LogTailReader.readTail(of: logURL, maxBytes: 262_144) else {
+                  let tail = LogTailReader.readTail(of: logURL, maxBytes: maxReadBytes) else {
                 return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
             }
             let fallbackSessionId = logURL.deletingPathExtension().lastPathComponent
@@ -78,7 +81,7 @@ public enum ChatTranscriptReader {
                 startedAt: agent.startedAt,
                 launchArgs: agent.launchArgs
             ),
-                  let tail = LogTailReader.readTail(of: logURL, maxBytes: 262_144) else {
+                  let tail = LogTailReader.readTail(of: logURL, maxBytes: maxReadBytes) else {
                 return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
             }
             let fallbackSessionId = extractAgySessionId(from: logURL)
@@ -99,7 +102,7 @@ public enum ChatTranscriptReader {
     public static func parseClaudeTranscript(
         lines: [String],
         fallbackSessionId: String? = nil,
-        maxMessages: Int = 40
+        maxMessages: Int = 120
     ) -> (sessionId: String?, messages: [ChatMessage]) {
         var sessionId: String? = fallbackSessionId
         var messages: [ChatMessage] = []
@@ -108,12 +111,6 @@ public enum ChatTranscriptReader {
         let fallbackISO = ISO8601DateFormatter()
 
         for (index, line) in lines.enumerated() {
-            // If the user ran `/clear` in the terminal, reset displayed messages to match the cleared terminal.
-            if line.contains("<command-name>/clear</command-name>") {
-                messages.removeAll()
-                continue
-            }
-
             guard let json = LogTailReader.parseJSONObject(line) else { continue }
 
             if let sid = json["sessionId"] as? String, !sid.isEmpty {
@@ -124,6 +121,16 @@ public enum ChatTranscriptReader {
             if type == "file-history-snapshot" || type == "summary" || type == "queue-operation" || type == "progress" {
                 continue
             }
+
+            // Only reset displayed messages when the USER actually invoked `/clear` (never on tool_result/code content!).
+            if type == "user",
+               let message = json["message"] as? [String: Any],
+               let rawUserStr = message["content"] as? String,
+               rawUserStr.contains("<command-name>/clear</command-name>") {
+                messages.removeAll()
+                continue
+            }
+
             if (json["isMeta"] as? Bool) == true {
                 continue
             }
@@ -134,12 +141,18 @@ public enum ChatTranscriptReader {
             let entryId = (json["uuid"] as? String) ?? "claude-\(index)"
 
             if type == "user" {
-                guard let message = json["message"] as? [String: Any] else { continue }
-                let userText = extractClaudeUserText(from: message)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawText: String
+                if let message = json["message"] as? [String: Any] {
+                    rawText = extractClaudeUserText(from: message)
+                } else if let directContent = json["content"] as? String {
+                    rawText = directContent
+                } else {
+                    rawText = ""
+                }
+                let userText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !userText.isEmpty && !isNoisyClaudeLocalText(userText) {
                     messages.append(
-                        ChatMessage(id: "\(entryId)-u", role: .user, text: userText, timestamp: timestamp)
+                        ChatMessage(id: "\(entryId)-\(index)-u", role: .user, text: userText, timestamp: timestamp)
                     )
                 }
             } else if type == "assistant" {
@@ -149,7 +162,7 @@ public enum ChatTranscriptReader {
                 if let contentStr = message["content"] as? String {
                     let trimmed = contentStr.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
-                        appendOrMergeAssistant(text: trimmed, id: "\(msgId)-t", timestamp: timestamp, into: &messages)
+                        appendOrMergeAssistant(text: trimmed, id: "\(msgId)-\(index)-t", timestamp: timestamp, into: &messages)
                     }
                 } else if let blocks = message["content"] as? [[String: Any]] {
                     for (bIdx, block) in blocks.enumerated() {
@@ -157,14 +170,14 @@ public enum ChatTranscriptReader {
                         if blockType == "text", let text = block["text"] as? String {
                             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !trimmed.isEmpty {
-                                appendOrMergeAssistant(text: trimmed, id: "\(msgId)-t-\(bIdx)", timestamp: timestamp, into: &messages)
+                                appendOrMergeAssistant(text: trimmed, id: "\(msgId)-\(index)-t-\(bIdx)", timestamp: timestamp, into: &messages)
                             }
                         } else if blockType == "tool_use" {
                             let name = (block["name"] as? String) ?? "Tool"
                             let summary = summarizeToolInput(name: name, input: block["input"] as? [String: Any])
                             let toolId = (block["id"] as? String) ?? "\(msgId)-tool-\(bIdx)"
                             messages.append(
-                                ChatMessage(id: toolId, role: .tool, text: summary, toolName: name, timestamp: timestamp)
+                                ChatMessage(id: "\(toolId)-\(index)", role: .tool, text: summary, toolName: name, timestamp: timestamp)
                             )
                         }
                     }

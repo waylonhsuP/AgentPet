@@ -192,7 +192,7 @@ public final class AgentChatSessionStore: ObservableObject {
         let currentAgent = self.agent
 
         Task.detached(priority: .utility) {
-            let history = ChatTranscriptReader.loadHistory(for: currentAgent, maxMessages: 45)
+            let history = ChatTranscriptReader.loadHistory(for: currentAgent, maxMessages: 120)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isRefreshingHistory = false
@@ -201,12 +201,12 @@ public final class AgentChatSessionStore: ObservableObject {
                 }
                 self.messages = history.messages
 
-                // Clear optimistic user bubble once the transcript on disk includes it (or after 4s).
+                // Clear optimistic user bubble once the transcript on disk includes it (or after 20s grace).
                 if let pending = self.pendingUserPrompt, !self.isSending {
-                    let appearedInLog = history.messages.suffix(4).contains {
+                    let appearedInLog = history.messages.suffix(8).contains {
                         $0.role == .user && $0.text.contains(pending)
                     }
-                    if appearedInLog || Date().timeIntervalSince(self.pendingSentAt) > 4.0 {
+                    if appearedInLog || Date().timeIntervalSince(self.pendingSentAt) > 20.0 {
                         self.pendingUserPrompt = nil
                     }
                 }
