@@ -363,6 +363,13 @@ public final class ManagedPTYManager: @unchecked Sendable {
 
     private init() {}
 
+    public var activeSessionCount: Int {
+        lock.lock()
+        let sessions = Array(sessionsByPid.values)
+        lock.unlock()
+        return sessions.filter(\.isAlive).count
+    }
+
     public func spawn(
         providerId: String,
         executableURL: URL,
@@ -372,7 +379,11 @@ public final class ManagedPTYManager: @unchecked Sendable {
         cols: Int = 140,
         rows: Int = 40
     ) -> (session: ManagedPTYSession?, errorMessage: String?) {
-        var env = environment ?? ShellRunner.enrichedEnvironment()
+        var env = environment ?? ShellRunner.loginShellEnvironment()
+        let execDir = executableURL.deletingLastPathComponent().path
+        if !execDir.isEmpty {
+            env["PATH"] = ShellRunner.mergePaths([execDir, env["PATH"] ?? ""])
+        }
         if env["TERM"] == nil || env["TERM"] == "dumb" { env["TERM"] = "xterm-256color" }
         if env["COLORTERM"] == nil { env["COLORTERM"] = "truecolor" }
         if env["LANG"] == nil { env["LANG"] = "en_US.UTF-8" }

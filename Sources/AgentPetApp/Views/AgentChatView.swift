@@ -16,6 +16,7 @@ struct AgentChatView: View {
     @State private var isEditingCustomModel = false
     @State private var customModelDraft = ""
     @State private var showLiveTerminalPeek = false
+    @State private var copiedTerminalPeek = false
     @FocusState private var isInputFocused: Bool
     @FocusState private var isCustomModelFocused: Bool
 
@@ -119,13 +120,36 @@ struct AgentChatView: View {
     }
 
     private var liveTerminalPeekPanel: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
+        let excerpt = store.livePaneExcerpt
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
                 Image(systemName: "terminal.fill").font(.system(size: 9)).foregroundColor(Color(hex: 0x7FE3FF))
                 Text("即時終端畫面（唯讀預覽）")
                     .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                     .foregroundColor(.white.opacity(0.72))
                 Spacer()
+                Button(action: {
+                    guard let excerpt, !excerpt.isEmpty else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(excerpt, forType: .string)
+                    copiedTerminalPeek = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        copiedTerminalPeek = false
+                    }
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: copiedTerminalPeek ? "checkmark" : "doc.on.doc").font(.system(size: 8.5))
+                        Text(copiedTerminalPeek ? "已複製" : "複製畫面").font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundColor(copiedTerminalPeek ? Color(hex: 0x8AF5B8) : .white.opacity(0.72))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Capsule().fill(Color.white.opacity(0.09)))
+                }
+                .buttonStyle(.plain)
+                .disabled(excerpt == nil || excerpt?.isEmpty == true)
+                .help("複製目前終端預覽畫面到剪貼簿")
+
                 Button(action: { store.refreshHistory() }) {
                     Image(systemName: "arrow.clockwise").font(.system(size: 9.5, weight: .semibold)).foregroundColor(.white.opacity(0.58))
                 }
@@ -134,7 +158,7 @@ struct AgentChatView: View {
             }
 
             ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                Text(store.livePaneExcerpt ?? "（目前無可讀取的終端畫面）")
+                Text(excerpt ?? "（目前無可讀取的終端畫面）")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.white.opacity(0.86))
                     .textSelection(.enabled)

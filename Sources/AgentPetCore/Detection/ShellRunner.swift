@@ -86,13 +86,119 @@ public enum ShellRunner {
         return nil
     }
 
+    private final class LoginEnvCache: @unchecked Sendable {
+        static let shared = LoginEnvCache()
+        private let lock = NSLock()
+        private var cached: [String: String]?
+
+        func getOrLoad(_ loader: () -> [String: String]) -> [String: String] {
+            lock.lock()
+            if let existing = cached {
+                lock.unlock()
+                return existing
+            }
+            lock.unlock()
+
+            let loaded = loader()
+            lock.lock()
+            if let existing = cached {
+                lock.unlock()
+                return existing
+            }
+            cached = loaded
+            lock.unlock()
+            return loaded
+        }
+    }
+
+    private static func userShellPath() -> String {
+        let fm = FileManager.default
+        if let envShell = ProcessInfo.processInfo.environment["SHELL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envShell.isEmpty, fm.isExecutableFile(atPath: envShell) {
+            return envShell
+        }
+        return "/bin/zsh"
+    }
+
+    public static func mergePaths(_ components: [String]) -> String {
+        var seen = Set<String>()
+        var result: [String] = []
+        for entry in components {
+            for part in entry.split(separator: ":") {
+                let s = String(part).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty, seen.insert(s).inserted {
+                    result.append(s)
+                }
+            }
+        }
+        return result.joined(separator: ":")
+    }
+
     public static func enrichedEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let extra = ["/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin", "\(home)/.bun/bin"]
-        let current = env["PATH"] ?? "/usr/bin:/bin"
-        env["PATH"] = (extra + [current]).joined(separator: ":")
+        env["PATH"] = mergePaths(extra + [env["PATH"] ?? "/usr/bin:/bin"])
         return env
+    }
+
+    /// Loads and caches the user's login-interactive shell environment (`nvm`, `fnm`, `mise`,
+    /// `~/.npm-global/bin`, `~/.claude/local`, custom exports), falling back cleanly to
+    /// `ProcessInfo.processInfo.environment` merged with `loginShellPath()`.
+    public static func loginShellEnvironment() -> [String: String] {
+        LoginEnvCache.shared.getOrLoad {
+            let baseEnv = ProcessInfo.processInfo.environment
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            let fallbackPaths = [
+                "/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin",
+                "\(home)/.claude/local", "\(home)/.npm-global/bin", "\(home)/.bun/bin",
+                "/usr/bin", "/bin", "/usr/sbin", "/sbin"
+            ]
+
+            let shell = userShellPath()
+            let script = "printf '__AP_ENV_BEGIN__\\0'; /usr/bin/env -0; printf '__AP_ENV_END__\\0'"
+            let candidates: [[String]] = [["-lic", script], ["-lc", script]]
+
+            var parsed: [String: String] = [:]
+            for args in candidates {
+                let res = run(URL(fileURLWithPath: shell), arguments: args)
+                guard res.succeeded, !res.stdout.isEmpty else { continue }
+                let extracted = parseNullDelimitedEnvironment(res.stdout)
+                if !extracted.isEmpty {
+                    parsed = extracted
+                    break
+                }
+            }
+
+            var merged = baseEnv
+            if !parsed.isEmpty {
+                let skipKeys: Set<String> = ["_", "SHLVL", "PWD", "OLDPWD"]
+                for (k, v) in parsed where !skipKeys.contains(k) {
+                    merged[k] = v
+                }
+                merged["PATH"] = mergePaths([parsed["PATH"] ?? "", baseEnv["PATH"] ?? ""] + fallbackPaths)
+            } else {
+                merged["PATH"] = mergePaths([loginShellPath(), baseEnv["PATH"] ?? ""] + fallbackPaths)
+            }
+            return merged
+        }
+    }
+
+    public static func parseNullDelimitedEnvironment(_ raw: String) -> [String: String] {
+        let entries = raw.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
+        let beginIdx = entries.firstIndex(of: "__AP_ENV_BEGIN__").map { $0 + 1 } ?? 0
+        let endIdx = entries.lastIndex(of: "__AP_ENV_END__") ?? entries.count
+        guard beginIdx < endIdx else { return [:] }
+
+        var dict: [String: String] = [:]
+        for item in entries[beginIdx..<endIdx] {
+            guard let eq = item.firstIndex(of: "=") else { continue }
+            let key = String(item[..<eq])
+            guard !key.isEmpty, !key.contains("\n"), !key.contains(" ") else { continue }
+            let value = String(item[item.index(after: eq)...])
+            dict[key] = value
+        }
+        return dict
     }
 
     public static func loginShellPath() -> String {
@@ -102,12 +208,9 @@ public enum ShellRunner {
             "\(home)/.claude/local", "\(home)/.npm-global/bin", "\(home)/.bun/bin",
             "/usr/bin", "/bin", "/usr/sbin", "/sbin"
         ]
-        let shellOut = output("/bin/zsh", ["-lc", "printf %s \"$PATH\""], requireZeroExit: true)?
+        let shellOut = output(userShellPath(), ["-lc", "printf %s \"$PATH\""], requireZeroExit: true)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var seen = Set<String>()
-        return (fallback + shellOut.split(separator: ":").map(String.init))
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
-            .joined(separator: ":")
+        return mergePaths(fallback + [shellOut])
     }
 
     public static func resolveExecutable(named command: String) -> URL? {
@@ -122,7 +225,7 @@ public enum ShellRunner {
         if let found = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
             return URL(fileURLWithPath: found)
         }
-        if let resolved = output("/bin/zsh", ["-lc", "command -v \(command)"], requireZeroExit: true)?
+        if let resolved = output(userShellPath(), ["-lc", "command -v -- \"$1\"", "_", command], requireZeroExit: true)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !resolved.isEmpty, fm.isExecutableFile(atPath: resolved) {
             return URL(fileURLWithPath: resolved)

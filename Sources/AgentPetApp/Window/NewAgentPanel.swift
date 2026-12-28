@@ -4,7 +4,7 @@ import AgentPetCore
 
 @MainActor
 final class NewAgentPanelController {
-    private let panelSize = NSSize(width: 390, height: 430)
+    private let panelSize = NSSize(width: 390, height: 472)
     private let panel: FloatingGlassPanel
     private let hostingView = NSHostingView(rootView: AnyView(EmptyView()))
 

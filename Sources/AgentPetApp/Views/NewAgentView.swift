@@ -19,6 +19,26 @@ struct NewAgentView: View {
     @State private var recentFolders: [String] = []
     @State private var isLaunching = false
     @State private var errorMessage: String?
+    @State private var copiedInstallCommand = false
+
+    private var selectedProviderAvailable: Bool {
+        switch selectedProviderId {
+        case "codex": return codexAvailable
+        case "agy":   return agyAvailable
+        default:      return claudeAvailable
+        }
+    }
+
+    private var selectedProviderInstallInfo: (name: String, command: String) {
+        switch selectedProviderId {
+        case "codex":
+            return ("Codex CLI", "npm install -g @openai/codex")
+        case "agy":
+            return ("Antigravity CLI", "brew install --cask antigravity")
+        default:
+            return ("Claude Code", "curl -fsSL https://claude.ai/install.sh | bash")
+        }
+    }
 
     private var effectiveLaunchModel: String? {
         let custom = customModelInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -47,6 +67,9 @@ struct NewAgentView: View {
 
             VStack(alignment: .leading, spacing: 11) {
                 providerSelector
+                if !selectedProviderAvailable {
+                    missingCLIHelperBanner
+                }
                 modelSelector
                 folderSelector
                 modeSelector
@@ -65,7 +88,7 @@ struct NewAgentView: View {
             }
             .padding(.horizontal, 14).padding(.bottom, 14)
         }
-        .frame(width: 390, height: 430)
+        .frame(width: 390, height: 472)
         .glassWindowChrome(opacity: 0.96)
         .onAppear(perform: loadInitialState)
     }
@@ -74,13 +97,59 @@ struct NewAgentView: View {
         Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundColor(.white.opacity(0.62))
     }
 
+    private var missingCLIHelperBanner: some View {
+        let info = selectedProviderInstallInfo
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: "info.circle.fill").font(.system(size: 10.5)).foregroundColor(Color(hex: 0xFFD066))
+                Text("這台電腦尚未安裝 \(info.name)")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color(hex: 0xFFE39E))
+                Spacer()
+                Button(action: copyInstallCommand) {
+                    HStack(spacing: 3) {
+                        Image(systemName: copiedInstallCommand ? "checkmark" : "doc.on.doc").font(.system(size: 9))
+                        Text(copiedInstallCommand ? "已複製" : "複製安裝指令").font(.system(size: 9.5, weight: .bold))
+                    }
+                    .foregroundColor(copiedInstallCommand ? Color(hex: 0x8AF5B8) : .white)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Capsule().fill(Color.white.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+            }
+            Text("複製指令貼到「終端機」執行一次即可完成安裝：")
+                .font(.system(size: 9.5))
+                .foregroundColor(.white.opacity(0.68))
+            Text(info.command)
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundColor(Color(hex: 0x9EE7FF))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+        }
+        .padding(.horizontal, 9).padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassBox(radius: 8, fill: Color(hex: 0x453210, opacity: 0.65), stroke: Color(hex: 0xFFC738, opacity: 0.45), lineWidth: 0.8)
+    }
+
+    private func copyInstallCommand() {
+        let cmd = selectedProviderInstallInfo.command
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        copiedInstallCommand = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            copiedInstallCommand = false
+        }
+    }
+
     private var providerSelector: some View {
         VStack(alignment: .leading, spacing: 6) {
             sectionLabel("選擇 Agent 類型")
             HStack(spacing: 7) {
-                providerCard(id: "claude", title: "Claude", subtitle: claudeAvailable ? "claude" : "未偵測到", accent: AgentTheme.claude.bodyPrimary.swiftUIColor, available: claudeAvailable)
-                providerCard(id: "codex", title: "Codex", subtitle: codexAvailable ? "codex" : "未偵測到", accent: AgentTheme.codex.bodyPrimary.swiftUIColor, available: codexAvailable)
-                providerCard(id: "agy", title: "Antigravity", subtitle: agyAvailable ? "agy" : "未偵測到", accent: AgentTheme.agy.bodyPrimary.swiftUIColor, available: agyAvailable)
+                providerCard(id: "claude", title: "Claude", subtitle: claudeAvailable ? "claude" : "尚未安裝", accent: AgentTheme.claude.bodyPrimary.swiftUIColor, available: claudeAvailable)
+                providerCard(id: "codex", title: "Codex", subtitle: codexAvailable ? "codex" : "尚未安裝", accent: AgentTheme.codex.bodyPrimary.swiftUIColor, available: codexAvailable)
+                providerCard(id: "agy", title: "Antigravity", subtitle: agyAvailable ? "agy" : "尚未安裝", accent: AgentTheme.agy.bodyPrimary.swiftUIColor, available: agyAvailable)
             }
         }
     }
@@ -88,7 +157,9 @@ struct NewAgentView: View {
     private func providerCard(id: String, title: String, subtitle: String, accent: Color, available: Bool) -> some View {
         let selected = (selectedProviderId == id)
         return Button(action: {
-            if selectedProviderId != id { selectedProviderId = id; selectedModelId = ""; customModelInput = "" }
+            if selectedProviderId != id {
+                selectedProviderId = id; selectedModelId = ""; customModelInput = ""; copiedInstallCommand = false; errorMessage = nil
+            }
         }) {
             HStack(spacing: 6) {
                 Circle().fill(available ? accent : Color.gray.opacity(0.45)).frame(width: 8, height: 8)

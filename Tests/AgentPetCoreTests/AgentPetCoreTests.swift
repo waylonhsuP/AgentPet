@@ -1262,4 +1262,62 @@ final class AgentPetCoreTests: XCTestCase {
             XCTAssertNil(ManagedPTYManager.shared.session(for: pid))
         }
     }
+
+    func testVirtualTerminalKittyProtocolZeroWidthAndHalfCharClear() {
+        // 1. Kitty keyboard protocol (\x1b[>1u, \x1b[<u, \x1b[?u) MUST NOT reset cursor to (0, 0).
+        let kittyScreen = VirtualTerminalScreen(cols: 40, rows: 10)
+        kittyScreen.feed("\u{1B}[3;6Hhello")
+        let before = kittyScreen.feed("\u{1B}[6n")
+        XCTAssertEqual(String(decoding: before[0], as: UTF8.self), "\u{1B}[3;11R")
+
+        kittyScreen.feed("\u{1B}[>1u\u{1B}[<u\u{1B}[?u\u{1B}[>1s")
+        let after = kittyScreen.feed("\u{1B}[6n")
+        XCTAssertEqual(String(decoding: after[0], as: UTF8.self), "\u{1B}[3;11R")
+        kittyScreen.feed("!")
+        XCTAssertTrue(kittyScreen.visibleText().contains("hello!"))
+
+        // Standard parameterless CSI s / CSI u still saves and restores cursor position.
+        kittyScreen.feed("\u{1B}[s\u{1B}[1;1HX\u{1B}[uY")
+        XCTAssertTrue(kittyScreen.visibleText().contains("hello!Y"))
+
+        // 2. Zero-width variation selector (⚠️ = U+26A0 + U+FE0F) & combining accent (e + U+0301)
+        // must not advance cursorCol for zero-width scalars or corrupt subsequent column alignment.
+        let widthScreen = VirtualTerminalScreen(cols: 40, rows: 6)
+        widthScreen.feed("\u{26A0}\u{FE0F}OK")
+        let posAfterEmoji = widthScreen.feed("\u{1B}[6n")
+        // U+26A0 (width 2) + U+FE0F (width 0, skipped) + "OK" (width 2) -> col 5 (1-indexed)
+        XCTAssertEqual(String(decoding: posAfterEmoji[0], as: UTF8.self), "\u{1B}[1;5R")
+        XCTAssertEqual(widthScreen.visibleText(), "⚠OK")
+
+        widthScreen.feed("\r\ne\u{0301}AB")
+        let posAfterCombining = widthScreen.feed("\u{1B}[6n")
+        // 'e' (1) + U+0301 (0) + "AB" (2) -> col 4 (1-indexed)
+        XCTAssertEqual(String(decoding: posAfterCombining[0], as: UTF8.self), "\u{1B}[2;4R")
+        XCTAssertTrue(widthScreen.visibleText().contains("eAB"))
+
+        // 3. clearLineRange landing on the right half (wideContinuation) or left half of a CJK char
+        // must clear both halves so no broken half-character remains.
+        let clearRightScreen = VirtualTerminalScreen(cols: 20, rows: 4)
+        clearRightScreen.feed("A中文B") // cols: A(0), 中(1-2), 文(3-4), B(5)
+        // Move to col 2 (1-indexed col 3 = right half of '中') and EL 0 (clear to end of line)
+        clearRightScreen.feed("\u{1B}[1;3H\u{1B}[K")
+        XCTAssertEqual(clearRightScreen.visibleText(), "A")
+
+        let clearLeftScreen = VirtualTerminalScreen(cols: 20, rows: 4)
+        clearLeftScreen.feed("A中文B") // cols: A(0), 中(1-2), 文(3-4), B(5)
+        // Move to col 1 (1-indexed col 2 = left half of '中') and ECH 1 (clear 1 cell -> endCol lands on wideContinuation at col 2)
+        clearLeftScreen.feed("\u{1B}[1;2H\u{1B}[1X")
+        XCTAssertEqual(clearLeftScreen.visibleText(), "A  文B")
+    }
+
+    func testShellRunnerLoginEnvParsing() {
+        let raw = "noisy motd\0__AP_ENV_BEGIN__\0PATH=/opt/nvm/bin:/usr/bin\0FOO=bar=baz\0__AP_ENV_END__\0trailing\0"
+        let parsed = ShellRunner.parseNullDelimitedEnvironment(raw)
+        XCTAssertEqual(parsed["PATH"], "/opt/nvm/bin:/usr/bin")
+        XCTAssertEqual(parsed["FOO"], "bar=baz")
+        XCTAssertNil(parsed["noisy motd"])
+
+        let merged = ShellRunner.mergePaths(["/custom/bin", "/usr/bin:/custom/bin", "/opt/homebrew/bin"])
+        XCTAssertEqual(merged, "/custom/bin:/usr/bin:/opt/homebrew/bin")
+    }
 }

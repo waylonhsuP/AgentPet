@@ -125,7 +125,10 @@ public final class VirtualTerminalScreen {
                 break
             default:
                 if v >= 0x20 {
-                    putCharacter(Character(scalar), width: displayWidth(of: scalar))
+                    let width = displayWidth(of: scalar)
+                    if width > 0 {
+                        putCharacter(Character(scalar), width: width)
+                    }
                 }
             }
 
@@ -313,9 +316,13 @@ public final class VirtualTerminalScreen {
             }
 
         case "s":
-            savedRow = cursorRow; savedCol = cursorCol
+            if paramsRaw.isEmpty {
+                savedRow = cursorRow; savedCol = cursorCol
+            }
         case "u":
-            cursorRow = clampRow(savedRow); cursorCol = clampCol(savedCol); pendingWrap = false
+            if paramsRaw.isEmpty {
+                cursorRow = clampRow(savedRow); cursorCol = clampCol(savedCol); pendingWrap = false
+            }
 
         case "n": // DSR
             if !isPrivate && rawParam(0, default: 0) == 6 {
@@ -508,6 +515,13 @@ public final class VirtualTerminalScreen {
         guard row >= 0 && row < rows else { return }
         let s = max(0, min(cols, startCol))
         let e = max(s, min(cols, endCol))
+        guard s < e else { return }
+        if s > 0 && grid[row][s] == Self.wideContinuation {
+            grid[row][s - 1] = " "
+        }
+        if e < cols && grid[row][e] == Self.wideContinuation {
+            grid[row][e] = " "
+        }
         for c in s..<e { grid[row][c] = " " }
     }
 
@@ -533,14 +547,29 @@ public final class VirtualTerminalScreen {
         return 0
     }
 
+    private static let zeroWidthScalarRanges: [ClosedRange<UInt32>] = [
+        0x007F...0x009F, 0x0300...0x036F, 0x1AB0...0x1AFF, 0x1DC0...0x1DFF,
+        0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F, 0x20D0...0x20FF,
+        0xFE00...0xFE0F, 0xFE20...0xFE2F, 0xFEFF...0xFEFF, 0xE0100...0xE01EF
+    ]
+
     private static let wideScalarRanges: [ClosedRange<UInt32>] = [
-        0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF,
-        0x4E00...0xA4CF, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE10...0xFE6F,
-        0xFF01...0xFF60, 0xFFE0...0xFFE6, 0x1F300...0x1FAFF, 0x20000...0x2FFFD
+        0x1100...0x115F, 0x231A...0x231B, 0x23E9...0x23F3, 0x23F8...0x23FA,
+        0x25FD...0x25FE, 0x2614...0x2615, 0x2648...0x2653, 0x267F...0x267F,
+        0x2693...0x2693, 0x26A0...0x26A1, 0x26AA...0x26AB, 0x26BD...0x26BE,
+        0x26C4...0x26C5, 0x26CE...0x26CE, 0x26D4...0x26D4, 0x26EA...0x26EA,
+        0x26F2...0x26F3, 0x26F5...0x26F5, 0x26FA...0x26FA, 0x26FD...0x26FD,
+        0x2705...0x2705, 0x270A...0x270B, 0x2728...0x2728, 0x274C...0x274C,
+        0x274E...0x274E, 0x2753...0x2755, 0x2757...0x2757, 0x2795...0x2797,
+        0x27B0...0x27B0, 0x27BF...0x27BF, 0x2B50...0x2B50, 0x2B55...0x2B55,
+        0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF, 0x4E00...0xA4CF,
+        0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE10...0xFE6F, 0xFF01...0xFF60,
+        0xFFE0...0xFFE6, 0x1F300...0x1FAFF, 0x20000...0x2FFFD
     ]
 
     private func displayWidth(of scalar: UnicodeScalar) -> Int {
         let v = scalar.value
+        if Self.zeroWidthScalarRanges.contains(where: { $0.contains(v) }) { return 0 }
         return Self.wideScalarRanges.contains(where: { $0.contains(v) }) ? 2 : 1
     }
 }

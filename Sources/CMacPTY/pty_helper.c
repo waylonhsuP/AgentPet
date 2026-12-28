@@ -59,7 +59,8 @@ int ap_pty_spawn(
     ws.ws_row = (unsigned short)(rows > 0 ? rows : 40);
 
     // Query FD limit before fork() (100% safe outside the post-fork window).
-    int max_fd = 1024;
+    // macOS commonly sets RLIMIT_NOFILE >= 2560; clamp at 4096 so high FDs are closed cleanly.
+    int max_fd = 4096;
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 3) {
         if (rl.rlim_cur < (rlim_t)max_fd) {

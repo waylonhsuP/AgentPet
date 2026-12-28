@@ -8,10 +8,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private var hookServer: LocalHookServer?
     private var signalSources: [DispatchSourceSignal] = []
+    private var bypassQuitConfirmation = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
         installShutdownSignalHandlers()
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.bypassQuitConfirmation = true
+            }
+        }
 
         let args = Set(CommandLine.arguments)
         if args.contains("--demo") {
@@ -43,6 +54,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("[AgentPet] 自訂 Sprite 路徑:  \(CustomSpriteLoader.defaultSpritesDirectory.path)")
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !bypassQuitConfirmation else { return .terminateNow }
+        let activeCount = ManagedPTYManager.shared.activeSessionCount
+        guard activeCount > 0 else { return .terminateNow }
+
+        NSApp.activateCompat()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "目前有 \(activeCount) 個背景 Agent 執行中"
+        alert.informativeText = "結束 AgentPet 會一併關閉它們，確定要結束嗎？"
+        alert.addButton(withTitle: "結束並關閉")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .cancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         monitor.stop()
         hookServer?.stop()
@@ -53,9 +79,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            source.setEventHandler {
+            source.setEventHandler { [weak self] in
                 ManagedPTYManager.shared.terminateAll()
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
+                    self?.bypassQuitConfirmation = true
                     NSApp.terminate(nil)
                 }
             }

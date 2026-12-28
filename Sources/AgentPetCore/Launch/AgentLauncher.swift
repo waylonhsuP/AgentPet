@@ -61,7 +61,7 @@ public enum AgentLauncher {
 
         let commandName = request.providerId.lowercased()
         guard let cliURL = ShellRunner.resolveExecutable(named: commandName) else {
-            return AgentLaunchResult(success: false, errorMessage: "找不到 `\(commandName)` 指令，請確認已安裝於 PATH 中。")
+            return AgentLaunchResult(success: false, errorMessage: "這台電腦尚未安裝 `\(commandName)`，請先安裝後再啟動。")
         }
 
         let cliArgs = AgentModelCatalog.launchArguments(for: commandName, model: request.model)
