@@ -2,14 +2,41 @@ import AppKit
 import SwiftUI
 import AgentPetCore
 
-/// Renders a single agent character with its project folder tag below and hover/drag detection.
+/// Lightweight NSMenuItem subclass executing a closure on `@MainActor`.
+@MainActor
+private final class ActionMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(title: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(invoke), keyEquivalent: "")
+        self.target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func invoke() {
+        handler()
+    }
+}
+
+/// Renders a single Minecraft-face agent buddy with project folder label, click-to-focus,
+/// drag-to-move, hover details, and right-click quick actions.
 struct AgentBuddyCard: View {
     let agent: AgentInstance
     let onHoverEnter: (AgentInstance, NSRect) -> Void
     let onHoverExit: (String) -> Void
+    let onClick: (AgentInstance) -> Void
+    let onFocusInZed: (AgentInstance) -> Void
+    let onRerollAvatar: (AgentInstance) -> Void
     let onDragStart: () -> Void
+    let onDragEnd: () -> Void
 
     @State private var isHovered = false
+    @State private var clickPulse = false
 
     private var stateDotColor: Color {
         switch agent.state {
@@ -22,8 +49,9 @@ struct AgentBuddyCard: View {
     var body: some View {
         VStack(spacing: 3) {
             AgentCharacterView(agent: agent)
-                .scaleEffect(isHovered ? 1.08 : 1.0)
+                .scaleEffect(clickPulse ? 0.92 : (isHovered ? 1.08 : 1.0))
                 .animation(.easeOut(duration: 0.14), value: isHovered)
+                .animation(.easeOut(duration: 0.10), value: clickPulse)
 
             HStack(spacing: 4) {
                 Circle()
@@ -40,18 +68,18 @@ struct AgentBuddyCard: View {
             .padding(.vertical, 2.5)
             .background(
                 Capsule()
-                    .fill(Color.black.opacity(isHovered ? 0.82 : 0.64))
+                    .fill(Color.black.opacity(isHovered ? 0.84 : 0.66))
                     .overlay(
                         Capsule()
                             .strokeBorder(
                                 isHovered
-                                    ? agent.theme.accentColor.swiftUIColor.opacity(0.9)
-                                    : Color.white.opacity(0.18),
+                                    ? agent.theme.accentColor.swiftUIColor.opacity(0.95)
+                                    : agent.theme.bodyPrimary.swiftUIColor.opacity(0.45),
                                 lineWidth: 1
                             )
                     )
             )
-            .frame(maxWidth: 88)
+            .frame(maxWidth: 92)
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 4)
@@ -65,11 +93,44 @@ struct AgentBuddyCard: View {
                     isHovered = false
                     onHoverExit(agent.id)
                 },
+                onClick: {
+                    triggerClickPulse()
+                    onClick(agent)
+                },
                 onDragStart: {
                     isHovered = false
                     onDragStart()
+                },
+                onDragEnd: onDragEnd,
+                onRightClick: { event, view in
+                    showContextMenu(event: event, in: view)
                 }
             )
         )
+    }
+
+    @MainActor
+    private func triggerClickPulse() {
+        clickPulse = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            clickPulse = false
+        }
+    }
+
+    @MainActor
+    private func showContextMenu(event: NSEvent, in view: NSView) {
+        let menu = NSMenu()
+        menu.addItem(ActionMenuItem(title: "聚焦所屬視窗 (Terminal / Zed)") {
+            onClick(agent)
+        })
+        menu.addItem(ActionMenuItem(title: "在 Zed 開啟 / 聚焦此專案") {
+            onFocusInZed(agent)
+        })
+        menu.addItem(.separator())
+        menu.addItem(ActionMenuItem(title: "隨機換一張 Minecraft 臉") {
+            onRerollAvatar(agent)
+        })
+        NSMenu.popUpContextMenu(menu, with: event, for: view)
     }
 }

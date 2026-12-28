@@ -20,6 +20,7 @@ public final class AgentMonitor: ObservableObject {
     private var isScanning = false
     private var liveAgents: [AgentInstance] = []
     private var hookOverrides: [HookOverride] = []
+    private var avatarByAgentId: [String: MinecraftAvatar] = [:]
 
     private struct HookOverride {
         let event: HookEvent
@@ -143,18 +144,45 @@ public final class AgentMonitor: ObservableObject {
         }
     }
 
+    /// Rerolls a single agent's Minecraft face (new random hairstyle × skin tone).
+    public func rerollAvatar(for agentId: String) {
+        let existing = Set(avatarByAgentId.values)
+        avatarByAgentId[agentId] = MinecraftAvatar.random(avoiding: existing)
+        refreshDisplayList()
+    }
+
+    /// Rerolls all currently visible agents' Minecraft faces.
+    public func rerollAllAvatars() {
+        avatarByAgentId.removeAll()
+        refreshDisplayList()
+    }
+
     private func refreshDisplayList(now: Date = Date()) {
         hookOverrides.removeAll { $0.expiresAt <= now }
 
-        if demoModeEnabled {
-            agents = Self.demoAgents(now: now).map { applyOverrides(to: $0) }
-            return
-        }
+        let baseList = demoModeEnabled ? Self.demoAgents(now: now) : liveAgents
 
-        agents = liveAgents.map { applyOverrides(to: $0) }
+        // Prune exited agents from avatar memory (preserve current active/demo IDs).
+        let activeIds = Set(baseList.map(\.id))
+        avatarByAgentId = avatarByAgentId.filter { activeIds.contains($0.key) }
+
+        agents = baseList.map { raw in
+            let avatar = avatarForAgent(id: raw.id)
+            return applyOverrides(to: raw, avatar: avatar)
+        }
     }
 
-    private func applyOverrides(to agent: AgentInstance) -> AgentInstance {
+    private func avatarForAgent(id: String) -> MinecraftAvatar {
+        if let existing = avatarByAgentId[id] {
+            return existing
+        }
+        let used = Set(avatarByAgentId.values)
+        let picked = MinecraftAvatar.random(avoiding: used)
+        avatarByAgentId[id] = picked
+        return picked
+    }
+
+    private func applyOverrides(to agent: AgentInstance, avatar: MinecraftAvatar) -> AgentInstance {
         guard let matched = hookOverrides.last(where: { item in
             let ev = item.event
             if let pid = ev.pid {
@@ -164,7 +192,20 @@ public final class AgentMonitor: ObservableObject {
             let cwdMatches = ev.cwd == nil || ev.cwd == agent.cwd
             return providerMatches && cwdMatches
         }) else {
-            return agent
+            return AgentInstance(
+                pid: agent.pid,
+                providerId: agent.providerId,
+                cliDisplayName: agent.cliDisplayName,
+                theme: agent.theme,
+                avatar: avatar,
+                cwd: agent.cwd,
+                projectLabel: agent.projectLabel,
+                state: agent.state,
+                statusDetail: agent.statusDetail,
+                statusSource: agent.statusSource,
+                lastActivity: agent.lastActivity,
+                isDemo: agent.isDemo
+            )
         }
 
         return AgentInstance(
@@ -172,6 +213,7 @@ public final class AgentMonitor: ObservableObject {
             providerId: agent.providerId,
             cliDisplayName: agent.cliDisplayName,
             theme: agent.theme,
+            avatar: avatar,
             cwd: agent.cwd,
             projectLabel: agent.projectLabel,
             state: matched.event.state,

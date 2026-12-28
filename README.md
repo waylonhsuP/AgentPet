@@ -11,7 +11,8 @@
   - **Claude Code**：讀取 `~/.claude/projects/<encoded-cwd>/*.jsonl` 尾端事件與檔案 `mtime`。
   - **Antigravity CLI (`agy`)**：讀取 `~/.gemini/antigravity-cli/brain/` 下最新的 transcript log 與檔案 `mtime`。
 - **預留即時 Hook 介面**：內建本機 Unix Domain Socket（`/tmp/agentpet.sock`）與 `127.0.0.1:17890` HTTP API。
-- **可愛 Pixel 角色與自訂 Sprite 支援**：內建 SwiftUI 自繪圓滾滾 pixel 角色與三種狀態動畫，亦可直接將自訂 GIF/PNG 放入 `~/.config/agentpet/sprites/` 自動載入。
+- **Minecraft 風格隨機人臉（10×5 = 50 種造型）**：以經典 8×8 pixel 頭像繪製 10 種髮型 × 5 種膚色，每個啟動的 Agent 會隨機分配不重複造型（Menu Bar 與右鍵皆可隨時「隨機換臉」），領口配色仍區分 Claude / agy，並支援自訂 GIF/PNG 放入 `~/.config/agentpet/sprites/` 自動載入。
+- **點擊臉孔快速聚焦視窗**：左鍵點擊任一角色，會透過進程樹（`ppid`，含 `tmux` 支援）自動聚焦到該 Agent 所在的 **Terminal**（Ghostty / iTerm2 / Terminal / Warp / WezTerm / Alacritty / Kitty）或 **Zed 編輯器** 對應專案視窗；右鍵選單亦可直接指定在 Zed 開啟此專案或單獨換臉。
 
 ---
 

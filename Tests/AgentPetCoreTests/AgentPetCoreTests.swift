@@ -140,4 +140,42 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertEqual(event?.state, .waiting)
         XCTAssertEqual(event?.detail, "需要確認")
     }
+
+    func testMinecraftAvatarCombinations() {
+        XCTAssertEqual(MinecraftHairstyle.allCases.count, 10)
+        XCTAssertEqual(MinecraftSkinTone.allCases.count, 5)
+
+        // Generate 50 unique avatars using `avoiding:` and confirm all 50 combinations are covered.
+        var seen: Set<MinecraftAvatar> = []
+        for _ in 0..<50 {
+            let next = MinecraftAvatar.random(avoiding: seen)
+            XCTAssertFalse(seen.contains(next))
+            seen.insert(next)
+        }
+        XCTAssertEqual(seen.count, 50)
+    }
+
+    func testProcessTreeHostResolution() {
+        let sample = """
+          PID  PPID COMM                                     ARGS
+          500     1 /Applications/Zed.app/Contents/MacOS/zed /Applications/Zed.app/Contents/MacOS/zed
+          510   500 /bin/zsh                                 -zsh
+          520   510 claude                                   claude
+          600     1 /Applications/Ghostty.app/Contents/MacOS/ghostty ghostty
+          610   600 /bin/zsh                                 -zsh
+          620   610 tmux                                     tmux attach
+          700     1 tmux                                     tmux new-session
+          710   700 /bin/zsh                                 -zsh
+          720   710 agy                                      agy
+        """
+
+        let table = ProcessTreeResolver.parse(output: sample)
+        let guiPids: Set<Int32> = [500, 600]
+
+        // Direct Zed -> zsh -> claude
+        XCTAssertEqual(ProcessTreeResolver.findHostAppPid(for: 520, guiAppPids: guiPids, in: table), 500)
+
+        // Detached tmux server -> zsh -> agy resolves via attached tmux client under Ghostty (PID 600)
+        XCTAssertEqual(ProcessTreeResolver.findHostAppPid(for: 720, guiAppPids: guiPids, in: table), 600)
+    }
 }

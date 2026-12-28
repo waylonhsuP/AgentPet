@@ -14,6 +14,7 @@ final class StatusBarController: NSObject {
     private let toggleVisibilityItem = NSMenuItem(title: "隱藏浮動視窗", action: #selector(toggleVisibility), keyEquivalent: "")
     private let autoHideItem = NSMenuItem(title: "無 Agent 時自動隱藏", action: #selector(toggleAutoHide), keyEquivalent: "")
     private let demoModeItem = NSMenuItem(title: "模擬預覽模式 (Demo)", action: #selector(toggleDemoMode), keyEquivalent: "")
+    private let rerollFacesItem = NSMenuItem(title: "隨機換臉（10×5 造型）", action: #selector(rerollAllFaces), keyEquivalent: "")
     private let resetPosItem = NSMenuItem(title: "重置視窗位置", action: #selector(resetPosition), keyEquivalent: "")
     private let openSpritesItem = NSMenuItem(title: "開啟自訂 Sprite 資料夾", action: #selector(openSpritesFolder), keyEquivalent: "")
     private let quitItem = NSMenuItem(title: "結束 AgentPet", action: #selector(quitApp), keyEquivalent: "q")
@@ -58,13 +59,14 @@ final class StatusBarController: NSObject {
         menu.addItem(summaryItem)
         menu.addItem(.separator())
 
-        for item in [toggleVisibilityItem, autoHideItem, demoModeItem, resetPosItem, openSpritesItem, quitItem] {
+        for item in [toggleVisibilityItem, autoHideItem, demoModeItem, rerollFacesItem, resetPosItem, openSpritesItem, quitItem] {
             item.target = self
         }
 
         menu.addItem(toggleVisibilityItem)
         menu.addItem(autoHideItem)
         menu.addItem(demoModeItem)
+        menu.addItem(rerollFacesItem)
         menu.addItem(resetPosItem)
         menu.addItem(.separator())
         menu.addItem(openSpritesItem)
@@ -108,6 +110,10 @@ final class StatusBarController: NSObject {
         if monitor.demoModeEnabled {
             panelController.show()
         }
+    }
+
+    @objc private func rerollAllFaces() {
+        monitor.rerollAllAvatars()
     }
 
     @objc private func resetPosition() {

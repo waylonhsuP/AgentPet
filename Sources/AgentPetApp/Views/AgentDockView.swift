@@ -7,11 +7,18 @@ struct AgentDockView: View {
     @ObservedObject var monitor: AgentMonitor
     let onHoverAgent: (AgentInstance?, NSRect?) -> Void
     let onEndHoverAgent: (String) -> Void
+    let onClickAgent: (AgentInstance) -> Void
+    let onFocusInZed: (AgentInstance) -> Void
+    let onRerollAgent: (AgentInstance) -> Void
+    let onDragEnd: () -> Void
 
     var body: some View {
         Group {
             if monitor.agents.isEmpty {
-                EmptyAgentDockView(onDragStart: { onHoverAgent(nil, nil) })
+                EmptyAgentDockView(
+                    onDragStart: { onHoverAgent(nil, nil) },
+                    onDragEnd: onDragEnd
+                )
             } else {
                 HStack(alignment: .bottom, spacing: 6) {
                     ForEach(monitor.agents) { agent in
@@ -23,9 +30,13 @@ struct AgentDockView: View {
                             onHoverExit: { id in
                                 onEndHoverAgent(id)
                             },
+                            onClick: onClickAgent,
+                            onFocusInZed: onFocusInZed,
+                            onRerollAvatar: onRerollAgent,
                             onDragStart: {
                                 onHoverAgent(nil, nil)
-                            }
+                            },
+                            onDragEnd: onDragEnd
                         )
                     }
                 }
@@ -37,14 +48,20 @@ struct AgentDockView: View {
     }
 }
 
-/// Subtle translucent resting state when no Claude/agy CLI is currently running.
+/// Subtle translucent resting Minecraft face when no Claude/agy CLI is currently running.
 private struct EmptyAgentDockView: View {
     let onDragStart: () -> Void
+    let onDragEnd: () -> Void
 
     var body: some View {
         VStack(spacing: 3) {
-            PixelBuddyView(theme: .generic, state: .idle, seed: 0)
-                .opacity(0.55)
+            PixelBuddyView(
+                theme: .generic,
+                avatar: MinecraftAvatar(skinTone: .classic, hairstyle: .classicSteve),
+                state: .idle,
+                seed: 0
+            )
+            .opacity(0.6)
 
             Text("待機中")
                 .font(.system(size: 10, weight: .semibold, design: .rounded))
@@ -66,7 +83,8 @@ private struct EmptyAgentDockView: View {
             AlwaysActiveHoverArea(
                 onHoverEnter: { _ in },
                 onHoverExit: {},
-                onDragStart: onDragStart
+                onDragStart: onDragStart,
+                onDragEnd: onDragEnd
             )
         )
     }
