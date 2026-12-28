@@ -119,6 +119,32 @@ struct AgentChatView: View {
         .background(Color.white.opacity(0.03))
     }
 
+    private var loginSetupBanner: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "person.badge.key.fill")
+                .font(.system(size: 11))
+                .foregroundColor(Color(hex: 0xFFD066))
+            Text("偵測到首次登入／認證畫面，請先點「開終端機」或直接在終端機執行一次 `\(store.agent.providerId)` 完成登入")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(Color(hex: 0xFFE6A8))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button(action: { store.openInTerminalForLogin() }) {
+                HStack(spacing: 3) {
+                    Image(systemName: "terminal").font(.system(size: 9))
+                    Text("開終端機").font(.system(size: 9.5, weight: .bold, design: .rounded))
+                }
+                .foregroundColor(.black.opacity(0.88))
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(Capsule().fill(Color(hex: 0xFFD066)))
+            }
+            .buttonStyle(.plain)
+            .help("在終端機視窗開啟此 CLI 以完成初次登入")
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .background(Color(hex: 0x4A3510, opacity: 0.78))
+    }
+
     private var liveTerminalPeekPanel: some View {
         let excerpt = store.livePaneExcerpt
         return VStack(alignment: .leading, spacing: 4) {

@@ -108,6 +108,7 @@ public final class AgentChatSessionStore: ObservableObject {
     public var effectiveModelDisplay: String { AgentModelCatalog.shortDisplayName(for: effectiveModel) ?? "預設" }
     public var activeInteractivePrompt: InteractivePromptSnapshot? { livePaneActivity.interactivePrompt }
     public var livePaneExcerpt: String? { livePaneActivity.rawPaneTail }
+    public var needsLoginSetup: Bool { livePaneActivity.needsLogin }
 
     public var isBackgroundManaged: Bool {
         switch deliveryChannel {
@@ -260,12 +261,30 @@ public final class AgentChatSessionStore: ObservableObject {
                 if self.messages != history.messages { self.messages = history.messages }
                 if self.livePaneActivity.kind != paneActivity.kind
                     || self.livePaneActivity.interactivePrompt != paneActivity.interactivePrompt
-                    || self.livePaneActivity.rawPaneTail != paneActivity.rawPaneTail {
+                    || self.livePaneActivity.rawPaneTail != paneActivity.rawPaneTail
+                    || self.livePaneActivity.needsLogin != paneActivity.needsLogin {
                     self.livePaneActivity = paneActivity
                 }
                 if !self.hasLoadedInitialHistory { self.hasLoadedInitialHistory = true }
                 self.reconcileSentPendingMessages(with: history.messages)
                 self.syncReplyingState()
+            }
+        }
+    }
+
+    /// Launches the current CLI in macOS Terminal.app so first-time users can complete browser OAuth / login.
+    public func openInTerminalForLogin() {
+        let providerId = agent.providerId
+        let dir = (agent.cwd?.isEmpty == false) ? agent.cwd! : FileManager.default.homeDirectoryForCurrentUser.path
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let res = AgentLauncher.launch(AgentLaunchRequest(providerId: providerId, directoryPath: dir, mode: .terminalWindow))
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if res.success {
+                    self.showQuickFeedback("已開啟終端機，完成登入後即可回來使用")
+                } else if let err = res.errorMessage {
+                    self.errorMessage = err
+                }
             }
         }
     }

@@ -141,17 +141,20 @@ public struct LivePaneActivity: Equatable, Sendable {
     public let capturedAt: Date
     public let interactivePrompt: InteractivePromptSnapshot?
     public let rawPaneTail: String?
+    public let needsLogin: Bool
 
     public init(
         kind: Kind,
         capturedAt: Date = Date(),
         interactivePrompt: InteractivePromptSnapshot? = nil,
-        rawPaneTail: String? = nil
+        rawPaneTail: String? = nil,
+        needsLogin: Bool = false
     ) {
         self.kind = kind
         self.capturedAt = capturedAt
         self.interactivePrompt = interactivePrompt
         self.rawPaneTail = rawPaneTail
+        self.needsLogin = needsLogin
     }
 
     public var isBusy: Bool { if case .working = kind { return true }; return false }
@@ -167,7 +170,28 @@ public struct LivePaneActivity: Equatable, Sendable {
 /// Resolves the live terminal channel (`managedPTY` -> `tmux` -> `iTerm2` -> `Terminal.app` -> `--resume`)
 /// and injects text or quick keys safely into the running CLI process.
 public enum TerminalInputInjector {
-    private static let injectionLock = NSLock()
+    private final class ChannelLockTable: @unchecked Sendable {
+        static let shared = ChannelLockTable()
+        private let tableLock = NSLock()
+        private var locks: [String: NSLock] = [:]
+
+        func lock(for channel: ChatDeliveryChannel) -> NSLock {
+            let key: String
+            switch channel {
+            case .managedPTY(let pid, _): key = "pty:\(pid)"
+            case .tmux(let paneId, _): key = "tmux:\(paneId)"
+            case .iTerm2(let tty): key = "iterm:\(tty)"
+            case .appleTerminal(let tty): key = "terminal:\(tty)"
+            case .resumeFallback: key = "resume"
+            }
+            tableLock.lock()
+            defer { tableLock.unlock() }
+            if let existing = locks[key] { return existing }
+            let created = NSLock()
+            locks[key] = created
+            return created
+        }
+    }
 
     public static func detectChannel(for agentPid: Int32) -> ChatDeliveryChannel {
         let table = ProcessTreeResolver.captureTable()
@@ -195,7 +219,8 @@ public enum TerminalInputInjector {
     }
 
     public static func sendText(_ text: String, via channel: ChatDeliveryChannel) -> String? {
-        injectionLock.lock(); defer { injectionLock.unlock() }
+        let channelLock = ChannelLockTable.shared.lock(for: channel)
+        channelLock.lock(); defer { channelLock.unlock() }
         switch channel {
         case .managedPTY(let pid, _):
             guard let backend = makePTYBackend(pid: pid) else { return "目標內建終端進程已結束，訊息未送出" }
@@ -210,7 +235,8 @@ public enum TerminalInputInjector {
     }
 
     public static func sendQuickKey(_ key: QuickTerminalKey, via channel: ChatDeliveryChannel) -> String? {
-        injectionLock.lock(); defer { injectionLock.unlock() }
+        let channelLock = ChannelLockTable.shared.lock(for: channel)
+        channelLock.lock(); defer { channelLock.unlock() }
         switch channel {
         case .managedPTY(let pid, _):
             guard let backend = makePTYBackend(pid: pid) else { return "目標內建終端進程已結束" }
@@ -243,7 +269,8 @@ public enum TerminalInputInjector {
         submit: Bool = true,
         via channel: ChatDeliveryChannel
     ) -> String? {
-        injectionLock.lock(); defer { injectionLock.unlock() }
+        let channelLock = ChannelLockTable.shared.lock(for: channel)
+        channelLock.lock(); defer { channelLock.unlock() }
         switch channel {
         case .managedPTY(let pid, _):
             guard let backend = makePTYBackend(pid: pid) else { return "目標內建終端進程已結束" }
@@ -268,7 +295,8 @@ public enum TerminalInputInjector {
     ) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "請先輸入回覆內容" }
-        injectionLock.lock(); defer { injectionLock.unlock() }
+        let channelLock = ChannelLockTable.shared.lock(for: channel)
+        channelLock.lock(); defer { channelLock.unlock() }
         switch channel {
         case .managedPTY(let pid, _):
             guard let backend = makePTYBackend(pid: pid) else { return "目標內建終端進程已結束" }
@@ -287,7 +315,8 @@ public enum TerminalInputInjector {
 
     /// Submits a multi-select prompt (navigating to a Submit/Next row if present, otherwise pressing Enter).
     public static func submitInteractivePrompt(via channel: ChatDeliveryChannel) -> String? {
-        injectionLock.lock(); defer { injectionLock.unlock() }
+        let channelLock = ChannelLockTable.shared.lock(for: channel)
+        channelLock.lock(); defer { channelLock.unlock() }
         switch channel {
         case .managedPTY(let pid, _):
             guard let backend = makePTYBackend(pid: pid) else { return "目標內建終端進程已結束" }
@@ -520,17 +549,57 @@ public enum TerminalInputInjector {
         )
     }
 
+    public static func detectLoginPrompt(paneTail: String) -> Bool {
+        let nonEmpty = paneTail.split(whereSeparator: \.isNewline)
+            .map { normalizePaneLine(String($0)) }
+            .filter { !$0.isEmpty && !isFrameOnlyLine($0) }
+        return detectLoginPrompt(nonEmptyLines: nonEmpty)
+    }
+
+    private static func detectLoginPrompt(nonEmptyLines: [String]) -> Bool {
+        guard !nonEmptyLines.isEmpty else { return false }
+        let tail4 = nonEmptyLines.suffix(4)
+        let tail4Lower = tail4.joined(separator: "\n").lowercased()
+        let isWorking = tail4Lower.contains("esc to interrupt") || tail4Lower.contains("ctrl+c to interrupt")
+        let isIdleComposer = tail4.contains { $0 == "❯" || $0 == "›" || $0 == ">" }
+            || tail4Lower.contains("for shortcuts")
+        if isWorking || isIdleComposer { return false }
+
+        let windowLower = nonEmptyLines.suffix(22).joined(separator: "\n").lowercased()
+        let strongLoginPhrases = [
+            "select login method", "choose login method", "paste code here",
+            "paste the code", "open this url", "open the following url",
+            "browser didn't open", "claude account with subscription",
+            "anthropic console account", "sign in with chatgpt",
+            "sign in with openai", "sign in with google",
+            "log in with your", "press enter to login",
+            "waiting for authentication", "complete authentication"
+        ]
+        if strongLoginPhrases.contains(where: { windowLower.contains($0) }) {
+            return true
+        }
+
+        let authTerms = ["sign in", "log in", "authenticate", "login"]
+        let contextCues = ["https://", "browser", "account", "api key", "paste code", "verification code", "enter to", "oauth"]
+        return authTerms.contains(where: { windowLower.contains($0) })
+            && contextCues.contains(where: { windowLower.contains($0) })
+    }
+
     public static func parsePaneActivity(paneTail: String, now: Date = Date()) -> LivePaneActivity {
         let cleanedTail = formatRawPaneExcerpt(paneTail, maxLines: 28)
         let nonEmpty = paneTail.split(whereSeparator: \.isNewline).map { normalizePaneLine(String($0)) }.filter { !$0.isEmpty }
         guard !nonEmpty.isEmpty else { return LivePaneActivity(kind: .unknown, capturedAt: now, rawPaneTail: cleanedTail) }
 
+        let nonFrame = nonEmpty.filter { !isFrameOnlyLine($0) }
+        let isLoginScreen = detectLoginPrompt(nonEmptyLines: nonFrame)
+
         if let prompt = parseInteractivePrompt(paneTail: paneTail) {
             return LivePaneActivity(
-                kind: .waitingApproval(detail: prompt.summaryDetail),
+                kind: .waitingApproval(detail: isLoginScreen ? "偵測到首次登入／認證畫面，請先完成登入" : prompt.summaryDetail),
                 capturedAt: now,
                 interactivePrompt: prompt,
-                rawPaneTail: cleanedTail
+                rawPaneTail: cleanedTail,
+                needsLogin: isLoginScreen
             )
         }
 
@@ -562,6 +631,15 @@ public enum TerminalInputInjector {
                 }
             }
             return LivePaneActivity(kind: .working(detail: "正在思考與回覆中..."), capturedAt: now, rawPaneTail: cleanedTail)
+        }
+
+        if isLoginScreen {
+            return LivePaneActivity(
+                kind: .unknown,
+                capturedAt: now,
+                rawPaneTail: cleanedTail,
+                needsLogin: true
+            )
         }
 
         for line in recentLines.suffix(4) {

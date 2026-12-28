@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Result of a synchronous subprocess invocation.
 public struct ShellResult: Sendable {
@@ -19,12 +20,21 @@ public struct ShellResult: Sendable {
 
 /// Shared synchronous subprocess, AppleScript, and executable/PATH resolution helper.
 public enum ShellRunner {
+    private final class LockedDataBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func set(_ value: Data) { lock.lock(); data = value; lock.unlock() }
+        func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+    }
+
     public static func run(
         _ executableURL: URL,
         arguments: [String] = [],
         stdinData: Data? = nil,
         environment: [String: String]? = nil,
-        currentDirectory: URL? = nil
+        currentDirectory: URL? = nil,
+        timeout: TimeInterval? = nil
     ) -> ShellResult {
         let process = Process()
         process.executableURL = executableURL
@@ -37,38 +47,92 @@ public enum ShellRunner {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
-        if let stdinData {
-            let stdinPipe = Pipe()
-            process.standardInput = stdinPipe
-            do {
-                try process.run()
-                stdinPipe.fileHandleForWriting.write(stdinData)
-                try? stdinPipe.fileHandleForWriting.close()
-            } catch {
-                return ShellResult(exitCode: -1, stdout: "", stderr: "", launchError: error.localizedDescription)
-            }
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        let stdinPipe: Pipe?
+        if stdinData != nil {
+            let p = Pipe()
+            process.standardInput = p
+            stdinPipe = p
         } else {
             process.standardInput = FileHandle.nullDevice
-            do {
-                try process.run()
-            } catch {
-                return ShellResult(exitCode: -1, stdout: "", stderr: "", launchError: error.localizedDescription)
+            stdinPipe = nil
+        }
+
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            return ShellResult(exitCode: -1, stdout: "", stderr: "", launchError: error.localizedDescription)
+        }
+
+        // Drain stdout and stderr concurrently to avoid 64KB pipe buffer deadlocks.
+        let outBox = LockedDataBox()
+        let errBox = LockedDataBox()
+        let readGroup = DispatchGroup()
+        let ioQueue = DispatchQueue.global(qos: .utility)
+
+        readGroup.enter()
+        ioQueue.async {
+            outBox.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+            readGroup.leave()
+        }
+        readGroup.enter()
+        ioQueue.async {
+            errBox.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
+            readGroup.leave()
+        }
+
+        if let stdinData, let stdinPipe {
+            ioQueue.async {
+                stdinPipe.fileHandleForWriting.write(stdinData)
+                try? stdinPipe.fileHandleForWriting.close()
             }
         }
 
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        if let timeout, timeout > 0 {
+            if exitSemaphore.wait(timeout: .now() + timeout) == .timedOut {
+                process.terminate()
+                if exitSemaphore.wait(timeout: .now() + 0.15) == .timedOut {
+                    let pid = process.processIdentifier
+                    if pid > 1 {
+                        _ = Darwin.kill(pid, SIGKILL)
+                    }
+                    _ = exitSemaphore.wait(timeout: .now() + 0.25)
+                }
+                _ = readGroup.wait(timeout: .now() + 0.25)
+                try? stdoutPipe.fileHandleForReading.close()
+                try? stderrPipe.fileHandleForReading.close()
+                return ShellResult(
+                    exitCode: -1,
+                    stdout: String(data: outBox.get(), encoding: .utf8) ?? "",
+                    stderr: String(data: errBox.get(), encoding: .utf8) ?? "",
+                    launchError: "指令執行逾時"
+                )
+            }
+        } else {
+            exitSemaphore.wait()
+        }
+
+        readGroup.wait()
         return ShellResult(
             exitCode: process.terminationStatus,
-            stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8) ?? "",
+            stdout: String(data: outBox.get(), encoding: .utf8) ?? "",
+            stderr: String(data: errBox.get(), encoding: .utf8) ?? "",
             launchError: nil
         )
     }
 
-    public static func output(_ path: String, _ arguments: [String], requireZeroExit: Bool = false) -> String? {
-        let res = run(URL(fileURLWithPath: path), arguments: arguments)
+    public static func output(
+        _ path: String,
+        _ arguments: [String],
+        requireZeroExit: Bool = false,
+        timeout: TimeInterval? = nil
+    ) -> String? {
+        let res = run(URL(fileURLWithPath: path), arguments: arguments, timeout: timeout)
         guard res.launchError == nil, (!requireZeroExit || res.exitCode == 0) else { return nil }
         return res.stdout
     }
@@ -161,7 +225,7 @@ public enum ShellRunner {
 
             var parsed: [String: String] = [:]
             for args in candidates {
-                let res = run(URL(fileURLWithPath: shell), arguments: args)
+                let res = run(URL(fileURLWithPath: shell), arguments: args, timeout: 3.5)
                 guard res.succeeded, !res.stdout.isEmpty else { continue }
                 let extracted = parseLineDelimitedEnvironment(res.stdout)
                 if !extracted.isEmpty {
@@ -210,7 +274,7 @@ public enum ShellRunner {
             "\(home)/.claude/local", "\(home)/.npm-global/bin", "\(home)/.bun/bin",
             "/usr/bin", "/bin", "/usr/sbin", "/sbin"
         ]
-        let shellOut = output(userShellPath(), ["-lc", "printf %s \"$PATH\""], requireZeroExit: true)?
+        let shellOut = output(userShellPath(), ["-lc", "printf %s \"$PATH\""], requireZeroExit: true, timeout: 3.5)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return mergePaths(fallback + [shellOut])
     }

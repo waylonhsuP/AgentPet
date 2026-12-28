@@ -1342,4 +1342,55 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertFalse(path.isEmpty)
         XCTAssertTrue(path.split(separator: ":").contains("/usr/bin"))
     }
+
+    func testShellRunnerTimeoutReturnsPromptly() {
+        let start = Date()
+        let res = ShellRunner.run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"], timeout: 0.3)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertFalse(res.succeeded)
+        XCTAssertEqual(res.launchError, "指令執行逾時")
+        XCTAssertGreaterThanOrEqual(elapsed, 0.25)
+        XCTAssertLessThan(elapsed, 1.5)
+    }
+
+    func testShellRunnerLargeStderrAndStdoutNoDeadlock() {
+        // Write > 96KB to stderr AND > 96KB to stdout (> 64KB OS pipe buffer) to verify concurrent draining.
+        let script = "dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'E' >&2; dd if=/dev/zero bs=1024 count=96 2>/dev/null | tr '\\0' 'O'"
+        let res = ShellRunner.run(URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script], timeout: 5.0)
+        XCTAssertTrue(res.succeeded)
+        XCTAssertNil(res.launchError)
+        XCTAssertGreaterThanOrEqual(res.stderr.count, 96 * 1024)
+        XCTAssertGreaterThanOrEqual(res.stdout.count, 96 * 1024)
+    }
+
+    func testLoginScreenDetectionAndNonFalsePositives() {
+        let claudeLoginMenu = """
+        Welcome to Claude Code!
+        Select login method:
+        ❯ 1. Claude account with subscription
+          2. Anthropic Console account
+        Enter to select · ↑/↓ to navigate
+        """
+        let menuActivity = TerminalInputInjector.parsePaneActivity(paneTail: claudeLoginMenu)
+        XCTAssertTrue(menuActivity.needsLogin)
+
+        let oauthUrlScreen = """
+        Browser didn't open? Open this URL in your browser to sign in:
+        https://claude.ai/oauth/authorize?code=123
+        Paste code here if prompted:
+        """
+        let oauthActivity = TerminalInputInjector.parsePaneActivity(paneTail: oauthUrlScreen)
+        XCTAssertTrue(oauthActivity.needsLogin)
+
+        let normalChatMentioningSignIn = """
+        Implemented the sign in endpoint and OAuth flow.
+        ────────────────────────────────────────
+        ❯ 
+        ────────────────────────────────────────
+          ? for shortcuts
+        """
+        let idleActivity = TerminalInputInjector.parsePaneActivity(paneTail: normalChatMentioningSignIn)
+        XCTAssertFalse(idleActivity.needsLogin)
+        XCTAssertEqual(idleActivity.kind, .idlePrompt)
+    }
 }
