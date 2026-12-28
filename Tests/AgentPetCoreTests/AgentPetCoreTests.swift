@@ -1747,9 +1747,16 @@ final class AgentPetCoreTests: XCTestCase {
         Enter to confirm
         """
 
-        // 1. Spawn returns 429 when maxManagedSessions (6) is reached.
+        // 1. Spawn returns 429 when maxWorkersPerManager (6) is reached for the calling manager.
+        let managerPid: Int32 = 50001
         let sixSessions = (0..<6).map { idx in
-            ManagedSessionSummary(pid: Int32(60000 + idx), sessionId: "ap-pty-\(60000 + idx)", providerId: "claude", directoryPath: tempDir.path)
+            ManagedSessionSummary(
+                pid: Int32(60000 + idx),
+                sessionId: "ap-pty-\(60000 + idx)",
+                providerId: "claude",
+                directoryPath: tempDir.path,
+                ownerPid: managerPid
+            )
         }
         let cappedControl = AgentControlService(
             dependencies: .init(
@@ -1762,7 +1769,12 @@ final class AgentPetCoreTests: XCTestCase {
             "directoryPath": tempDir.path
         ])
         let cappedRes = cappedControl.handle(
-            request: .init(method: "POST", path: "/agents/spawn", body: spawnBody)
+            request: .init(
+                method: "POST",
+                path: "/agents/spawn",
+                headers: ["x-agentpet-caller-pid": "\(managerPid)"],
+                body: spawnBody
+            )
         )
         XCTAssertEqual(cappedRes.statusCode, 429)
 
@@ -1866,5 +1878,238 @@ final class AgentPetCoreTests: XCTestCase {
         let msgs = try XCTUnwrap(outJSON["messages"] as? [[String: Any]])
         XCTAssertEqual(msgs.count, 2)
         XCTAssertEqual(outJSON["screen"] as? String, "❯ ")
+    }
+
+    func testControlServerPerManagerQuotaManualUnlimitedAndCrossManagerDeleteProtection() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-ctrl-quota-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        final class SessionRegistryBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var sessions: [ManagedSessionSummary] = []
+            var nextPid: Int32 = 71000
+            var terminatedPids: [Int32] = []
+
+            func snapshot() -> [ManagedSessionSummary] {
+                lock.lock(); defer { lock.unlock() }; return sessions
+            }
+
+            func isManaged(_ pid: Int32) -> Bool {
+                lock.lock(); defer { lock.unlock() }; return sessions.contains { $0.pid == pid }
+            }
+
+            func spawn(request: AgentLaunchRequest) -> AgentLaunchResult {
+                lock.lock()
+                defer { lock.unlock() }
+                let pid = nextPid
+                nextPid += 1
+                let sid = "ap-pty-\(pid)"
+                sessions.append(
+                    ManagedSessionSummary(
+                        pid: pid,
+                        sessionId: sid,
+                        providerId: request.providerId,
+                        directoryPath: request.directoryPath,
+                        ownerPid: request.ownerPid
+                    )
+                )
+                return AgentLaunchResult(success: true, sessionName: sid, launchedPid: pid)
+            }
+
+            func terminate(_ pid: Int32) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                terminatedPids.append(pid)
+                let before = sessions.count
+                sessions.removeAll { $0.pid == pid }
+                return sessions.count < before
+            }
+
+            func getTerminated() -> [Int32] {
+                lock.lock(); defer { lock.unlock() }; return terminatedPids
+            }
+        }
+
+        let managerAPid: Int32 = 10001
+        let managerAMcpPid: Int32 = 10100
+        let managerBPid: Int32 = 20002
+        let managerBMcpPid: Int32 = 20200
+
+        let managerAAgent = AgentInstance(
+            pid: managerAPid,
+            providerId: "claude",
+            cliDisplayName: "Claude Code",
+            theme: .claude,
+            cwd: tempDir.path,
+            projectLabel: "manager-a",
+            state: .working,
+            statusDetail: "Coordinating",
+            statusSource: "claude-log",
+            lastActivity: Date()
+        )
+        let managerBAgent = AgentInstance(
+            pid: managerBPid,
+            providerId: "codex",
+            cliDisplayName: "Codex CLI",
+            theme: .codex,
+            cwd: tempDir.path,
+            projectLabel: "manager-b",
+            state: .working,
+            statusDetail: "Coordinating",
+            statusSource: "codex-log",
+            lastActivity: Date()
+        )
+
+        let registry = SessionRegistryBox()
+
+        // Seed 10 manually launched UI agents (ownerPid == nil) — must NEVER count toward any manager's 6-worker quota.
+        for idx in 0..<10 {
+            _ = registry.spawn(
+                request: AgentLaunchRequest(
+                    providerId: "claude",
+                    directoryPath: tempDir.path,
+                    mode: .backgroundBuiltIn,
+                    ownerPid: nil
+                )
+            )
+            XCTAssertEqual(registry.snapshot().count, idx + 1)
+        }
+        let manualSessionPid = try XCTUnwrap(registry.snapshot().first?.pid)
+
+        let control = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [managerAAgent, managerBAgent] },
+                activeManagedSessions: { registry.snapshot() },
+                isManagedPTY: { registry.isManaged($0) },
+                launchAgent: { registry.spawn(request: $0) },
+                terminateManagedPTY: { pid, _ in registry.terminate(pid) },
+                isProcessAlive: { registry.isManaged($0) || $0 == managerAPid || $0 == managerBPid },
+                resolveAncestors: { caller in
+                    if caller == managerAMcpPid { return [10050, managerAPid] }
+                    if caller == managerBMcpPid { return [managerBPid] }
+                    return []
+                }
+            )
+        )
+
+        // Verify resolveManagerPid walks ancestor chain to live manager agent and falls back to callerPid otherwise.
+        XCTAssertEqual(control.resolveManagerPid(for: managerAMcpPid), managerAPid)
+        XCTAssertEqual(control.resolveManagerPid(for: managerBMcpPid), managerBPid)
+        XCTAssertEqual(control.resolveManagerPid(for: 33333), 33333)
+
+        let spawnBody = try JSONSerialization.data(withJSONObject: [
+            "providerId": "codex",
+            "directoryPath": tempDir.path
+        ])
+
+        // 1. Even with 10 manual agents (ownerPid == nil), Manager A can spawn all 6 workers; 7th returns 429.
+        var managerAWorkers: [Int32] = []
+        for _ in 0..<6 {
+            let res = control.handle(
+                request: .init(
+                    method: "POST",
+                    path: "/agents/spawn",
+                    headers: ["x-agentpet-caller-pid": "\(managerAMcpPid)"],
+                    body: spawnBody
+                )
+            )
+            XCTAssertEqual(res.statusCode, 200)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: res.body) as? [String: Any])
+            XCTAssertEqual(json["ownerPid"] as? Int, Int(managerAPid))
+            let pid = Int32(try XCTUnwrap(json["pid"] as? Int))
+            managerAWorkers.append(pid)
+        }
+        let managerA7th = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/spawn",
+                headers: ["x-agentpet-caller-pid": "\(managerAMcpPid)"],
+                body: spawnBody
+            )
+        )
+        XCTAssertEqual(managerA7th.statusCode, 429)
+
+        // 2. Manager B has an independent 6-worker quota and can spawn all 6 workers while Manager A is at capacity.
+        var managerBWorkers: [Int32] = []
+        for _ in 0..<6 {
+            let res = control.handle(
+                request: .init(
+                    method: "POST",
+                    path: "/agents/spawn",
+                    headers: ["x-agentpet-caller-pid": "\(managerBMcpPid)"],
+                    body: spawnBody
+                )
+            )
+            XCTAssertEqual(res.statusCode, 200)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: res.body) as? [String: Any])
+            XCTAssertEqual(json["ownerPid"] as? Int, Int(managerBPid))
+            let pid = Int32(try XCTUnwrap(json["pid"] as? Int))
+            managerBWorkers.append(pid)
+        }
+        let managerB7th = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/spawn",
+                headers: ["x-agentpet-caller-pid": "\(managerBMcpPid)"],
+                body: spawnBody
+            )
+        )
+        XCTAssertEqual(managerB7th.statusCode, 429)
+
+        // 3. GET /agents includes ownerPid for workers and omits/nil for manual sessions.
+        let listRes = control.handle(request: .init(method: "GET", path: "/agents", body: Data()))
+        XCTAssertEqual(listRes.statusCode, 200)
+        let listJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: listRes.body) as? [String: Any])
+        let listedAgents = try XCTUnwrap(listJSON["agents"] as? [[String: Any]])
+        let firstWorkerA = try XCTUnwrap(listedAgents.first { ($0["pid"] as? Int) == Int(managerAWorkers[0]) })
+        XCTAssertEqual(firstWorkerA["ownerPid"] as? Int, Int(managerAPid))
+        let manualEntry = try XCTUnwrap(listedAgents.first { ($0["pid"] as? Int) == Int(manualSessionPid) })
+        XCTAssertNil(manualEntry["ownerPid"])
+
+        // 4. Manager A cannot DELETE Manager B's worker or a manually launched session (ownerPid == nil) -> 403.
+        let crossManagerDelete = control.handle(
+            request: .init(
+                method: "DELETE",
+                path: "/agents/\(managerBWorkers[0])",
+                headers: ["x-agentpet-caller-pid": "\(managerAMcpPid)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(crossManagerDelete.statusCode, 403)
+
+        let manualDelete = control.handle(
+            request: .init(
+                method: "DELETE",
+                path: "/agents/\(manualSessionPid)",
+                headers: ["x-agentpet-caller-pid": "\(managerAMcpPid)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(manualDelete.statusCode, 403)
+        XCTAssertTrue(registry.getTerminated().isEmpty)
+
+        // 5. Manager A CAN DELETE its own worker -> 200, freeing a slot to spawn another worker.
+        let ownDelete = control.handle(
+            request: .init(
+                method: "DELETE",
+                path: "/agents/\(managerAWorkers[0])",
+                headers: ["x-agentpet-caller-pid": "\(managerAMcpPid)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(ownDelete.statusCode, 200)
+        XCTAssertEqual(registry.getTerminated(), [managerAWorkers[0]])
+
+        let managerAReplace = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/spawn",
+                headers: ["x-agentpet-caller-pid": "\(managerAMcpPid)"],
+                body: spawnBody
+            )
+        )
+        XCTAssertEqual(managerAReplace.statusCode, 200)
     }
 }

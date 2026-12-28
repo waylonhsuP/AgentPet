@@ -419,7 +419,7 @@ private final class AgentPetMCPServer {
     private static let toolDefinitions: [[String: Any]] = [
         [
             "name": "list_agents",
-            "description": "List all live AI CLI agents detected by AgentPet (claude, codex, agy), including PID, provider, working directory, state (working/waiting/idle), statusDetail, isManagedPTY, isWaitingApproval, and lastActivity.",
+            "description": "List all live AI CLI agents detected by AgentPet (claude, codex, agy), including PID, provider, working directory, state (working/waiting/idle), statusDetail, isManagedPTY, isWaitingApproval, ownerPid (present for manager-spawned workers), and lastActivity.",
             "inputSchema": [
                 "type": "object",
                 "properties": [:] as [String: Any],
@@ -428,7 +428,7 @@ private final class AgentPetMCPServer {
         ],
         [
             "name": "spawn_agent",
-            "description": "Spawn a new worker agent (claude, codex, or agy) inside AgentPet's built-in background PTY (max 6 concurrent managed workers). If initialPrompt is supplied, waits up to 8 seconds for the prompt to be ready and sends it; if the worker pauses on folder-trust or permission approval, returns state=waiting_approval without auto-approving so the human can approve in AgentPet's UI.",
+            "description": "Spawn a new worker agent (claude, codex, or agy) inside AgentPet's built-in background PTY (max 6 concurrent workers per manager; manually launched agents are unlimited and do not count toward this quota). If initialPrompt is supplied, waits up to 8 seconds for the prompt to be ready and sends it; if the worker pauses on folder-trust or permission approval, returns state=waiting_approval without auto-approving so the human can approve in AgentPet's UI.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -532,7 +532,7 @@ private final class AgentPetMCPServer {
         ],
         [
             "name": "stop_agent",
-            "description": "Terminate an AgentPet-managed background PTY worker agent. External terminal sessions not owned by AgentPet are protected and will return HTTP 403 Forbidden.",
+            "description": "Terminate a background PTY worker agent spawned by this manager. Workers owned by other managers, manually launched sessions, and external terminal sessions are protected and return HTTP 403 Forbidden.",
             "inputSchema": [
                 "type": "object",
                 "properties": [

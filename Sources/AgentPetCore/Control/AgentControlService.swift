@@ -107,20 +107,28 @@ public struct ManagedSessionSummary: Equatable, Sendable {
     public let sessionId: String
     public let providerId: String
     public let directoryPath: String
+    public let ownerPid: Int32?
 
-    public init(pid: Int32, sessionId: String, providerId: String, directoryPath: String) {
+    public init(
+        pid: Int32,
+        sessionId: String,
+        providerId: String,
+        directoryPath: String,
+        ownerPid: Int32? = nil
+    ) {
         self.pid = pid
         self.sessionId = sessionId
         self.providerId = providerId
         self.directoryPath = directoryPath
+        self.ownerPid = ownerPid
     }
 }
 
 /// Local multi-agent orchestration control plane mounted onto `LocalHookServer`.
-/// Enforces Human-in-the-Loop approval safety and managed-PTY lifecycle boundaries.
+/// Enforces per-manager worker quotas, ownership boundaries, and Human-in-the-Loop approval safety.
 public final class AgentControlService: @unchecked Sendable {
     public struct Configuration: Sendable {
-        public var maxManagedSessions: Int
+        public var maxWorkersPerManager: Int
         public var spawnReadyTimeoutSeconds: TimeInterval
         public var spawnPollIntervalSeconds: TimeInterval
         public var waitPollIntervalSeconds: TimeInterval
@@ -129,8 +137,13 @@ public final class AgentControlService: @unchecked Sendable {
         public var defaultWaitTimeoutSeconds: TimeInterval
         public var allowedProviders: Set<String>
 
+        public var maxManagedSessions: Int {
+            get { maxWorkersPerManager }
+            set { maxWorkersPerManager = newValue }
+        }
+
         public init(
-            maxManagedSessions: Int = 6,
+            maxWorkersPerManager: Int = 6,
             spawnReadyTimeoutSeconds: TimeInterval = 8.0,
             spawnPollIntervalSeconds: TimeInterval = 0.2,
             waitPollIntervalSeconds: TimeInterval = 0.5,
@@ -139,7 +152,7 @@ public final class AgentControlService: @unchecked Sendable {
             defaultWaitTimeoutSeconds: TimeInterval = 120.0,
             allowedProviders: Set<String> = ["claude", "codex", "agy"]
         ) {
-            self.maxManagedSessions = maxManagedSessions
+            self.maxWorkersPerManager = maxWorkersPerManager
             self.spawnReadyTimeoutSeconds = spawnReadyTimeoutSeconds
             self.spawnPollIntervalSeconds = spawnPollIntervalSeconds
             self.waitPollIntervalSeconds = waitPollIntervalSeconds
@@ -223,7 +236,8 @@ public final class AgentControlService: @unchecked Sendable {
                             pid: $0.pid,
                             sessionId: $0.sessionId,
                             providerId: $0.providerId,
-                            directoryPath: $0.directoryPath
+                            directoryPath: $0.directoryPath,
+                            ownerPid: $0.ownerPid
                         )
                     }
                 },
@@ -317,6 +331,14 @@ public final class AgentControlService: @unchecked Sendable {
     // MARK: - GET /agents
 
     private func handleListAgents() -> LocalHTTPResponse {
+        let managedSessions = deps.activeManagedSessions()
+        var ownerByPid: [Int32: Int32] = [:]
+        for session in managedSessions {
+            if let owner = session.ownerPid {
+                ownerByPid[session.pid] = owner
+            }
+        }
+
         let agents = resolvedAgents()
         let items = agents.map { agent -> AgentDTO in
             let isManaged = deps.isManagedPTY(agent.pid)
@@ -355,6 +377,7 @@ public final class AgentControlService: @unchecked Sendable {
                 statusDetail: effectiveDetail,
                 isManagedPTY: isManaged,
                 isWaitingApproval: waitingApproval,
+                ownerPid: ownerByPid[agent.pid],
                 lastActivity: agent.lastActivity.map(Self.formatISO8601)
             )
         }
@@ -387,21 +410,25 @@ public final class AgentControlService: @unchecked Sendable {
             return .error(400, "Bad Request", code: "invalid_directory", message: "directoryPath does not exist or is not a directory")
         }
 
-        let activeCount = deps.activeManagedSessions().count
-        guard activeCount < configuration.maxManagedSessions else {
-            return .error(
-                429,
-                "Too Many Requests",
-                code: "too_many_sessions",
-                message: "Managed PTY worker limit reached (\(configuration.maxManagedSessions)). Stop an existing worker before spawning another."
-            )
+        let managerPid = resolveManagerPid(from: request, bodyCallerPid: body.callerPid)
+        if let managerPid {
+            let managerWorkerCount = deps.activeManagedSessions().filter { $0.ownerPid == managerPid }.count
+            guard managerWorkerCount < configuration.maxWorkersPerManager else {
+                return .error(
+                    429,
+                    "Too Many Requests",
+                    code: "too_many_sessions",
+                    message: "Manager PID \(managerPid) has reached the maximum of \(configuration.maxWorkersPerManager) concurrent workers. Stop one of your workers before spawning another."
+                )
+            }
         }
 
         let launchRequest = AgentLaunchRequest(
             providerId: providerId,
             directoryPath: expandedDir,
             mode: .backgroundBuiltIn,
-            model: body.model
+            model: body.model,
+            ownerPid: managerPid
         )
         let launchResult = deps.launchAgent(launchRequest)
         guard launchResult.success, let pid = launchResult.launchedPid else {
@@ -437,6 +464,7 @@ public final class AgentControlService: @unchecked Sendable {
                 ok: true,
                 pid: pid,
                 sessionId: sessionId,
+                ownerPid: managerPid,
                 state: initialState,
                 promptSent: false,
                 needsHumanApproval: needsApproval ? true : nil,
@@ -458,6 +486,7 @@ public final class AgentControlService: @unchecked Sendable {
                     ok: true,
                     pid: pid,
                     sessionId: sessionId,
+                    ownerPid: managerPid,
                     state: "exited",
                     promptSent: false,
                     needsHumanApproval: nil,
@@ -476,6 +505,7 @@ public final class AgentControlService: @unchecked Sendable {
                             ok: true,
                             pid: pid,
                             sessionId: sessionId,
+                            ownerPid: managerPid,
                             state: "waiting_approval",
                             promptSent: false,
                             needsHumanApproval: true,
@@ -501,6 +531,7 @@ public final class AgentControlService: @unchecked Sendable {
                 ok: true,
                 pid: pid,
                 sessionId: sessionId,
+                ownerPid: managerPid,
                 state: "exited",
                 promptSent: false,
                 needsHumanApproval: nil,
@@ -518,6 +549,7 @@ public final class AgentControlService: @unchecked Sendable {
                     ok: true,
                     pid: pid,
                     sessionId: sessionId,
+                    ownerPid: managerPid,
                     state: "waiting_approval",
                     promptSent: false,
                     needsHumanApproval: true,
@@ -543,6 +575,7 @@ public final class AgentControlService: @unchecked Sendable {
             ok: true,
             pid: pid,
             sessionId: sessionId,
+            ownerPid: managerPid,
             state: "working",
             promptSent: true,
             needsHumanApproval: nil,
@@ -782,6 +815,26 @@ public final class AgentControlService: @unchecked Sendable {
             )
         }
 
+        if let managerPid = resolveManagerPid(from: request, bodyCallerPid: nil) {
+            let session = deps.activeManagedSessions().first(where: { $0.pid == pid })
+            guard let ownerPid = session?.ownerPid else {
+                return .error(
+                    403,
+                    "Forbidden",
+                    code: "forbidden_manual_session",
+                    message: "Refusing to terminate PID \(pid): manually launched sessions cannot be stopped via MCP."
+                )
+            }
+            guard ownerPid == managerPid else {
+                return .error(
+                    403,
+                    "Forbidden",
+                    code: "forbidden_not_owner",
+                    message: "Refusing to terminate PID \(pid): worker belongs to manager PID \(ownerPid), not caller manager PID \(managerPid)."
+                )
+            }
+        }
+
         let force = Self.parseBoolQuery(request.queryItems["force"], defaultValue: false)
         let terminated = deps.terminateManagedPTY(pid, force)
         deps.triggerScan()
@@ -950,6 +1003,29 @@ public final class AgentControlService: @unchecked Sendable {
         return nil
     }
 
+    /// Resolves the owning manager agent PID from an MCP subprocess `callerPid`.
+    /// Walks `resolveAncestors(callerPid)` upward to find the first matching live agent in
+    /// `resolvedAgents()` or `activeManagedSessions()`, falling back to `callerPid` itself.
+    public func resolveManagerPid(for callerPid: Int32) -> Int32 {
+        var knownAgentPids = Set(resolvedAgents().map(\.pid))
+        for session in deps.activeManagedSessions() {
+            knownAgentPids.insert(session.pid)
+        }
+        for ancestorPid in deps.resolveAncestors(callerPid) {
+            if knownAgentPids.contains(ancestorPid) {
+                return ancestorPid
+            }
+        }
+        return callerPid
+    }
+
+    private func resolveManagerPid(from request: LocalHookServer.ParsedHTTPRequest, bodyCallerPid: Int32?) -> Int32? {
+        guard let callerPid = extractCallerPid(from: request, bodyCallerPid: bodyCallerPid) else {
+            return nil
+        }
+        return resolveManagerPid(for: callerPid)
+    }
+
     private func parseValidPid(_ raw: String) -> Int32? {
         guard let pid = Int32(raw), pid > 1 else { return nil }
         return pid
@@ -1016,6 +1092,7 @@ public final class AgentControlService: @unchecked Sendable {
         let directoryPath: String
         let model: String?
         let initialPrompt: String?
+        let callerPid: Int32?
     }
 
     private struct SendRequest: Decodable {
@@ -1044,6 +1121,7 @@ public final class AgentControlService: @unchecked Sendable {
         let statusDetail: String
         let isManagedPTY: Bool
         let isWaitingApproval: Bool
+        let ownerPid: Int32?
         let lastActivity: String?
     }
 
@@ -1051,6 +1129,7 @@ public final class AgentControlService: @unchecked Sendable {
         let ok: Bool
         let pid: Int32
         let sessionId: String
+        let ownerPid: Int32?
         let state: String
         let promptSent: Bool
         let needsHumanApproval: Bool?

@@ -21,13 +21,21 @@ public struct AgentLaunchRequest: Equatable, Sendable {
     public let directoryPath: String
     public let mode: AgentLaunchMode
     public let model: String?
+    public let ownerPid: Int32?
 
-    public init(providerId: String, directoryPath: String, mode: AgentLaunchMode = .backgroundBuiltIn, model: String? = nil) {
+    public init(
+        providerId: String,
+        directoryPath: String,
+        mode: AgentLaunchMode = .backgroundBuiltIn,
+        model: String? = nil,
+        ownerPid: Int32? = nil
+    ) {
         self.providerId = providerId
         self.directoryPath = directoryPath
         self.mode = mode
         let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.model = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.ownerPid = ownerPid
     }
 }
 
@@ -69,7 +77,13 @@ public enum AgentLauncher {
 
         switch request.mode {
         case .backgroundBuiltIn:
-            return launchInManagedPTY(providerId: commandName, cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
+            return launchInManagedPTY(
+                providerId: commandName,
+                cliURL: cliURL,
+                cliArguments: cliArgs,
+                directoryPath: request.directoryPath,
+                ownerPid: request.ownerPid
+            )
         case .terminalWindow:
             return launchInTerminalWindow(cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
         }
@@ -113,7 +127,14 @@ public enum AgentLauncher {
             AgentModelCatalog.recordCustomModel(model, for: commandName)
         }
 
-        let result = launchInManagedPTY(providerId: commandName, cliURL: cliURL, cliArguments: cliArgs, directoryPath: directoryPath)
+        let preservedOwnerPid = ManagedPTYManager.shared.session(for: oldPid)?.ownerPid
+        let result = launchInManagedPTY(
+            providerId: commandName,
+            cliURL: cliURL,
+            cliArguments: cliArgs,
+            directoryPath: directoryPath,
+            ownerPid: preservedOwnerPid
+        )
         if result.success {
             ManagedPTYManager.shared.terminate(pid: oldPid)
         }
@@ -150,13 +171,15 @@ public enum AgentLauncher {
         providerId: String,
         cliURL: URL,
         cliArguments: [String],
-        directoryPath: String
+        directoryPath: String,
+        ownerPid: Int32? = nil
     ) -> AgentLaunchResult {
         let spawned = ManagedPTYManager.shared.spawn(
             providerId: providerId,
             executableURL: cliURL,
             arguments: cliArguments,
-            directoryPath: directoryPath
+            directoryPath: directoryPath,
+            ownerPid: ownerPid
         )
         guard let session = spawned.session else {
             return AgentLaunchResult(success: false, errorMessage: spawned.errorMessage ?? "內建終端啟動失敗")

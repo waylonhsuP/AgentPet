@@ -117,12 +117,12 @@ swift build -c release
 > 「請透過 `agentpet` MCP 開一隻 `codex` Worker 負責寫單元測試、開一隻 `claude` Worker 負責重構 API，用 `wait_for_agents` 等它們完成後整理結果，完成後用 `stop_agent` 回收。」
 
 提供 6 個工具：
-- `list_agents`：列出目前偵測到的所有 Agent 與狀態（含 `isManagedPTY`、`isWaitingApproval`）。
-- `spawn_agent`：在內建背景 PTY 啟動新 Worker（`claude` / `codex` / `agy`，預設上限 6 隻），可選填 `model` 與 `initialPrompt`。
+- `list_agents`：列出目前偵測到的所有 Agent 與狀態（含 `isManagedPTY`、`isWaitingApproval`、`ownerPid`）。
+- `spawn_agent`：在內建背景 PTY 啟動新 Worker（`claude` / `codex` / `agy`，**每位主管獨立上限 6 隻 Worker**；使用者手動開啟的 Agent 無上限且不計入配額），可選填 `model` 與 `initialPrompt`。
 - `send_to_agent`：送出後續指示給指定 Worker（禁止對自己送訊息，且不可繞過權限確認）。
 - `read_agent_output`：讀取結構化對話紀錄與選填的即時 PTY 畫面／互動提問解析。
 - `wait_for_agents`：在 AgentPet 端以 0.5 秒輪詢等待目標進入 `completed` / `waiting_approval` / `exited`（不空轉消耗主管 token）。
-- `stop_agent`：僅允許回收 AgentPet 託管的背景 PTY Worker（外部終端 session 會回傳 `403 Forbidden` 保護）。
+- `stop_agent`：僅允許回收「自己派出的」背景 PTY Worker；其他主管的 Worker、使用者手動開啟的 session 與外部終端 session 皆受保護並回傳 `403 Forbidden`。
 
 > **Human-in-the-Loop 安全原則**：當 Worker 遇到資料夾信任、指令權限確認或提問時，主管 Agent 不得自動核准；`spawn_agent` / `wait_for_agents` 會回報 `waiting_approval` 狀態，由使用者直接點選桌面小人 UI 親自確認。
 
