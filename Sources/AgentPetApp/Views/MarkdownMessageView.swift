@@ -69,8 +69,7 @@ struct MarkdownMessageView: View {
 
     private func styledAttributedString(_ raw: String, size: CGFloat) -> AttributedString? {
         let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace,
-            failurePolicy: .returnPartiallyParsedIfValid
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
         guard var attributed = try? AttributedString(markdown: raw, options: options) else { return nil }
         let runStyles: [(range: Range<AttributedString.Index>, intent: InlinePresentationIntent?, hasLink: Bool)] =
@@ -79,13 +78,17 @@ struct MarkdownMessageView: View {
             let intent = entry.intent ?? []
             let isBold = intent.contains(.stronglyEmphasized)
             if intent.contains(.code) {
-                attributed[entry.range].swiftUI.font = .system(size: max(10.5, size - 0.6), weight: isBold ? .bold : .medium, design: .monospaced)
-                attributed[entry.range].swiftUI.foregroundColor = Color(hex: 0x9EE7FF)
-                attributed[entry.range].swiftUI.backgroundColor = Color.white.opacity(0.11)
+                attributed[entry.range][AttributeScopes.SwiftUIAttributes.FontAttribute.self] = Font.system(
+                    size: max(10.5, size - 0.6),
+                    weight: isBold ? .bold : .medium,
+                    design: .monospaced
+                )
+                attributed[entry.range][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(hex: 0x9EE7FF)
+                attributed[entry.range][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = Color.white.opacity(0.11)
             } else if entry.hasLink {
-                attributed[entry.range].swiftUI.foregroundColor = Color(hex: 0x7AC7FF)
+                attributed[entry.range][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(hex: 0x7AC7FF)
             } else if isBold {
-                attributed[entry.range].swiftUI.foregroundColor = .white
+                attributed[entry.range][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.white
             }
         }
         return attributed
