@@ -555,5 +555,4 @@ private final class AgentPetMCPServer {
 
 // MARK: - Entry Point
 
-let server = AgentPetMCPServer()
-server.run()
+AgentPetMCPServer().run()
