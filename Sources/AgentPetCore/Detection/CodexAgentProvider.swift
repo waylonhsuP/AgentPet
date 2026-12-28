@@ -19,7 +19,8 @@ public struct CodexAgentProvider: AgentProvider {
         let commBase = process.commBasename
         if LogTailReader.ignoredExecutables.contains(commBase) { return false }
         let tokens = process.argTokens
-        if tokens.contains(where: { $0 == "-p" || $0 == "--print" || $0 == "--version" || $0 == "--help" }) { return false }
+        let ignoredFlags: Set<String> = ["-p", "--print", "--version", "--help"]
+        if tokens.contains(where: ignoredFlags.contains) { return false }
 
         if commBase == "codex" || commBase.hasPrefix("codex-") { return tokens.dropFirst().first != "exec" }
 
@@ -56,8 +57,10 @@ public struct CodexAgentProvider: AgentProvider {
     // MARK: - Session Discovery
 
     public static func isResumedLaunch(args: String) -> Bool {
-        args.split(whereSeparator: \.isWhitespace).map(String.init).contains {
-            $0 == "resume" || $0 == "--resume" || $0 == "-r" || $0 == "--continue" || $0 == "-c" || $0.hasPrefix("--resume=")
+        let resumeFlags: Set<String> = ["resume", "--resume", "-r", "--continue", "-c"]
+        let tokens = args.split(whereSeparator: \.isWhitespace).map(String.init)
+        return tokens.contains { token in
+            resumeFlags.contains(token) || token.hasPrefix("--resume=")
         }
     }
 

@@ -64,8 +64,10 @@ public struct ClaudeAgentProvider: AgentProvider {
     }
 
     public static func isResumedLaunch(args: String) -> Bool {
-        args.split(whereSeparator: \.isWhitespace).map(String.init).contains {
-            $0 == "--resume" || $0 == "-r" || $0 == "--continue" || $0 == "-c" || $0.hasPrefix("--resume=")
+        let resumeFlags: Set<String> = ["--resume", "-r", "--continue", "-c"]
+        let tokens = args.split(whereSeparator: \.isWhitespace).map(String.init)
+        return tokens.contains { token in
+            resumeFlags.contains(token) || token.hasPrefix("--resume=")
         }
     }
 
