@@ -141,7 +141,9 @@ struct AgentChatView: View {
     private var messageList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
+                // Use eager VStack (not LazyVStack) so macOS computes exact bubble heights up-front
+                // and `scrollTo` never bounces or jumps due to lazy height estimation.
+                VStack(alignment: .leading, spacing: 8) {
                     if store.messages.isEmpty && store.pendingUserPrompt == nil {
                         VStack(spacing: 6) {
                             Image(systemName: "bubble.left.and.bubble.right")
@@ -191,29 +193,55 @@ struct AgentChatView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
             }
-            .onChange(of: store.messages.count) { _ in
-                withAnimation(.easeOut(duration: 0.18)) {
-                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+            .onAppear {
+                if store.hasLoadedInitialHistory {
+                    scrollToBottom(proxy: proxy, animated: false)
                 }
             }
-            .onChange(of: store.pendingUserPrompt) { _ in
-                withAnimation(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+            .onChange(of: store.hasLoadedInitialHistory) { loaded in
+                if loaded {
+                    // Single non-animated jump once initial transcript finishes loading.
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 20_000_000)
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
                 }
             }
-            .onChange(of: store.streamingReply) { _ in
+            .onChange(of: store.messages.last?.id) { _ in
+                guard store.hasLoadedInitialHistory else { return }
+                scrollToBottom(proxy: proxy, animated: false)
+            }
+            .onChange(of: store.pendingUserPrompt) { prompt in
+                if prompt != nil {
+                    scrollToBottom(proxy: proxy, animated: false)
+                }
+            }
+            .onChange(of: store.streamingReply) { reply in
+                if !reply.isEmpty {
+                    scrollToBottom(proxy: proxy, animated: false)
+                }
+            }
+            .onChange(of: store.deliveryChannel) { _ in
+                if store.hasLoadedInitialHistory {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 20_000_000)
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        if animated {
+            withAnimation(.easeOut(duration: 0.15)) {
                 proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
             }
-            .onChange(of: store.isSending) { _ in
-                withAnimation(.easeOut(duration: 0.18)) {
-                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
-                }
-            }
-            .onAppear {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 50_000_000)
-                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
-                }
+        } else {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
             }
         }
     }

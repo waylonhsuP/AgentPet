@@ -115,6 +115,7 @@ private final class LockedDataBuffer: @unchecked Sendable {
 public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var agent: AgentInstance
     @Published public private(set) var messages: [ChatMessage] = []
+    @Published public private(set) var hasLoadedInitialHistory: Bool = false
     @Published public private(set) var sessionId: String?
     @Published public private(set) var deliveryChannel: ChatDeliveryChannel = .resumeFallback
     @Published public private(set) var isSending: Bool = false
@@ -136,17 +137,23 @@ public final class AgentChatSessionStore: ObservableObject {
     public init(agent: AgentInstance) {
         self.agent = agent
         if agent.isDemo {
-            self.demoMessages = ChatTranscriptReader.loadHistory(for: agent).messages
+            let demo = ChatTranscriptReader.loadHistory(for: agent)
+            self.demoMessages = demo.messages
+            self.messages = demo.messages
+            self.sessionId = demo.sessionId
             self.deliveryChannel = .tmux(paneId: "%demo", sessionName: "demo")
+            self.hasLoadedInitialHistory = true
         } else {
             detectDeliveryChannel()
+            refreshHistory()
         }
-        refreshHistory()
         startAutoRefresh()
     }
 
     public func updateAgent(_ updated: AgentInstance) {
-        self.agent = updated
+        if self.agent != updated {
+            self.agent = updated
+        }
     }
 
     public func stop() {
@@ -160,7 +167,10 @@ public final class AgentChatSessionStore: ObservableObject {
         Task.detached(priority: .userInitiated) { [weak self] in
             let detected = TerminalInputInjector.detectChannel(for: pid)
             await MainActor.run { [weak self] in
-                self?.deliveryChannel = detected
+                guard let self else { return }
+                if self.deliveryChannel != detected {
+                    self.deliveryChannel = detected
+                }
             }
         }
     }
@@ -182,8 +192,13 @@ public final class AgentChatSessionStore: ObservableObject {
     /// Reloads the agent's local read-only transcript in the background.
     public func refreshHistory() {
         if agent.isDemo {
-            sessionId = "demo-\(agent.pid)"
-            messages = demoMessages
+            if sessionId != "demo-\(agent.pid)" {
+                sessionId = "demo-\(agent.pid)"
+            }
+            if messages != demoMessages {
+                messages = demoMessages
+            }
+            hasLoadedInitialHistory = true
             return
         }
 
@@ -196,10 +211,15 @@ public final class AgentChatSessionStore: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isRefreshingHistory = false
-                if let sid = history.sessionId, !sid.isEmpty {
+                if let sid = history.sessionId, !sid.isEmpty, self.sessionId != sid {
                     self.sessionId = sid
                 }
-                self.messages = history.messages
+                if self.messages != history.messages {
+                    self.messages = history.messages
+                }
+                if !self.hasLoadedInitialHistory {
+                    self.hasLoadedInitialHistory = true
+                }
 
                 // Clear optimistic user bubble once the transcript on disk includes it (or after 20s grace).
                 if let pending = self.pendingUserPrompt, !self.isSending {
