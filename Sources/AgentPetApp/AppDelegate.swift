@@ -9,6 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hookServer: LocalHookServer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installMainMenu()
+
         let args = Set(CommandLine.arguments)
         if args.contains("--demo") {
             monitor.demoModeEnabled = true
@@ -42,5 +44,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         monitor.stop()
         hookServer?.stop()
+    }
+
+    /// Registers a standard hidden macOS mainMenu with an Edit menu so keyboard shortcuts
+    /// (`⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`, `⇧⌘Z`) route properly to TextFields, selectable Text, and NSAlert inputs
+    /// even when running as an `.accessory` SwiftPM binary without a storyboard/nib.
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(
+            withTitle: "Quit AgentPet",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+}
+
+extension NSPanel {
+    /// Handles standard macOS text editing shortcuts (`⌘C/⌘V/⌘X/⌘A/⌘Z/⇧⌘Z`) directly on floating
+    /// `.nonactivatingPanel` windows — including when Caps Lock or Chinese IME (Zhuyin/Pinyin) is active.
+    func performStandardEditKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown else { return false }
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        guard let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
+
+        if flags == .command {
+            switch key {
+            case "c":
+                return dispatchStandardEditAction(#selector(NSText.copy(_:)))
+            case "v":
+                return dispatchStandardEditAction(#selector(NSText.paste(_:)))
+            case "x":
+                return dispatchStandardEditAction(#selector(NSText.cut(_:)))
+            case "a":
+                return dispatchStandardEditAction(#selector(NSText.selectAll(_:)))
+            case "z":
+                return dispatchStandardEditAction(Selector(("undo:")))
+            default:
+                return false
+            }
+        } else if flags == [.command, .shift], key == "z" {
+            return dispatchStandardEditAction(Selector(("redo:")))
+        }
+        return false
+    }
+
+    private func dispatchStandardEditAction(_ action: Selector) -> Bool {
+        if NSApp.sendAction(action, to: nil, from: self) {
+            return true
+        }
+        return firstResponder?.tryToPerform(action, with: self) ?? false
     }
 }

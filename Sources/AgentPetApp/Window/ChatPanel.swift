@@ -32,6 +32,19 @@ final class ChatPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
     }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if performStandardEditKeyEquivalent(with: event) {
+            return true
+        }
+        if event.type == .keyDown,
+           event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "w" {
+            onEscape?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 /// Manages opening, switching, live-updating, and positioning the floating mini chat drawer.
