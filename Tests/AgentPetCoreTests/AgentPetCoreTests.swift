@@ -202,11 +202,14 @@ final class AgentPetCoreTests: XCTestCase {
     }
 
     func testAnimeCharacterCatalogAndModes() {
-        XCTAssertEqual(AnimeCharacter.allCases.count, 12)
+        XCTAssertEqual(AnimeCharacter.allCases.count, 15)
+        XCTAssertEqual(AnimeCharacter.chiikawa.displayName, "吉伊卡哇")
+        XCTAssertEqual(AnimeCharacter.hachiware.displayName, "小八貓")
+        XCTAssertEqual(AnimeCharacter.usagi.displayName, "烏薩奇")
 
-        // Ensure `.animeOnly` covers all 12 unique anime characters without duplicates.
+        // Ensure `.animeOnly` covers all 15 unique anime characters without duplicates.
         var seenAnime: Set<PetAvatar> = []
-        for _ in 0..<12 {
+        for _ in 0..<15 {
             let picked = PetAvatar.random(mode: .animeOnly, avoiding: seenAnime)
             if case .anime = picked {
                 XCTAssertFalse(seenAnime.contains(picked))
@@ -215,7 +218,7 @@ final class AgentPetCoreTests: XCTestCase {
                 XCTFail("Expected anime avatar in .animeOnly mode")
             }
         }
-        XCTAssertEqual(seenAnime.count, 12)
+        XCTAssertEqual(seenAnime.count, 15)
 
         // Ensure `.minecraftOnly` always returns Minecraft avatars.
         let mcPick = PetAvatar.random(mode: .minecraftOnly)
@@ -812,5 +815,34 @@ final class AgentPetCoreTests: XCTestCase {
         )
         XCTAssertEqual(idleCodexPane.kind, .idlePrompt)
         XCTAssertFalse(idleCodexPane.isBusy)
+    }
+
+    func testSmartApprovalKeystrokesForFolderTrust() {
+        // 1. Claude Code v2.1.330+ defaults cursor to `No, exit` -> must send Down + C-m!
+        let newClaudeTrust = """
+        Accessing workspace: /Users/demo/new-repo
+        Quick safety check: Is this a project you created or one you trust?
+        ❯ 1. No, exit
+          2. Yes, I trust this folder
+        """
+        XCTAssertTrue(TerminalInputInjector.parsePaneActivity(paneTail: newClaudeTrust).isWaitingApproval)
+        XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: newClaudeTrust), ["Down", "C-m"])
+
+        // 2. Cursor sitting on option 2 (`No, exit`) below option 1 (`Yes, I trust this folder`) -> Up + C-m!
+        let reversedTrust = """
+        Do you trust the files in this folder?
+          1. Yes, I trust this folder
+        ❯ 2. No, exit
+        """
+        XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: reversedTrust), ["Up", "C-m"])
+
+        // 3. Legacy Claude Code / tool permission where `Yes` is already focused -> C-m only!
+        let yesAlreadySelected = """
+        Do you want to proceed?
+        ❯ 1. Yes, allow once
+          2. Yes, allow for this session
+          3. No, exit
+        """
+        XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: yesAlreadySelected), ["C-m"])
     }
 }

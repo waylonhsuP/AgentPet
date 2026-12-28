@@ -436,6 +436,160 @@ enum AnimePixelRenderer {
             h(3, -3, 2, 5, color: bladeMetal)
             h(3, 1, 2, 1, color: Color(red: 0.30, green: 0.34, blue: 0.40))
             return orange
+
+        case .chiikawa:
+            // Chiikawa (吉伊卡哇): chubby snow-white critter, tiny rounded ears, rosy cheeks & pink bear pochette!
+            let fur = Color(red: 0.99, green: 0.99, blue: 0.98)
+            let furShade = Color(red: 0.90, green: 0.88, blue: 0.86)
+            let pinkCheek = Color(red: 0.99, green: 0.68, blue: 0.75)
+            let pochette = Color(red: 0.96, green: 0.56, blue: 0.68)
+            drawCollar(primary: fur, secondary: pochette, neck: fur)
+            // Signature diagonal pink pochette bag detail on collar
+            canvas.px(9, shirtY, 2, 2, color: pochette)
+
+            // Cute tiny rounded white ears on top corners with crisp dark outline cap
+            h(0, -3, 2, 1, color: outline)
+            h(-1, -2, 3, 2, color: outline)
+            h(0, -2, 2, 2, color: fur)
+            h(6, -3, 2, 1, color: outline)
+            h(6, -2, 3, 2, color: outline)
+            h(6, -2, 2, 2, color: fur)
+
+            // Round chubby white head
+            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
+            h(0, 0, 8, 8, color: fur)
+            h(0, 7, 8, 1, color: furShade)
+            // Connect ears cleanly into head
+            h(0, -1, 2, 1, color: fur)
+            h(6, -1, 2, 1, color: fur)
+
+            // Tiny soft eyebrows
+            h(1, 2, 1, 1, color: Color(red: 0.52, green: 0.46, blue: 0.45))
+            h(6, 2, 1, 1, color: Color(red: 0.52, green: 0.46, blue: 0.45))
+
+            // Big glossy round eyes (closed when idle)
+            if state == .idle {
+                h(1, 4, 2, 1, color: outline)
+                h(5, 4, 2, 1, color: outline)
+            } else {
+                h(1, 3, 2, 2, color: outline)
+                h(5, 3, 2, 2, color: outline)
+                h(1, 3, 1, 1, color: .white)
+                h(5, 3, 1, 1, color: .white)
+            }
+
+            // Soft sakura pink cheeks + tiny `w` smile
+            h(0, 5, 2, 1, color: pinkCheek)
+            h(6, 5, 2, 1, color: pinkCheek)
+            h(3, 5, 2, 1, color: outline)
+            if state == .working && tick % 2 == 0 {
+                // Excited tiny open mouth while working!
+                h(3, 6, 2, 1, color: Color(red: 0.96, green: 0.52, blue: 0.58))
+            }
+            return fur
+
+        case .hachiware:
+            // Hachiware (小八貓): snow-white cat with iconic sky-blue `八` parted bangs & blue cat ears!
+            let fur = Color(red: 0.99, green: 0.99, blue: 1.0)
+            let furShade = Color(red: 0.87, green: 0.91, blue: 0.96)
+            let skyBlue = Color(red: 0.43, green: 0.72, blue: 0.95)
+            let deepBlue = Color(red: 0.28, green: 0.54, blue: 0.82)
+            let pinkCheek = Color(red: 0.99, green: 0.68, blue: 0.75)
+            drawCollar(primary: fur, secondary: skyBlue, neck: fur)
+
+            // Pointy sky-blue cat ears
+            h(0, -3, 2, 2, color: outline)
+            h(0, -2, 2, 2, color: skyBlue)
+            h(0, -2, 1, 1, color: deepBlue)
+            h(6, -3, 2, 2, color: outline)
+            h(6, -2, 2, 2, color: skyBlue)
+            h(7, -2, 1, 1, color: deepBlue)
+
+            // Head base
+            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
+            h(0, 0, 8, 8, color: fur)
+            h(0, 7, 8, 1, color: furShade)
+
+            // Iconic sky-blue `八` parted forehead bangs (leaving crisp white V in center!)
+            h(0, 0, 3, 2, color: skyBlue)
+            h(0, 2, 2, 1, color: skyBlue)
+            h(5, 0, 3, 2, color: skyBlue)
+            h(6, 2, 2, 1, color: skyBlue)
+            h(0, 0, 1, 2, color: deepBlue)
+            h(7, 0, 1, 2, color: deepBlue)
+
+            // Expressive shiny cat eyes
+            if state == .idle {
+                h(1, 4, 2, 1, color: outline)
+                h(5, 4, 2, 1, color: outline)
+            } else {
+                h(1, 3, 2, 2, color: outline)
+                h(5, 3, 2, 2, color: outline)
+                h(1, 3, 1, 1, color: .white)
+                h(5, 3, 1, 1, color: .white)
+            }
+
+            // Rosy cheeks + cheerful `:3` cat mouth
+            h(0, 5, 1, 1, color: pinkCheek)
+            h(7, 5, 1, 1, color: pinkCheek)
+            h(3, 5, 2, 1, color: outline)
+            h(3, 6, 2, 1, color: Color(red: 0.96, green: 0.56, blue: 0.62))
+            return fur
+
+        case .usagi:
+            // Usagi (烏薩奇): creamy-yellow chaotic bunny with tall upright pink-lined ears & Yaha! grin!
+            let cream = Color(red: 1.0, green: 0.93, blue: 0.66)
+            let creamHi = Color(red: 1.0, green: 0.97, blue: 0.82)
+            let creamShade = Color(red: 0.92, green: 0.80, blue: 0.46)
+            let earPink = Color(red: 0.98, green: 0.67, blue: 0.72)
+            let peachCheek = Color(red: 0.99, green: 0.64, blue: 0.62)
+            drawCollar(primary: cream, secondary: creamShade, neck: cream)
+
+            // Iconic tall upright bunny ears with pastel pink inner ears and crisp outline cap!
+            h(1, -4, 2, 1, color: outline)
+            h(0, -3, 3, 3, color: outline)
+            h(1, -3, 2, 3, color: cream)
+            h(1, -2, 1, 2, color: earPink)
+            h(5, -4, 2, 1, color: outline)
+            h(5, -3, 3, 3, color: outline)
+            h(5, -3, 2, 3, color: cream)
+            h(6, -2, 1, 2, color: earPink)
+
+            // Chubby cream-yellow bunny head
+            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
+            h(0, 0, 8, 8, color: cream)
+            h(1, 0, 6, 2, color: creamHi)
+            h(0, 7, 8, 1, color: creamShade)
+            // Seamless ear base into head
+            h(1, -1, 2, 1, color: cream)
+            h(5, -1, 2, 1, color: cream)
+
+            // Mischievous tiny eyebrows
+            h(1, 2, 2, 1, color: Color(red: 0.58, green: 0.42, blue: 0.24))
+            h(5, 2, 2, 1, color: Color(red: 0.58, green: 0.42, blue: 0.24))
+
+            // High-energy shiny eyes (closed when idle)
+            if state == .idle {
+                h(1, 4, 2, 1, color: outline)
+                h(5, 4, 2, 1, color: outline)
+            } else {
+                h(1, 3, 2, 2, color: outline)
+                h(5, 3, 2, 2, color: outline)
+                h(1, 3, 1, 1, color: .white)
+                h(5, 3, 1, 1, color: .white)
+            }
+
+            // Bright peachy cheeks + energetic Usagi grin (`呀哈!` open mouth when working!)
+            h(0, 5, 2, 1, color: peachCheek)
+            h(6, 5, 2, 1, color: peachCheek)
+            if state == .working {
+                h(2, 5, 4, 1, color: outline)
+                h(3, 6, 2, 1, color: Color(red: 0.96, green: 0.42, blue: 0.48))
+            } else {
+                h(3, 5, 2, 1, color: outline)
+                h(3, 6, 2, 1, color: Color(red: 0.92, green: 0.52, blue: 0.54))
+            }
+            return cream
         }
     }
 

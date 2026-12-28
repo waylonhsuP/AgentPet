@@ -234,10 +234,14 @@ public enum TerminalInputInjector {
         let recentLines = Array(nonEmptyLines.suffix(10))
         let recentJoinedLower = recentLines.joined(separator: "\n").lowercased()
 
-        // 1. Detect explicit blocking confirmation / trust prompts first.
+        // 1. Detect explicit blocking confirmation / trust prompts first (both legacy & v2.1.330+ Claude/Codex wordings).
         if recentJoinedLower.contains("do you trust the files in this folder")
-            || recentJoinedLower.contains("trust this folder") {
-            return LivePaneActivity(kind: .waitingApproval(detail: "等待信任資料夾確認（點下方「✓ 同意」）"), capturedAt: now)
+            || recentJoinedLower.contains("trust this folder")
+            || recentJoinedLower.contains("quick safety check")
+            || recentJoinedLower.contains("is this a project you created or one you trust")
+            || recentJoinedLower.contains("yes, i trust this folder")
+            || recentJoinedLower.contains("trust the contents of this directory") {
+            return LivePaneActivity(kind: .waitingApproval(detail: "等待信任資料夾確認（點下方「✓ 同意」將自動選擇信任）"), capturedAt: now)
         }
         if recentJoinedLower.contains("do you want to proceed")
             || recentJoinedLower.contains("yes, allow once")
@@ -511,6 +515,90 @@ public enum TerminalInputInjector {
         runTmuxOutput(tmuxURL, args: ["capture-pane", "-t", paneId, "-p", "-S", "-\(lines)"])
     }
 
+    /// Pure keystroke planner for interactive approval / folder-trust prompts (unit-testable).
+    /// Inspects the captured tmux pane to ensure we NEVER press Enter while the cursor sits on
+    /// `No, exit` (Claude Code v2.1.330+ default on untrusted folders!). Moves Up/Down onto
+    /// the `Yes` / `trust` / `proceed` / `allow` option before pressing `C-m`.
+    public static func planApprovalKeystrokes(paneTail: String) -> [String] {
+        struct MenuOption {
+            let isSelected: Bool
+            let isPositive: Bool
+            let isNegative: Bool
+        }
+
+        let lines = paneTail
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        let cursorGlyphs: [Character] = ["❯", "›", "▸", ">"]
+        var options: [MenuOption] = []
+
+        for line in lines.suffix(14) {
+            var working = line
+            var isSelected = false
+            if let first = working.first, cursorGlyphs.contains(first) {
+                isSelected = true
+                working = String(working.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+
+            // Detect numbered options like `1. Yes, I trust this folder` or `2. No, exit`,
+            // or non-numbered cursor-selected options containing Yes/No/Trust/Exit.
+            var hasNumberPrefix = false
+            if let first = working.first, first.isNumber {
+                let rest = working.dropFirst()
+                if rest.first == "." || rest.first == ")" {
+                    hasNumberPrefix = true
+                    working = String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)
+                }
+            }
+
+            let lower = working.lowercased()
+            let looksLikeNegative = lower.hasPrefix("no")
+                || lower.contains("no, exit")
+                || lower.contains("no, quit")
+                || lower.contains("don't trust")
+                || lower.contains("do not trust")
+                || lower.contains("deny")
+                || lower.contains("cancel")
+                || lower.contains("reject")
+
+            let looksLikePositive = !looksLikeNegative && (
+                lower.hasPrefix("yes")
+                    || lower.contains("i trust")
+                    || lower.contains("proceed")
+                    || lower.contains("allow")
+                    || lower.contains("continue")
+                    || lower.contains("approve")
+            )
+
+            if hasNumberPrefix || (isSelected && (looksLikePositive || looksLikeNegative)) {
+                options.append(MenuOption(isSelected: isSelected, isPositive: looksLikePositive, isNegative: looksLikeNegative))
+            }
+        }
+
+        if let selectedIdx = options.firstIndex(where: \.isSelected) {
+            if options[selectedIdx].isPositive {
+                return ["C-m"]
+            }
+            if let positiveIdx = options.firstIndex(where: \.isPositive) {
+                let delta = positiveIdx - selectedIdx
+                if delta > 0 {
+                    return Array(repeating: "Down", count: delta) + ["C-m"]
+                } else if delta < 0 {
+                    return Array(repeating: "Up", count: -delta) + ["C-m"]
+                }
+                return ["C-m"]
+            }
+            if options[selectedIdx].isNegative && options.count >= 2 {
+                // Move off the negative default onto the alternate choice.
+                return (selectedIdx == 0 ? ["Down", "C-m"] : ["Up", "C-m"])
+            }
+        }
+
+        return ["C-m"]
+    }
+
     private static func sendTextToTmux(paneId: String, text: String) -> String? {
         guard let tmuxURL = resolveTmuxURL() else {
             return "找不到 tmux 指令"
@@ -518,6 +606,12 @@ public enum TerminalInputInjector {
 
         guard isTmuxPaneAlive(tmuxURL: tmuxURL, paneId: paneId) else {
             return "目標終端機進程已結束，訊息未送出"
+        }
+
+        // Prevent blasting chat text into an untrusted folder safety check (where Enter would pick `No, exit`).
+        if let preTail = captureTmuxPaneTail(tmuxURL: tmuxURL, paneId: paneId, lines: 14),
+           parsePaneActivity(paneTail: preTail).isWaitingApproval {
+            return "終端正等待「信任資料夾／權限確認」，請先點「✓ 同意」再送出訊息"
         }
 
         // Collapse CRLF/LF into spaces so single-turn submissions never split prematurely.
@@ -576,7 +670,17 @@ public enum TerminalInputInjector {
 
         switch key {
         case .confirmEnter:
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+            let tail = captureTmuxPaneTail(tmuxURL: tmuxURL, paneId: paneId, lines: 14) ?? ""
+            let keys = planApprovalKeystrokes(paneTail: tail)
+            for (idx, tmuxKey) in keys.enumerated() {
+                if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, tmuxKey]) {
+                    return err
+                }
+                if idx + 1 < keys.count {
+                    Thread.sleep(forTimeInterval: 0.14)
+                }
+            }
+            return nil
         case .yes:
             if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "y"]) {
                 return err

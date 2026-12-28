@@ -12,7 +12,7 @@
   - **OpenAI Codex CLI (`codex`)**：讀取 `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` 尾端事件與檔案 `mtime`。
   - **Antigravity CLI (`agy`)**：讀取 `~/.gemini/antigravity-cli/brain/` 下最新的 transcript log 與檔案 `mtime`。
 - **預留即時 Hook 介面**：內建本機 Unix Domain Socket（`/tmp/agentpet.sock`）與 `127.0.0.1:17890` HTTP API。
-- **Minecraft 風格隨機人臉（10×5 = 50 種）＋ 12 位經典動漫角色**：以經典 8×8 pixel 頭像繪製 50 種 Minecraft 隨機臉孔與 **12 位動漫角色**（五條悟、魯夫、炭治郎、禰豆子、鳴人、初音未來、芙莉蓮、安妮亞、孫悟空、皮卡丘、喬巴、波奇塔 — 悟空在 `working` 時還會變身超級賽亞人、五條悟會閃耀六眼！）。可從 Menu Bar「角色風格」切換混合 / 純動漫 / 純 Minecraft，也可對角色按右鍵直接「指定動漫角色」或關閉該進程。
+- **Minecraft 風格隨機人臉（10×5 = 50 種）＋ 15 位經典動漫角色**：以經典 8×8 pixel 頭像繪製 50 種 Minecraft 隨機臉孔與 **15 位動漫角色**（五條悟、魯夫、炭治郎、禰豆子、鳴人、初音未來、芙莉蓮、安妮亞、孫悟空、皮卡丘、喬巴、波奇塔、**吉伊卡哇、小八貓、烏薩奇** — 悟空在 `working` 時還會變身超級賽亞人、五條悟會閃耀六眼！）。可從 Menu Bar「角色風格」切換混合 / 純動漫 / 純 Minecraft，也可對角色按右鍵直接「指定動漫角色」或關閉該進程。
 - **浮動迷你對話視窗（即時同步原視窗＋快捷確認鍵＋即時切換 Model＋`--resume` 備援）**：左鍵點擊任一角色臉孔即可開啟浮動迷你對話框，即時顯示該 Agent 最近對話、工具呼叫紀錄與目前偵測到的 Model：
   - 自動優先偵測 **`tmux`**（含背景無終端啟動與各終端機內嵌 `tmux`）→ **iTerm2** → **Apple Terminal**，直接將輸入、`/model` 模型切換與快捷確認鍵（`✓ 同意 (Enter)` / `y` / `n` / `Esc 中斷`）送進原本進程，原本畫面**即時同步更新**、零閃切。
   - 若未跑在支援的終端通道內，則自動退回背景 CLI 續聊（`claude --resume --model ...` / `codex exec -m ... resume ...` / `agy --resume --model ...`，並隱藏背景分身小人，讓原本角色直接顯示打字動畫）；視窗右上角附「跳轉」與通用 IDE 按鈕，按 `Esc` 收合。

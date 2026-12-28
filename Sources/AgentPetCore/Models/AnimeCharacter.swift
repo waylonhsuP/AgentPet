@@ -1,6 +1,6 @@
 import Foundation
 
-/// 12 iconic anime characters rendered in crisp Minecraft 8×8 pixel-head style.
+/// 15 iconic anime characters rendered in crisp Minecraft 8×8 pixel-head style.
 public enum AnimeCharacter: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
     case gojo
     case luffy
@@ -14,6 +14,9 @@ public enum AnimeCharacter: String, CaseIterable, Codable, Equatable, Hashable, 
     case pikachu
     case chopper
     case pochita
+    case chiikawa
+    case hachiware
+    case usagi
 
     public var displayName: String {
         switch self {
@@ -29,6 +32,9 @@ public enum AnimeCharacter: String, CaseIterable, Codable, Equatable, Hashable, 
         case .pikachu: return "皮卡丘"
         case .chopper: return "喬巴"
         case .pochita: return "波奇塔"
+        case .chiikawa: return "吉伊卡哇"
+        case .hachiware: return "小八貓"
+        case .usagi: return "烏薩奇"
         }
     }
 
@@ -46,6 +52,9 @@ public enum AnimeCharacter: String, CaseIterable, Codable, Equatable, Hashable, 
         case .pikachu: return "寶可夢"
         case .chopper: return "海賊王"
         case .pochita: return "鏈鋸人"
+        case .chiikawa: return "吉伊卡哇"
+        case .hachiware: return "吉伊卡哇"
+        case .usagi: return "吉伊卡哇"
         }
     }
 
@@ -63,13 +72,13 @@ public enum AvatarStyleMode: String, CaseIterable, Codable, Equatable, Hashable,
     public var displayName: String {
         switch self {
         case .mixed: return "全部混合（動漫 + Minecraft）"
-        case .animeOnly: return "只顯示動漫角色（12 位）"
+        case .animeOnly: return "只顯示動漫角色（15 位）"
         case .minecraftOnly: return "只顯示 Minecraft 隨機（10×5）"
         }
     }
 }
 
-/// Unified avatar type supporting both the 50 randomized Minecraft faces and 12 iconic anime characters.
+/// Unified avatar type supporting both the 50 randomized Minecraft faces and 15 iconic anime characters.
 public enum PetAvatar: Equatable, Hashable, Sendable, Codable {
     case minecraft(MinecraftAvatar)
     case anime(AnimeCharacter)
