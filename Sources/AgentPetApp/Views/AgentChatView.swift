@@ -2,8 +2,9 @@ import AppKit
 import SwiftUI
 import AgentPetCore
 
-/// Floating mini conversation drawer showing live read-only transcript messages
-/// and allowing headless `--resume` follow-up prompts without switching windows.
+/// Floating mini conversation drawer showing live read-only transcript messages,
+/// direct `tmux` / `iTerm2` / `Terminal` injection (with quick approval keys),
+/// and automatic headless `--resume` fallback.
 struct AgentChatView: View {
     @ObservedObject var store: AgentChatSessionStore
     let onFocusHost: (AgentInstance) -> Void
@@ -28,6 +29,9 @@ struct AgentChatView: View {
             messageList
             if let error = store.errorMessage {
                 errorBanner(error)
+            }
+            if store.deliveryChannel.supportsQuickKeys {
+                quickKeyBar
             }
             Divider().background(Color.white.opacity(0.12))
             composerBar
@@ -146,13 +150,17 @@ struct AgentChatView: View {
                             Text("尚無對話紀錄")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(.white.opacity(0.60))
-                            Text("可直接於下方輸入訊息，透過 `--resume` 開始續聊。")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(.white.opacity(0.42))
-                                .multilineTextAlignment(.center)
+                            Text(
+                                store.deliveryChannel.isLiveOriginalProcess
+                                    ? "輸入訊息將直接送進原本的終端機並即時同步。"
+                                    : "可直接於下方輸入訊息，透過 `--resume` 開始續聊。"
+                            )
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.42))
+                            .multilineTextAlignment(.center)
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 52)
+                        .padding(.vertical, 44)
                     } else {
                         ForEach(store.messages) { msg in
                             ChatBubbleRow(message: msg, accent: store.agent.theme.bodyPrimary.swiftUIColor)
@@ -188,6 +196,11 @@ struct AgentChatView: View {
                     proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
                 }
             }
+            .onChange(of: store.pendingUserPrompt) { _ in
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                }
+            }
             .onChange(of: store.streamingReply) { _ in
                 proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
             }
@@ -203,6 +216,45 @@ struct AgentChatView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Quick Interactive Key Controls (tmux / iTerm2 / Terminal)
+
+    private var quickKeyBar: some View {
+        let highlightConfirm = (store.agent.state == .waiting)
+        return HStack(spacing: 6) {
+            quickKeyButton(.confirmEnter, tint: highlightConfirm ? Color(red: 0.24, green: 0.84, blue: 0.50) : nil)
+            quickKeyButton(.yes, tint: nil)
+            quickKeyButton(.no, tint: nil)
+            Spacer(minLength: 4)
+            quickKeyButton(.escape, tint: Color(red: 1.0, green: 0.48, blue: 0.42))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(
+            highlightConfirm
+                ? Color(red: 1.0, green: 0.78, blue: 0.22).opacity(0.08)
+                : Color.white.opacity(0.025)
+        )
+    }
+
+    private func quickKeyButton(_ key: QuickTerminalKey, tint: Color?) -> some View {
+        Button(action: { store.sendQuickKey(key) }) {
+            Text(key.label)
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .foregroundColor(tint ?? Color.white.opacity(0.84))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule()
+                        .fill((tint ?? Color.white).opacity(tint == nil ? 0.09 : 0.16))
+                        .overlay(
+                            Capsule()
+                                .strokeBorder((tint ?? Color.white).opacity(tint == nil ? 0.14 : 0.42), lineWidth: 0.8)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -226,30 +278,36 @@ struct AgentChatView: View {
     private var composerBar: some View {
         VStack(spacing: 5) {
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("輸入訊息（Enter 送出 --resume）...", text: $draftText, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundColor(.white)
-                    .lineLimit(1...4)
-                    .focused($isInputFocused)
-                    .onSubmit {
-                        submitDraft()
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(Color.white.opacity(0.08))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .strokeBorder(
-                                        isInputFocused
-                                            ? store.agent.theme.accentColor.swiftUIColor.opacity(0.75)
-                                            : Color.white.opacity(0.14),
-                                        lineWidth: 1
-                                    )
-                            )
-                    )
+                TextField(
+                    store.deliveryChannel.isLiveOriginalProcess
+                        ? "輸入訊息（Enter 直接送進原視窗）..."
+                        : "輸入訊息（Enter 透過 --resume 送出）...",
+                    text: $draftText,
+                    axis: .vertical
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundColor(.white)
+                .lineLimit(1...4)
+                .focused($isInputFocused)
+                .onSubmit {
+                    submitDraft()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.white.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(
+                                    isInputFocused
+                                        ? store.agent.theme.accentColor.swiftUIColor.opacity(0.75)
+                                        : Color.white.opacity(0.14),
+                                    lineWidth: 1
+                                )
+                        )
+                )
 
                 if store.isSending {
                     Button(action: { store.cancelSending() }) {
@@ -271,25 +329,41 @@ struct AgentChatView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .help("透過 --resume 送出")
+                    .help("送出訊息")
                 }
             }
 
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 8.5))
-                if let sid = store.sessionId, !sid.isEmpty {
-                    let shortSid = sid.count > 12 ? String(sid.prefix(12)) + "…" : sid
-                    Text("--resume \(shortSid)")
+            HStack(spacing: 5) {
+                if store.deliveryChannel.isLiveOriginalProcess {
+                    Circle()
+                        .fill(Color(red: 0.28, green: 0.88, blue: 0.54))
+                        .frame(width: 5.5, height: 5.5)
+                    Text(store.deliveryChannel.badgeLabel)
+                        .foregroundColor(Color(red: 0.56, green: 0.94, blue: 0.72))
                 } else {
-                    Text("--continue（尚未偵測到 session ID）")
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 8.5))
+                    if let sid = store.sessionId, !sid.isEmpty {
+                        let shortSid = sid.count > 10 ? String(sid.prefix(10)) + "…" : sid
+                        Text("--resume \(shortSid)")
+                    } else {
+                        Text("--continue")
+                    }
                 }
-                Spacer()
-                Text(store.agent.statusDetail)
-                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if let feedback = store.quickActionFeedback {
+                    Text(feedback)
+                        .foregroundColor(store.agent.theme.accentColor.swiftUIColor)
+                        .lineLimit(1)
+                } else {
+                    Text(store.agent.statusDetail)
+                        .lineLimit(1)
+                }
             }
             .font(.system(size: 9.5, design: .monospaced))
-            .foregroundColor(.white.opacity(0.45))
+            .foregroundColor(.white.opacity(0.48))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)

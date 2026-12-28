@@ -45,6 +45,7 @@ final class ChatPanelController {
     private(set) var activeAgentId: String?
 
     var onTurnActivity: (() -> Void)?
+    var onResumeBusyChanged: ((Int32, Bool) -> Void)?
 
     init() {
         self.panel = ChatPanel(size: panelSize)
@@ -77,6 +78,9 @@ final class ChatPanelController {
         let newStore = AgentChatSessionStore(agent: agent)
         newStore.onTurnActivity = { [weak self] in
             self?.onTurnActivity?()
+        }
+        newStore.onResumeBusyChanged = { [weak self] pid, isBusy in
+            self?.onResumeBusyChanged?(pid, isBusy)
         }
         self.store = newStore
         self.activeAgentId = agent.id

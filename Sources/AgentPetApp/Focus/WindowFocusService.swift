@@ -39,8 +39,20 @@ enum WindowFocusService {
         if !agent.isDemo {
             let table = ProcessTreeResolver.captureTable()
             let guiPids = Set(appByPid.keys)
+            let channel = TerminalInputInjector.detectChannel(for: agent.pid)
+            let tmuxSession: String?
+            if case .tmux(_, let sessionName) = channel {
+                tmuxSession = sessionName
+            } else {
+                tmuxSession = nil
+            }
 
-            if let hostPid = ProcessTreeResolver.findHostAppPid(for: agent.pid, guiAppPids: guiPids, in: table),
+            if let hostPid = ProcessTreeResolver.findHostAppPid(
+                for: agent.pid,
+                guiAppPids: guiPids,
+                in: table,
+                preferredTmuxSession: tmuxSession
+            ),
                let hostApp = appByPid[hostPid] {
                 focusApplication(hostApp, matching: agent)
                 return

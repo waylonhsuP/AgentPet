@@ -61,6 +61,17 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         chatController.onTurnActivity = { [weak monitor] in
             monitor?.scanOnce()
         }
+        chatController.onResumeBusyChanged = { [weak monitor] pid, isBusy in
+            if isBusy {
+                monitor?.applyHookEvent(
+                    HookEvent(pid: pid, state: .working, detail: "迷你視窗 --resume 回覆中", ttlSeconds: 180)
+                )
+            } else {
+                monitor?.applyHookEvent(
+                    HookEvent(pid: pid, state: .waiting, detail: "迷你視窗回覆完成", ttlSeconds: 6)
+                )
+            }
+        }
 
         let rootView = AgentDockView(
             monitor: monitor,

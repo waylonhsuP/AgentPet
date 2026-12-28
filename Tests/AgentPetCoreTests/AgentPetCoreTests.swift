@@ -257,4 +257,54 @@ final class AgentPetCoreTests: XCTestCase {
         )
         XCTAssertEqual(claudeFallback.arguments, ["--continue", "-p", "你好"])
     }
+
+    func testTmuxPaneMatchingAndHeadlessFilter() {
+        let panesRaw = """
+        ap-100-1\t%0\t800\t/dev/ttys004
+        ap-200-2\t%1\t900\t/dev/ttys007
+        """
+        let panes = TerminalInputInjector.parseTmuxPanes(output: panesRaw)
+        XCTAssertEqual(panes.count, 2)
+        XCTAssertEqual(panes[0].sessionName, "ap-100-1")
+        XCTAssertEqual(panes[0].paneId, "%0")
+
+        let psRaw = """
+          PID  PPID COMM                                        ARGS
+          500     1 /Applications/Zed.app/Contents/MacOS/zed    /Applications/Zed.app/Contents/MacOS/zed
+          510   500 /bin/zsh                                    -zsh
+          520   510 tmux                                        tmux attach -t ap-200-2
+          600     1 /Applications/Ghostty.app/Contents/MacOS/ghostty ghostty
+          610   600 /bin/zsh                                    -zsh
+          620   610 tmux                                        tmux attach -t ap-100-1
+          700     1 tmux                                        tmux new-session
+          800   700 claude                                      claude
+          900   700 /bin/zsh                                    -zsh
+          910   900 claude                                      claude --resume abc
+        """
+        let table = ProcessTreeResolver.parse(output: psRaw)
+
+        // Direct PID match (PID 800 == pane_pid 800)
+        let p1 = TerminalInputInjector.matchTmuxPane(for: 800, agentTty: nil, panes: panes, table: table)
+        XCTAssertEqual(p1?.paneId, "%0")
+
+        // Ancestor match (PID 910 -> zsh 900 == pane_pid 900)
+        let p2 = TerminalInputInjector.matchTmuxPane(for: 910, agentTty: nil, panes: panes, table: table)
+        XCTAssertEqual(p2?.paneId, "%1")
+
+        // Multi-session host lookup resolves PID 910 -> ap-200-2 -> Zed (PID 500) rather than Ghostty (PID 600)
+        let host = ProcessTreeResolver.findHostAppPid(
+            for: 910,
+            guiAppPids: [500, 600],
+            in: table,
+            preferredTmuxSession: "ap-200-2"
+        )
+        XCTAssertEqual(host, 500)
+
+        // Headless `-p` / `--print` invocations must be ignored so `--resume -p` never creates duplicate buddies
+        let registry = AgentRegistry()
+        let headlessClaude = ProcessEntry(pid: 999, comm: "claude", args: "claude --resume sess-1 -p hello")
+        let headlessAgy = ProcessEntry(pid: 1000, comm: "agy", args: "agy --resume sess-2 -p hi")
+        XCTAssertNil(registry.match(process: headlessClaude))
+        XCTAssertNil(registry.match(process: headlessAgy))
+    }
 }

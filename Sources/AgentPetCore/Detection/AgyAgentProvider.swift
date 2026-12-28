@@ -45,11 +45,16 @@ public struct AgyAgentProvider: AgentProvider {
             return false
         }
 
+        let tokens = process.argTokens
+        // Ignore headless one-shot `-p` / `--print` runs (including AgentPet's own `--resume -p` calls).
+        if tokens.contains("-p") || tokens.contains("--print") {
+            return false
+        }
+
         if commBase == "agy" || commBase == "antigravity-cli" {
             return true
         }
 
-        let tokens = process.argTokens
         guard let firstToken = tokens.first else { return false }
         let firstBase = URL(fileURLWithPath: firstToken).lastPathComponent.lowercased()
 

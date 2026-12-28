@@ -109,19 +109,26 @@ private final class LockedDataBuffer: @unchecked Sendable {
 }
 
 /// Observable store powering the floating mini chat drawer for a selected agent.
+/// Automatically prefers live injection (`tmux` -> `iTerm2` -> `Terminal.app`) so the original
+/// terminal/Zed UI stays in sync, falling back seamlessly to headless CLI `--resume`.
 @MainActor
 public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var agent: AgentInstance
     @Published public private(set) var messages: [ChatMessage] = []
     @Published public private(set) var sessionId: String?
+    @Published public private(set) var deliveryChannel: ChatDeliveryChannel = .resumeFallback
     @Published public private(set) var isSending: Bool = false
     @Published public private(set) var pendingUserPrompt: String?
     @Published public private(set) var streamingReply: String = ""
     @Published public private(set) var errorMessage: String?
+    @Published public private(set) var quickActionFeedback: String?
 
     public var onTurnActivity: (() -> Void)?
+    public var onResumeBusyChanged: ((Int32, Bool) -> Void)?
 
     private var refreshTimer: Timer?
+    private var fastRefreshUntil: Date = .distantPast
+    private var pendingSentAt: Date = .distantPast
     private var isRefreshingHistory = false
     private var activeChildPid: Int32?
     private var demoMessages: [ChatMessage] = []
@@ -130,6 +137,9 @@ public final class AgentChatSessionStore: ObservableObject {
         self.agent = agent
         if agent.isDemo {
             self.demoMessages = ChatTranscriptReader.loadHistory(for: agent).messages
+            self.deliveryChannel = .tmux(paneId: "%demo", sessionName: "demo")
+        } else {
+            detectDeliveryChannel()
         }
         refreshHistory()
         startAutoRefresh()
@@ -145,11 +155,26 @@ public final class AgentChatSessionStore: ObservableObject {
         cancelSending()
     }
 
+    private func detectDeliveryChannel() {
+        let pid = agent.pid
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let detected = TerminalInputInjector.detectChannel(for: pid)
+            await MainActor.run { [weak self] in
+                self?.deliveryChannel = detected
+            }
+        }
+    }
+
     private func startAutoRefresh() {
         refreshTimer?.invalidate()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshHistory()
+                guard let self else { return }
+                let now = Date()
+                // Poll every 0.75s right after sending a live message, or every ~1.5s otherwise.
+                if now < self.fastRefreshUntil || Int(now.timeIntervalSinceReferenceDate * 2) % 2 == 0 {
+                    self.refreshHistory()
+                }
             }
         }
     }
@@ -175,6 +200,16 @@ public final class AgentChatSessionStore: ObservableObject {
                     self.sessionId = sid
                 }
                 self.messages = history.messages
+
+                // Clear optimistic user bubble once the transcript on disk includes it (or after 4s).
+                if let pending = self.pendingUserPrompt, !self.isSending {
+                    let appearedInLog = history.messages.suffix(4).contains {
+                        $0.role == .user && $0.text.contains(pending)
+                    }
+                    if appearedInLog || Date().timeIntervalSince(self.pendingSentAt) > 4.0 {
+                        self.pendingUserPrompt = nil
+                    }
+                }
             }
         }
     }
@@ -184,27 +219,95 @@ public final class AgentChatSessionStore: ObservableObject {
         if let pid = activeChildPid, pid > 1 {
             _ = Darwin.kill(pid, SIGTERM)
         }
+        if activeChildPid != nil {
+            onResumeBusyChanged?(agent.pid, false)
+        }
         activeChildPid = nil
         isSending = false
         pendingUserPrompt = nil
         streamingReply = ""
     }
 
-    /// Sends a user message using headless CLI `--resume` without switching window focus.
+    /// Sends a quick confirmation/interrupt key (`Enter`, `y`, `n`, `Esc`) directly to the live terminal.
+    public func sendQuickKey(_ key: QuickTerminalKey) {
+        errorMessage = nil
+        if agent.isDemo {
+            showQuickFeedback("已送出「\(key.label)」")
+            return
+        }
+
+        let channel = deliveryChannel
+        guard channel.supportsQuickKeys else {
+            errorMessage = "僅支援在 tmux / iTerm2 / Terminal 即時模式使用快捷鍵"
+            return
+        }
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let err = TerminalInputInjector.sendQuickKey(key, via: channel)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let err {
+                    self.errorMessage = err
+                } else {
+                    self.fastRefreshUntil = Date().addingTimeInterval(15)
+                    self.showQuickFeedback("已送出「\(key.label)」")
+                    self.refreshHistory()
+                    self.onTurnActivity?()
+                }
+            }
+        }
+    }
+
+    /// Sends a user message via live injection (`tmux` / `iTerm2` / `Terminal`) when available,
+    /// otherwise falls back to headless CLI `--resume`.
     public func sendMessage(_ rawPrompt: String) {
         let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !isSending else { return }
 
         errorMessage = nil
-        isSending = true
-        pendingUserPrompt = prompt
-        streamingReply = ""
 
         if agent.isDemo {
+            isSending = true
+            pendingUserPrompt = prompt
+            streamingReply = ""
             runDemoReply(for: prompt)
             return
         }
 
+        // Fast path: live injection directly into the original process (updates Zed / Terminal live!).
+        if deliveryChannel.isLiveOriginalProcess {
+            let channel = deliveryChannel
+            pendingUserPrompt = prompt
+            pendingSentAt = Date()
+            fastRefreshUntil = Date().addingTimeInterval(25)
+
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let err = TerminalInputInjector.sendText(prompt, via: channel)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if let err {
+                        self.pendingUserPrompt = nil
+                        self.errorMessage = err
+                    } else {
+                        self.showQuickFeedback("已送進原視窗")
+                        self.refreshHistory()
+                        self.onTurnActivity?()
+                    }
+                }
+            }
+            return
+        }
+
+        // Fallback path: headless `--resume` (hidden from dock via `-p` filter, marks original buddy working).
+        sendViaHeadlessResume(prompt: prompt)
+    }
+
+    private func sendViaHeadlessResume(prompt: String) {
+        isSending = true
+        pendingUserPrompt = prompt
+        streamingReply = ""
+
+        let targetAgentPid = agent.pid
         let providerId = agent.providerId
         let currentSessionId = sessionId
         let cwd = agent.cwd
@@ -214,12 +317,15 @@ public final class AgentChatSessionStore: ObservableObject {
             prompt: prompt
         )
 
+        onResumeBusyChanged?(targetAgentPid, true)
+
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let executableURL = AgentResumeCommandBuilder.resolveExecutableURL(named: spec.executableName) else {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isSending = false
                     self.pendingUserPrompt = nil
+                    self.onResumeBusyChanged?(targetAgentPid, false)
                     self.errorMessage = "找不到 `\(spec.executableName)` 指令，請確認已安裝於 PATH 中。"
                 }
                 return
@@ -283,6 +389,7 @@ public final class AgentChatSessionStore: ObservableObject {
                     self.activeChildPid = nil
                     self.isSending = false
                     self.pendingUserPrompt = nil
+                    self.onResumeBusyChanged?(targetAgentPid, false)
                     self.errorMessage = "無法啟動 `\(spec.executableName)`：\(error.localizedDescription)"
                 }
                 return
@@ -306,6 +413,7 @@ public final class AgentChatSessionStore: ObservableObject {
                 guard let self else { return }
                 self.activeChildPid = nil
                 self.isSending = false
+                self.onResumeBusyChanged?(targetAgentPid, false)
 
                 if exitCode != 0 && finalOut.isEmpty {
                     self.errorMessage = finalErr.isEmpty
@@ -314,7 +422,6 @@ public final class AgentChatSessionStore: ObservableObject {
                     self.pendingUserPrompt = nil
                     self.streamingReply = ""
                 } else {
-                    // Append locally right away in case transcript flush lags by a moment, then sync from disk.
                     if !finalOut.isEmpty {
                         self.messages.append(ChatMessage(role: .user, text: prompt, timestamp: Date()))
                         self.messages.append(ChatMessage(role: .assistant, text: finalOut, timestamp: Date()))
@@ -329,13 +436,23 @@ public final class AgentChatSessionStore: ObservableObject {
         }
     }
 
+    private func showQuickFeedback(_ text: String) {
+        quickActionFeedback = text
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if self?.quickActionFeedback == text {
+                self?.quickActionFeedback = nil
+            }
+        }
+    }
+
     private func runDemoReply(for prompt: String) {
         demoMessages.append(ChatMessage(role: .user, text: prompt, timestamp: Date()))
         messages = demoMessages
         pendingUserPrompt = nil
 
         Task { @MainActor [weak self] in
-            let demoText = "（Demo 模擬 `--resume` 回覆）收到：「\(prompt)」！在實際執行 `claude` 或 `agy` 時，這裡會即時串流顯示回應並同步寫回專案紀錄。"
+            let demoText = "（Demo 模擬）已透過 `tmux` 即時送進原視窗：「\(prompt)」！"
             self?.streamingReply = "思考中..."
             try? await Task.sleep(nanoseconds: 450_000_000)
             self?.streamingReply = demoText

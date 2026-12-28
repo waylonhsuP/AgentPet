@@ -107,7 +107,8 @@ public enum ProcessTreeResolver {
     public static func findHostAppPid(
         for agentPid: Int32,
         guiAppPids: Set<Int32>,
-        in table: [Int32: ProcessTreeNode]
+        in table: [Int32: ProcessTreeNode],
+        preferredTmuxSession: String? = nil
     ) -> Int32? {
         let directAncestors = ancestors(of: agentPid, in: table)
 
@@ -115,7 +116,7 @@ public enum ProcessTreeResolver {
             return directHost.pid
         }
 
-        // If running inside tmux/screen (server parent is launchd PID 1), find a tmux client
+        // If running inside tmux/screen (server parent is launchd PID 1), find the attached tmux client
         // whose ancestor is a running Terminal or Zed GUI application.
         let insideMultiplexer = directAncestors.contains { node in
             let base = node.commBasename
@@ -127,6 +128,16 @@ public enum ProcessTreeResolver {
                 let base = node.commBasename
                 return base == "tmux" || base == "screen"
             }
+
+            // Prefer the tmux client explicitly attached to this agent's session name (e.g. `tmux attach -t ap-...`).
+            if let session = preferredTmuxSession, !session.isEmpty {
+                for client in candidates where client.args.contains(session) {
+                    if let host = ancestors(of: client.pid, in: table).first(where: { guiAppPids.contains($0.pid) }) {
+                        return host.pid
+                    }
+                }
+            }
+
             for client in candidates {
                 if let host = ancestors(of: client.pid, in: table).first(where: { guiAppPids.contains($0.pid) }) {
                     return host.pid
