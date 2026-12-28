@@ -76,6 +76,45 @@ public enum QuickTerminalKey: String, CaseIterable, Sendable {
     }
 }
 
+/// Snapshot of live TUI activity parsed from a running `tmux` pane (`capture-pane`).
+/// Enables instant "replying / thinking / waiting approval" feedback in the mini chat drawer
+/// even before the CLI flushes new events to its on-disk JSONL log.
+public struct LivePaneActivity: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case unknown
+        case working(detail: String)
+        case waitingApproval(detail: String)
+        case idlePrompt
+    }
+
+    public let kind: Kind
+    public let capturedAt: Date
+
+    public init(kind: Kind, capturedAt: Date = Date()) {
+        self.kind = kind
+        self.capturedAt = capturedAt
+    }
+
+    public var isBusy: Bool {
+        if case .working = kind { return true }
+        return false
+    }
+
+    public var isWaitingApproval: Bool {
+        if case .waitingApproval = kind { return true }
+        return false
+    }
+
+    public var detailText: String? {
+        switch kind {
+        case .working(let detail), .waitingApproval(let detail):
+            return detail.isEmpty ? nil : detail
+        case .unknown, .idlePrompt:
+            return nil
+        }
+    }
+}
+
 /// Resolves the live terminal channel (`tmux` -> `iTerm2` -> `Terminal.app` -> `--resume` fallback)
 /// and injects text or quick keys directly into the original CLI process without stealing focus.
 public enum TerminalInputInjector {
@@ -168,6 +207,100 @@ public enum TerminalInputInjector {
     public static func killTmuxSession(named sessionName: String) -> String? {
         guard let tmuxURL = resolveTmuxURL() else { return "找不到 tmux 指令" }
         return runTmux(tmuxURL, args: ["kill-session", "-t", sessionName])
+    }
+
+    /// Read-only inspection of the live `tmux` pane tail to determine whether the CLI is actively
+    /// thinking/replying, waiting for an interactive approval prompt, or sitting at an idle prompt.
+    public static func inspectLivePaneActivity(via channel: ChatDeliveryChannel, now: Date = Date()) -> LivePaneActivity {
+        guard case .tmux(let paneId, _) = channel,
+              let tmuxURL = resolveTmuxURL(),
+              let tail = captureTmuxPaneTail(tmuxURL: tmuxURL, paneId: paneId, lines: 14) else {
+            return LivePaneActivity(kind: .unknown, capturedAt: now)
+        }
+        return parsePaneActivity(paneTail: tail, now: now)
+    }
+
+    /// Pure heuristic parser converting the bottom lines of a `tmux` pane into `LivePaneActivity` (unit-testable).
+    public static func parsePaneActivity(paneTail: String, now: Date = Date()) -> LivePaneActivity {
+        let nonEmptyLines = paneTail
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        guard !nonEmptyLines.isEmpty else {
+            return LivePaneActivity(kind: .unknown, capturedAt: now)
+        }
+
+        let recentLines = Array(nonEmptyLines.suffix(10))
+        let recentJoinedLower = recentLines.joined(separator: "\n").lowercased()
+
+        // 1. Detect explicit blocking confirmation / trust prompts first.
+        if recentJoinedLower.contains("do you trust the files in this folder")
+            || recentJoinedLower.contains("trust this folder") {
+            return LivePaneActivity(kind: .waitingApproval(detail: "等待信任資料夾確認（點下方「✓ 同意」）"), capturedAt: now)
+        }
+        if recentJoinedLower.contains("do you want to proceed")
+            || recentJoinedLower.contains("yes, allow once")
+            || recentJoinedLower.contains("allow for this session")
+            || recentJoinedLower.contains("approve this command")
+            || recentJoinedLower.contains("would you like to run the following command")
+            || recentJoinedLower.contains("press enter to confirm") {
+            return LivePaneActivity(kind: .waitingApproval(detail: "等待權限確認（點下方「✓ 同意」或 y / n）"), capturedAt: now)
+        }
+
+        // 2. Detect active generation / tool execution (`esc to interrupt`, spinner glyphs, or busy verbs).
+        let spinnerPrefixes: [Character] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✶", "✻", "✽", "✢", "✳", "✹", "◐", "◓", "◑", "◒"]
+        let busyKeywords = [
+            "thinking", "working", "pondering", "running", "reading", "searching",
+            "editing", "writing", "planning", "analyzing", "compacting", "reasoning",
+            "synthesizing", "fetching", "executing", "generating", "brewing", "crunching"
+        ]
+
+        let hasInterruptHint = recentJoinedLower.contains("esc to interrupt")
+            || recentJoinedLower.contains("ctrl+c to interrupt")
+            || recentJoinedLower.contains("esc to cancel")
+
+        // Prefer the most descriptive active status line near the bottom.
+        for line in recentLines.reversed() {
+            let lower = line.lowercased()
+            let startsWithSpinner = line.first.map { spinnerPrefixes.contains($0) } ?? false
+            let hasBusyKeyword = busyKeywords.contains { lower.contains($0) }
+            let isInterruptLine = lower.contains("esc to interrupt") || lower.contains("ctrl+c to interrupt")
+
+            if startsWithSpinner || (isInterruptLine && line.count > 16) || (hasInterruptHint && hasBusyKeyword) {
+                let cleaned = cleanActivityLine(line)
+                return LivePaneActivity(
+                    kind: .working(detail: cleaned.isEmpty ? "正在思考與回覆中..." : cleaned),
+                    capturedAt: now
+                )
+            }
+        }
+
+        if hasInterruptHint {
+            return LivePaneActivity(kind: .working(detail: "正在思考與回覆中..."), capturedAt: now)
+        }
+
+        // 3. Otherwise, if a bare prompt cursor is at the bottom, the CLI is idle and ready.
+        for line in recentLines.suffix(3) {
+            if line == "❯" || line == "›" || line == ">"
+                || line.hasPrefix("❯ ") || line.hasPrefix("› ") {
+                return LivePaneActivity(kind: .idlePrompt, capturedAt: now)
+            }
+        }
+
+        return LivePaneActivity(kind: .unknown, capturedAt: now)
+    }
+
+    private static func cleanActivityLine(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimChars = CharacterSet(charactersIn: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✶✻✽✢✳✹◐◓◑◒•· ")
+        while let first = text.unicodeScalars.first, trimChars.contains(first) {
+            text.unicodeScalars.removeFirst()
+        }
+        if text.count > 52 {
+            text = String(text.prefix(52)) + "…"
+        }
+        return text
     }
 
     /// Pure helper checking if a captured pane tail still shows our text sitting unsubmitted at a prompt line.

@@ -755,4 +755,50 @@ final class AgentPetCoreTests: XCTestCase {
             )
         )
     }
+
+    func testLivePaneActivityParsing() {
+        let workingClaude = TerminalInputInjector.parsePaneActivity(
+            paneTail: """
+            ✻ Pondering the codebase... (4s · esc to interrupt)
+            """
+        )
+        XCTAssertTrue(workingClaude.isBusy)
+        XCTAssertEqual(workingClaude.detailText, "Pondering the codebase... (4s · esc to interrupt)")
+
+        let workingCodex = TerminalInputInjector.parsePaneActivity(
+            paneTail: """
+            • Working (8s • esc to interrupt)
+            """
+        )
+        XCTAssertTrue(workingCodex.isBusy)
+
+        let trustPrompt = TerminalInputInjector.parsePaneActivity(
+            paneTail: """
+            Do you trust the files in this folder?
+            1. Yes, proceed
+            2. No, exit
+            """
+        )
+        XCTAssertTrue(trustPrompt.isWaitingApproval)
+        XCTAssertFalse(trustPrompt.isBusy)
+
+        let toolApproval = TerminalInputInjector.parsePaneActivity(
+            paneTail: """
+            Bash(swift test)
+            Do you want to proceed?
+            1. Yes, allow once
+            """
+        )
+        XCTAssertTrue(toolApproval.isWaitingApproval)
+
+        let idlePane = TerminalInputInjector.parsePaneActivity(
+            paneTail: """
+            Done! All tests pass.
+            ❯ 
+            """
+        )
+        XCTAssertEqual(idlePane.kind, .idlePrompt)
+        XCTAssertFalse(idlePane.isBusy)
+        XCTAssertFalse(idlePane.isWaitingApproval)
+    }
 }

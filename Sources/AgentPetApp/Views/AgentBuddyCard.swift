@@ -69,7 +69,20 @@ struct AgentBuddyCard: View {
         if isIdleUnread {
             return Color(red: 1.0, green: 0.34, blue: 0.42).opacity(0.95)
         }
+        if agent.state == .working {
+            return Color(red: 0.28, green: 0.90, blue: 0.56).opacity(0.90)
+        }
         return agent.theme.bodyPrimary.swiftUIColor.opacity(0.45)
+    }
+
+    private var pillBackgroundColor: Color {
+        if isIdleUnread {
+            return Color(red: 0.26, green: 0.08, blue: 0.12).opacity(isHovered ? 0.92 : 0.82)
+        }
+        if agent.state == .working {
+            return Color(red: 0.06, green: 0.22, blue: 0.14).opacity(isHovered ? 0.92 : 0.82)
+        }
+        return Color.black.opacity(isHovered ? 0.84 : 0.66)
     }
 
     var body: some View {
@@ -82,7 +95,7 @@ struct AgentBuddyCard: View {
             HStack(spacing: 4) {
                 Circle()
                     .fill(stateDotColor)
-                    .frame(width: isIdleUnread ? 6 : 5, height: isIdleUnread ? 6 : 5)
+                    .frame(width: (isIdleUnread || agent.state == .working) ? 6 : 5, height: (isIdleUnread || agent.state == .working) ? 6 : 5)
 
                 Text(agent.projectLabel)
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
@@ -94,16 +107,12 @@ struct AgentBuddyCard: View {
             .padding(.vertical, 2.5)
             .background(
                 Capsule()
-                    .fill(
-                        isIdleUnread
-                            ? Color(red: 0.26, green: 0.08, blue: 0.12).opacity(isHovered ? 0.92 : 0.82)
-                            : Color.black.opacity(isHovered ? 0.84 : 0.66)
-                    )
+                    .fill(pillBackgroundColor)
                     .overlay(
                         Capsule()
                             .strokeBorder(
                                 pillBorderColor,
-                                lineWidth: isIdleUnread ? 1.3 : 1.0
+                                lineWidth: (isIdleUnread || agent.state == .working) ? 1.3 : 1.0
                             )
                     )
             )

@@ -184,7 +184,10 @@ public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var detectedModel: String?
     @Published public var selectedModelOverride: String?
     @Published public private(set) var deliveryChannel: ChatDeliveryChannel = .resumeFallback
+    @Published public private(set) var livePaneActivity: LivePaneActivity = LivePaneActivity(kind: .unknown)
     @Published public private(set) var isSending: Bool = false
+    @Published public private(set) var isAgentReplying: Bool = false
+    @Published public private(set) var replyStartedAt: Date?
     @Published public private(set) var pendingMessages: [PendingOutgoingMessage] = []
     @Published public private(set) var streamingReply: String = ""
     @Published public private(set) var errorMessage: String?
@@ -205,6 +208,36 @@ public final class AgentChatSessionStore: ObservableObject {
         return false
     }
 
+    /// True when the running CLI is paused waiting for the user to approve a tool call or trust a folder.
+    public var isWaitingApproval: Bool {
+        if livePaneActivity.isWaitingApproval {
+            return true
+        }
+        return agent.state == .waiting && agent.statusDetail.contains("確認")
+    }
+
+    /// Human-readable status text shown inside the animated "Agent 回覆中" bubble.
+    public var replyingStatusText: String {
+        if isSending {
+            return "正在透過 --resume 生成回覆..."
+        }
+        if livePaneActivity.isBusy, let detail = livePaneActivity.detailText {
+            return detail
+        }
+        if agent.state == .working, !agent.statusDetail.isEmpty {
+            return agent.statusDetail
+        }
+        return "已送出，等待 Agent 開始思考..."
+    }
+
+    /// Human-readable prompt text shown when waiting for permission / folder trust approval.
+    public var waitingApprovalText: String {
+        if let detail = livePaneActivity.detailText, livePaneActivity.isWaitingApproval {
+            return detail
+        }
+        return agent.statusDetail.isEmpty ? "等待確認中（請點下方「✓ 同意」）" : agent.statusDetail
+    }
+
     public var onTurnActivity: (() -> Void)?
     public var onResumeBusyChanged: ((Int32, Bool) -> Void)?
     /// Fired when a background `ap-gui-*` session is safely relaunched with a new model so ChatPanel can auto-rebind.
@@ -212,6 +245,8 @@ public final class AgentChatSessionStore: ObservableObject {
 
     private var refreshTimer: Timer?
     private var fastRefreshUntil: Date = .distantPast
+    private var lastDeliveredAt: Date = .distantPast
+    private var assistantCountAtLastDelivery: Int = 0
     private var isRefreshingHistory = false
     private var isDrainingQueue = false
     private var activeChildPid: Int32?
@@ -232,12 +267,14 @@ public final class AgentChatSessionStore: ObservableObject {
             detectDeliveryChannel()
             refreshHistory()
         }
+        syncReplyingState()
         startAutoRefresh()
     }
 
     public func updateAgent(_ updated: AgentInstance) {
         if self.agent != updated {
             self.agent = updated
+            syncReplyingState()
         }
     }
 
@@ -255,6 +292,7 @@ public final class AgentChatSessionStore: ObservableObject {
                 guard let self else { return }
                 if self.deliveryChannel != detected {
                     self.deliveryChannel = detected
+                    self.refreshHistory()
                 }
             }
         }
@@ -266,15 +304,47 @@ public final class AgentChatSessionStore: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let now = Date()
-                // Poll every 0.75s right after sending a live message, or every ~1.5s otherwise.
-                if now < self.fastRefreshUntil || Int(now.timeIntervalSinceReferenceDate * 2) % 2 == 0 {
+                // Poll every 0.75s while the agent is actively replying or right after sending; 1.5s otherwise.
+                if self.isAgentReplying || now < self.fastRefreshUntil || Int(now.timeIntervalSinceReferenceDate * 2) % 2 == 0 {
                     self.refreshHistory()
+                } else {
+                    self.syncReplyingState(now: now)
                 }
             }
         }
     }
 
-    /// Reloads the agent's local read-only transcript in the background.
+    /// Recomputes `isAgentReplying` and `replyStartedAt` from live tmux activity, AgentMonitor state,
+    /// headless `--resume` state, and the brief post-send optimistic grace window.
+    private func syncReplyingState(now: Date = Date()) {
+        let currentAssistantCount = messages.filter { $0.role == .assistant }.count
+        let receivedNewAssistantSinceSend = currentAssistantCount > assistantCountAtLastDelivery
+        let recentlyDelivered = !receivedNewAssistantSinceSend && now.timeIntervalSince(lastDeliveredAt) < 6.0
+        let hasActiveQueueItem = pendingMessages.contains { $0.state == .sending || $0.state == .queued }
+
+        let active: Bool
+        if isSending {
+            active = true
+        } else if isWaitingApproval {
+            active = false
+        } else if livePaneActivity.isBusy {
+            active = true
+        } else if livePaneActivity.kind == .idlePrompt {
+            // Pane explicitly returned to an empty prompt (`❯` / `›`); only stay optimistic for 2.5s right after send.
+            active = hasActiveQueueItem || (!receivedNewAssistantSinceSend && now.timeIntervalSince(lastDeliveredAt) < 2.5)
+        } else {
+            active = agent.state == .working || hasActiveQueueItem || recentlyDelivered
+        }
+
+        if isAgentReplying != active {
+            isAgentReplying = active
+            replyStartedAt = active ? now : nil
+        } else if active && replyStartedAt == nil {
+            replyStartedAt = now
+        }
+    }
+
+    /// Reloads the agent's local read-only transcript and live tmux pane activity in the background.
     public func refreshHistory() {
         if agent.isDemo {
             if sessionId != "demo-\(agent.pid)" {
@@ -284,15 +354,18 @@ public final class AgentChatSessionStore: ObservableObject {
                 messages = demoMessages
             }
             hasLoadedInitialHistory = true
+            syncReplyingState()
             return
         }
 
         guard !isRefreshingHistory else { return }
         isRefreshingHistory = true
         let currentAgent = self.agent
+        let currentChannel = self.deliveryChannel
 
         Task.detached(priority: .utility) {
             let history = ChatTranscriptReader.loadHistory(for: currentAgent, maxMessages: 120)
+            let paneActivity = TerminalInputInjector.inspectLivePaneActivity(via: currentChannel)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isRefreshingHistory = false
@@ -305,11 +378,15 @@ public final class AgentChatSessionStore: ObservableObject {
                 if self.messages != history.messages {
                     self.messages = history.messages
                 }
+                if self.livePaneActivity.kind != paneActivity.kind {
+                    self.livePaneActivity = paneActivity
+                }
                 if !self.hasLoadedInitialHistory {
                     self.hasLoadedInitialHistory = true
                 }
 
                 self.reconcileSentPendingMessages(with: history.messages)
+                self.syncReplyingState()
             }
         }
     }
@@ -509,17 +586,22 @@ public final class AgentChatSessionStore: ObservableObject {
         isDrainingQueue = true
         let item = pendingMessages[nextIdx]
         pendingMessages[nextIdx].state = .sending
+        syncReplyingState()
 
         if agent.isDemo {
             isSending = true
             streamingReply = ""
+            syncReplyingState()
             runDemoReply(for: item)
             return
         }
 
         if deliveryChannel.isLiveOriginalProcess {
             let channel = deliveryChannel
-            fastRefreshUntil = Date().addingTimeInterval(25)
+            fastRefreshUntil = Date().addingTimeInterval(30)
+            assistantCountAtLastDelivery = messages.filter { $0.role == .assistant }.count
+            lastDeliveredAt = Date()
+            syncReplyingState()
 
             Task.detached(priority: .userInitiated) { [weak self] in
                 let err = TerminalInputInjector.sendText(item.text, via: channel)
@@ -535,12 +617,15 @@ public final class AgentChatSessionStore: ObservableObject {
                             self.pendingMessages[idx].state = .failed(err)
                             self.errorMessage = err
                         } else {
-                            self.pendingMessages[idx].state = .sent(Date())
+                            let now = Date()
+                            self.pendingMessages[idx].state = .sent(now)
+                            self.lastDeliveredAt = now
                             self.showQuickFeedback("已送進原視窗")
                             self.refreshHistory()
                             self.onTurnActivity?()
                         }
                     }
+                    self.syncReplyingState()
                     self.drainOutgoingQueue()
                 }
             }
@@ -555,6 +640,7 @@ public final class AgentChatSessionStore: ObservableObject {
         let prompt = item.text
         isSending = true
         streamingReply = ""
+        syncReplyingState()
 
         let targetAgentPid = agent.pid
         let providerId = agent.providerId
@@ -693,6 +779,7 @@ public final class AgentChatSessionStore: ObservableObject {
                     self.streamingReply = ""
                 }
 
+                self.syncReplyingState()
                 self.refreshHistory()
                 self.onTurnActivity?()
                 self.drainOutgoingQueue()
@@ -727,6 +814,7 @@ public final class AgentChatSessionStore: ObservableObject {
             self.streamingReply = ""
             self.isSending = false
             self.isDrainingQueue = false
+            self.syncReplyingState()
             self.drainOutgoingQueue()
         }
     }

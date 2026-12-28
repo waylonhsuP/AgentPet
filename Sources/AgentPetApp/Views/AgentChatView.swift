@@ -207,9 +207,7 @@ struct AgentChatView: View {
                         .foregroundColor(.white)
                         .lineLimit(1)
 
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 6, height: 6)
+                    headerStatusPill
                 }
 
                 HStack(spacing: 5) {
@@ -274,6 +272,49 @@ struct AgentChatView: View {
         .background(Color.white.opacity(0.03))
     }
 
+    @ViewBuilder
+    private var headerStatusPill: some View {
+        if store.isAgentReplying {
+            HStack(spacing: 3.5) {
+                PulsingStatusDot(color: Color(red: 0.28, green: 0.92, blue: 0.58))
+                Text("回覆中")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .foregroundColor(Color(red: 0.56, green: 0.98, blue: 0.74))
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule()
+                    .fill(Color(red: 0.12, green: 0.36, blue: 0.22).opacity(0.85))
+                    .overlay(
+                        Capsule().strokeBorder(Color(red: 0.28, green: 0.92, blue: 0.58).opacity(0.65), lineWidth: 0.8)
+                    )
+            )
+        } else if store.isWaitingApproval {
+            HStack(spacing: 3.5) {
+                Circle()
+                    .fill(Color(red: 1.0, green: 0.78, blue: 0.22))
+                    .frame(width: 5.5, height: 5.5)
+                Text("待確認")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .foregroundColor(Color(red: 1.0, green: 0.86, blue: 0.48))
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule()
+                    .fill(Color(red: 0.38, green: 0.28, blue: 0.08).opacity(0.85))
+                    .overlay(
+                        Capsule().strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.22).opacity(0.65), lineWidth: 0.8)
+                    )
+            )
+        } else {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 6, height: 6)
+        }
+    }
+
     // MARK: - Message List
 
     private var messageList: some View {
@@ -282,7 +323,7 @@ struct AgentChatView: View {
                 // Use eager VStack (not LazyVStack) so macOS computes exact bubble heights up-front
                 // and `scrollTo` never bounces or jumps due to lazy height estimation.
                 VStack(alignment: .leading, spacing: 8) {
-                    if store.messages.isEmpty && store.pendingMessages.isEmpty {
+                    if store.messages.isEmpty && store.pendingMessages.isEmpty && !store.isAgentReplying && !store.isWaitingApproval {
                         VStack(spacing: 6) {
                             Image(systemName: "bubble.left.and.bubble.right")
                                 .font(.system(size: 22))
@@ -318,12 +359,22 @@ struct AgentChatView: View {
                         .id("pending-\(pending.id)")
                     }
 
-                    if store.isSending {
-                        StreamingReplyBubble(
-                            text: store.streamingReply,
+                    if store.isAgentReplying {
+                        AgentReplyingBubble(
+                            statusText: store.replyingStatusText,
+                            streamingText: store.streamingReply,
+                            startedAt: store.replyStartedAt,
                             accent: store.agent.theme.accentColor.swiftUIColor
                         )
-                        .id("streaming-reply")
+                        .id("agent-replying-bubble")
+                    } else if store.isWaitingApproval {
+                        AgentApprovalBubble(
+                            detail: store.waitingApprovalText,
+                            supportsQuickKeys: store.deliveryChannel.supportsQuickKeys,
+                            onApprove: { store.sendQuickKey(.confirmEnter) },
+                            onEscape: { store.sendQuickKey(.escape) }
+                        )
+                        .id("agent-approval-bubble")
                     }
 
                     Color.clear
@@ -353,6 +404,16 @@ struct AgentChatView: View {
             }
             .onChange(of: store.pendingMessages.count) { count in
                 if count > 0 {
+                    scrollToBottom(proxy: proxy, animated: false)
+                }
+            }
+            .onChange(of: store.isAgentReplying) { replying in
+                if replying {
+                    scrollToBottom(proxy: proxy, animated: false)
+                }
+            }
+            .onChange(of: store.isWaitingApproval) { waiting in
+                if waiting {
                     scrollToBottom(proxy: proxy, animated: false)
                 }
             }
@@ -678,37 +739,149 @@ private struct ChatBubbleRow: View {
     }
 }
 
-private struct StreamingReplyBubble: View {
-    let text: String
+private struct PulsingStatusDot: View {
+    let color: Color
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(color.opacity(pulse ? 0.15 : 0.45))
+                .frame(width: pulse ? 10 : 6, height: pulse ? 10 : 6)
+            Circle()
+                .fill(color)
+                .frame(width: 5.5, height: 5.5)
+        }
+        .frame(width: 10, height: 10)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+    }
+}
+
+private struct AgentReplyingBubble: View {
+    let statusText: String
+    let streamingText: String
+    let startedAt: Date?
     let accent: Color
 
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 5) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.75)
-                    Text("透過 --resume 回覆中...")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(accent)
+                TimelineView(.animation(minimumInterval: 0.28)) { timeline in
+                    let tick = Int(floor(timeline.date.timeIntervalSinceReferenceDate * 3.5))
+                    let elapsed = startedAt.map { max(0, Int(timeline.date.timeIntervalSince($0))) } ?? 0
+
+                    HStack(spacing: 6) {
+                        HStack(spacing: 3) {
+                            ForEach(0..<3, id: \.self) { idx in
+                                let active = (tick % 3) == idx
+                                Circle()
+                                    .fill(Color(red: 0.30, green: 0.92, blue: 0.58))
+                                    .frame(width: 5, height: 5)
+                                    .opacity(active ? 1.0 : 0.32)
+                                    .offset(y: active ? -2 : 0)
+                            }
+                        }
+
+                        Text(elapsed > 0 ? "Agent 回覆中 · \(elapsed)s" : "Agent 回覆中")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .foregroundColor(Color(red: 0.54, green: 0.96, blue: 0.72))
+                    }
                 }
 
-                if !text.isEmpty {
-                    Text(text)
+                if !statusText.isEmpty {
+                    Text(statusText)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.68))
+                        .lineLimit(2)
+                }
+
+                if !streamingText.isEmpty {
+                    Text(streamingText)
                         .font(.system(size: 11.5))
                         .foregroundColor(.white.opacity(0.92))
                         .textSelection(.enabled)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(Color.white.opacity(0.09))
+                    .fill(Color(red: 0.08, green: 0.20, blue: 0.14).opacity(0.78))
                     .overlay(
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(accent.opacity(0.45), lineWidth: 0.9)
+                            .strokeBorder(Color(red: 0.30, green: 0.90, blue: 0.58).opacity(0.55), lineWidth: 1.0)
+                    )
+            )
+            Spacer(minLength: 28)
+        }
+    }
+}
+
+private struct AgentApprovalBubble: View {
+    let detail: String
+    let supportsQuickKeys: Bool
+    let onApprove: () -> Void
+    let onEscape: () -> Void
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(red: 1.0, green: 0.80, blue: 0.25))
+                    Text("Agent 等待你確認")
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .foregroundColor(Color(red: 1.0, green: 0.86, blue: 0.45))
+                }
+
+                Text(detail)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.white.opacity(0.84))
+                    .lineLimit(3)
+
+                if supportsQuickKeys {
+                    HStack(spacing: 6) {
+                        Button(action: onApprove) {
+                            Text("✓ 同意 (Enter)")
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(red: 0.20, green: 0.68, blue: 0.42))
+                                )
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: onEscape) {
+                            Text("Esc 取消")
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                .foregroundColor(Color(red: 1.0, green: 0.65, blue: 0.60))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.10))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color(red: 0.28, green: 0.20, blue: 0.06).opacity(0.82))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(Color(red: 1.0, green: 0.78, blue: 0.22).opacity(0.55), lineWidth: 1.0)
                     )
             )
             Spacer(minLength: 28)
