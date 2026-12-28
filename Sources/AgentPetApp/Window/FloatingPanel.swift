@@ -173,6 +173,18 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                 }
             }
             .store(in: &cancellables)
+
+        monitor.$dockLayoutMode
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.tooltipController.hide(forAgentId: nil)
+                DispatchQueue.main.async {
+                    self.resizeToFit(preserveOrigin: true)
+                }
+            }
+            .store(in: &cancellables)
     }
 
     func toggleNewAgentPanel(anchorRect: NSRect? = nil) {

@@ -17,8 +17,14 @@ public final class AgentMonitor: ObservableObject {
             rerollAllAvatars()
         }
     }
+    @Published public var dockLayoutMode: DockLayoutMode {
+        didSet {
+            UserDefaults.standard.set(dockLayoutMode.rawValue, forKey: Self.dockLayoutModeKey)
+        }
+    }
 
     private static let avatarStyleModeKey = "agentpet.avatarStyleMode"
+    private static let dockLayoutModeKey = "agentpet.dockLayoutMode"
 
     private let registry: AgentRegistry
     private let scanner: ProcessScanner
@@ -57,6 +63,8 @@ public final class AgentMonitor: ObservableObject {
         self.pollInterval = pollInterval
         let savedRaw = UserDefaults.standard.string(forKey: Self.avatarStyleModeKey)
         self.avatarStyleMode = savedRaw.flatMap(AvatarStyleMode.init(rawValue:)) ?? .mixed
+        let savedLayoutRaw = UserDefaults.standard.string(forKey: Self.dockLayoutModeKey)
+        self.dockLayoutMode = savedLayoutRaw.flatMap(DockLayoutMode.init(rawValue:)) ?? .grid3
     }
 
     public func start() {

@@ -618,4 +618,25 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertEqual(codexNewExec.executableName, "codex")
         XCTAssertEqual(codexNewExec.arguments, ["exec", "檢查 README"])
     }
+
+    func testDockGridLayoutChunking() {
+        XCTAssertEqual(DockLayoutMode.grid3.columns, 3)
+        XCTAssertEqual(DockLayoutMode.grid4.columns, 4)
+        XCTAssertNil(DockLayoutMode.horizontal.columns)
+
+        XCTAssertEqual(DockGridLayout.chunkRows([Int](), columns: 3), [])
+        XCTAssertEqual(DockGridLayout.chunkRows([1, 2], columns: 3), [[1, 2]])
+        XCTAssertEqual(
+            DockGridLayout.chunkRows([1, 2, 3, 4, 5, 6, 7, 8, 9], columns: 3),
+            [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+        )
+        XCTAssertEqual(
+            DockGridLayout.chunkRows([1, 2, 3, 4, 5], columns: 3),
+            [[1, 2, 3], [4, 5]]
+        )
+        XCTAssertEqual(
+            DockGridLayout.chunkRows([1, 2, 3, 4, 5], columns: 4),
+            [[1, 2, 3, 4], [5]]
+        )
+    }
 }

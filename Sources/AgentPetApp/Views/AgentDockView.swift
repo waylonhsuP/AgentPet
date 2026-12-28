@@ -2,7 +2,23 @@ import AppKit
 import SwiftUI
 import AgentPetCore
 
-/// Root horizontal strip displaying all active AI CLI agents plus a compact `+` launcher button.
+/// Internal slot union allowing agents, resting placeholder, and `+ 新增` button to share grid cells cleanly.
+private enum DockSlot: Identifiable {
+    case agent(AgentInstance)
+    case empty
+    case addButton
+
+    var id: String {
+        switch self {
+        case .agent(let agent): return "agent-\(agent.id)"
+        case .empty: return "empty-slot"
+        case .addButton: return "add-button-slot"
+        }
+    }
+}
+
+/// Root floating dock displaying all active AI CLI agents plus a `+ 新增` launcher button,
+/// arranged by default in a 3-column 九宮格 grid (switchable to 4-column grid or horizontal strip).
 struct AgentDockView: View {
     @ObservedObject var monitor: AgentMonitor
     let onHoverAgent: (AgentInstance?, NSRect?) -> Void
@@ -19,54 +35,90 @@ struct AgentDockView: View {
     let onOpenNewAgent: (NSRect) -> Void
     let onDragEnd: () -> Void
 
+    private static let gridCellWidth: CGFloat = 100
+
+    private var dockSlots: [DockSlot] {
+        if monitor.agents.isEmpty {
+            return [.empty, .addButton]
+        }
+        return monitor.agents.map(DockSlot.agent) + [.addButton]
+    }
+
     var body: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            if monitor.agents.isEmpty {
-                EmptyAgentDockView(
-                    onDragStart: { onHoverAgent(nil, nil) },
-                    onDragEnd: onDragEnd
-                )
+        Group {
+            if let columns = monitor.dockLayoutMode.columns {
+                let rows = DockGridLayout.chunkRows(dockSlots, columns: columns)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        HStack(alignment: .bottom, spacing: 6) {
+                            ForEach(row) { slot in
+                                slotView(slot, inGridCell: true)
+                                    .frame(width: Self.gridCellWidth)
+                            }
+                        }
+                    }
+                }
             } else {
-                ForEach(monitor.agents) { agent in
-                    AgentBuddyCard(
-                        agent: agent,
-                        onHoverEnter: { hovered, rect in
-                            onHoverAgent(hovered, rect)
-                        },
-                        onHoverExit: { id in
-                            onEndHoverAgent(id)
-                        },
-                        onOpenChat: onOpenChat,
-                        onFocusHost: onFocusHost,
-                        onOpenInIDE: onOpenInIDE,
-                        onOpenInSpecificIDE: onOpenInSpecificIDE,
-                        onPickCustomIDE: onPickCustomIDE,
-                        onMarkAsRead: onMarkAsRead,
-                        onRerollAvatar: onRerollAgent,
-                        onSelectAvatar: onSelectAvatar,
-                        onTerminateAgent: onTerminateAgent,
-                        onDragStart: {
-                            onHoverAgent(nil, nil)
-                        },
-                        onDragEnd: onDragEnd
-                    )
+                HStack(alignment: .bottom, spacing: 6) {
+                    ForEach(dockSlots) { slot in
+                        slotView(slot, inGridCell: false)
+                    }
                 }
             }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(Color.clear)
+        .fixedSize()
+    }
 
+    @ViewBuilder
+    private func slotView(_ slot: DockSlot, inGridCell: Bool) -> some View {
+        switch slot {
+        case .agent(let agent):
+            AgentBuddyCard(
+                agent: agent,
+                onHoverEnter: { hovered, rect in
+                    onHoverAgent(hovered, rect)
+                },
+                onHoverExit: { id in
+                    onEndHoverAgent(id)
+                },
+                onOpenChat: onOpenChat,
+                onFocusHost: onFocusHost,
+                onOpenInIDE: onOpenInIDE,
+                onOpenInSpecificIDE: onOpenInSpecificIDE,
+                onPickCustomIDE: onPickCustomIDE,
+                onMarkAsRead: onMarkAsRead,
+                onRerollAvatar: onRerollAgent,
+                onSelectAvatar: onSelectAvatar,
+                onTerminateAgent: onTerminateAgent,
+                onDragStart: {
+                    onHoverAgent(nil, nil)
+                },
+                onDragEnd: onDragEnd
+            )
+
+        case .empty:
+            EmptyAgentDockView(
+                onDragStart: { onHoverAgent(nil, nil) },
+                onDragEnd: onDragEnd
+            )
+
+        case .addButton:
             AddAgentDockButton(
+                inGridCell: inGridCell,
                 onClick: onOpenNewAgent,
                 onDragStart: { onHoverAgent(nil, nil) },
                 onDragEnd: onDragEnd
             )
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(Color.clear)
     }
 }
 
-/// Compact floating `+` button on the dock strip to launch a new agent without opening a terminal.
+/// Compact floating `+` button on the dock to launch a new agent without opening a terminal.
 private struct AddAgentDockButton: View {
+    let inGridCell: Bool
     let onClick: (NSRect) -> Void
     let onDragStart: () -> Void
     let onDragEnd: () -> Void
@@ -87,19 +139,20 @@ private struct AddAgentDockButton: View {
                                 lineWidth: 1.1
                             )
                     )
-                    .frame(width: 28, height: 28)
+                    .frame(width: inGridCell ? 34 : 28, height: inGridCell ? 34 : 28)
 
                 Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.system(size: inGridCell ? 14 : 12, weight: .bold))
                     .foregroundColor(.white.opacity(isHovered ? 1.0 : 0.78))
             }
+            .frame(height: inGridCell ? 64 : nil, alignment: .center)
             .scaleEffect(isHovered ? 1.10 : 1.0)
             .animation(.easeOut(duration: 0.14), value: isHovered)
 
             Text("新增")
                 .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                 .foregroundColor(.white.opacity(isHovered ? 0.95 : 0.65))
-                .padding(.horizontal, 5)
+                .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(
                     Capsule()

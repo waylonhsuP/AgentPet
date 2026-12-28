@@ -18,6 +18,8 @@ final class StatusBarController: NSObject {
     private let markAllReadItem = NSMenuItem(title: "全部標記已讀", action: #selector(markAllAsRead), keyEquivalent: "")
     private let styleMenuItem = NSMenuItem(title: "角色風格", action: nil, keyEquivalent: "")
     private var styleOptionItems: [(mode: AvatarStyleMode, item: NSMenuItem)] = []
+    private let layoutMenuItem = NSMenuItem(title: "排列方式", action: nil, keyEquivalent: "")
+    private var layoutOptionItems: [(mode: DockLayoutMode, item: NSMenuItem)] = []
     private let rerollFacesItem = NSMenuItem(title: "隨機換臉", action: #selector(rerollAllFaces), keyEquivalent: "")
     private let resetPosItem = NSMenuItem(title: "重置視窗位置", action: #selector(resetPosition), keyEquivalent: "")
     private let openSpritesItem = NSMenuItem(title: "開啟自訂 Sprite 資料夾", action: #selector(openSpritesFolder), keyEquivalent: "")
@@ -47,6 +49,13 @@ final class StatusBarController: NSObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] mode in
                 self?.updateStyleCheckmarks(current: mode)
+            }
+            .store(in: &cancellables)
+
+        monitor.$dockLayoutMode
+            .receive(on: RunLoop.main)
+            .sink { [weak self] mode in
+                self?.updateLayoutCheckmarks(current: mode)
             }
             .store(in: &cancellables)
     }
@@ -87,6 +96,18 @@ final class StatusBarController: NSObject {
         styleMenuItem.submenu = styleSubmenu
         updateStyleCheckmarks(current: monitor.avatarStyleMode)
 
+        // Dock layout mode submenu (3-column 九宮格 / 4-column grid / horizontal strip)
+        let layoutSubmenu = NSMenu()
+        layoutOptionItems = DockLayoutMode.allCases.map { mode in
+            let item = NSMenuItem(title: mode.displayName, action: #selector(selectLayoutMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            layoutSubmenu.addItem(item)
+            return (mode: mode, item: item)
+        }
+        layoutMenuItem.submenu = layoutSubmenu
+        updateLayoutCheckmarks(current: monitor.dockLayoutMode)
+
         menu.addItem(newAgentItem)
         menu.addItem(.separator())
         menu.addItem(toggleVisibilityItem)
@@ -95,6 +116,7 @@ final class StatusBarController: NSObject {
         menu.addItem(markAllReadItem)
         menu.addItem(.separator())
         menu.addItem(styleMenuItem)
+        menu.addItem(layoutMenuItem)
         menu.addItem(rerollFacesItem)
         menu.addItem(resetPosItem)
         menu.addItem(.separator())
@@ -107,6 +129,12 @@ final class StatusBarController: NSObject {
 
     private func updateStyleCheckmarks(current: AvatarStyleMode) {
         for entry in styleOptionItems {
+            entry.item.state = (entry.mode == current) ? .on : .off
+        }
+    }
+
+    private func updateLayoutCheckmarks(current: DockLayoutMode) {
+        for entry in layoutOptionItems {
             entry.item.state = (entry.mode == current) ? .on : .off
         }
     }
@@ -171,6 +199,12 @@ final class StatusBarController: NSObject {
         guard let raw = sender.representedObject as? String,
               let mode = AvatarStyleMode(rawValue: raw) else { return }
         monitor.avatarStyleMode = mode
+    }
+
+    @objc private func selectLayoutMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = DockLayoutMode(rawValue: raw) else { return }
+        monitor.dockLayoutMode = mode
     }
 
     @objc private func rerollAllFaces() {

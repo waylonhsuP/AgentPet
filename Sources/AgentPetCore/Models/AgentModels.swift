@@ -249,3 +249,44 @@ public struct HookEvent: Codable, Equatable, Sendable {
         self.ttlSeconds = ttlSeconds
     }
 }
+
+/// Arrangement style for the floating agent dock (defaults to 3-column 九宮格 grid).
+public enum DockLayoutMode: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case grid3
+    case grid4
+    case horizontal
+
+    public var displayName: String {
+        switch self {
+        case .grid3: return "九宮格（每列 3 個）"
+        case .grid4: return "網格（每列 4 個）"
+        case .horizontal: return "單排橫列"
+        }
+    }
+
+    /// Number of items per row, or `nil` for an unbounded single horizontal strip.
+    public var columns: Int? {
+        switch self {
+        case .grid3: return 3
+        case .grid4: return 4
+        case .horizontal: return nil
+        }
+    }
+}
+
+/// Pure helper that slices dock slots into fixed-column rows for eager grid rendering.
+public enum DockGridLayout {
+    public static func chunkRows<T>(_ items: [T], columns: Int) -> [[T]] {
+        let safeCols = max(1, columns)
+        guard !items.isEmpty else { return [] }
+        var rows: [[T]] = []
+        rows.reserveCapacity((items.count + safeCols - 1) / safeCols)
+        var start = 0
+        while start < items.count {
+            let end = min(start + safeCols, items.count)
+            rows.append(Array(items[start..<end]))
+            start = end
+        }
+        return rows
+    }
+}

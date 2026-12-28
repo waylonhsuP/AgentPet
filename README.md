@@ -4,8 +4,8 @@
 
 ## 功能特色
 
-- **無邊框透明浮動視窗**：`nonactivatingPanel` 不搶焦點、永遠置頂、跨所有 Desktop Space 與全螢幕空間顯示，滑鼠直接拖曳即可移動並自動記憶位置。
-- **Menu Bar 控制**：顯示活躍 Agent 數量，可切換顯示/隱藏、無 Agent 自動隱藏、模擬預覽模式（Demo）、重置位置與結束。
+- **無邊框透明浮動視窗（預設九宮格排列）**：`nonactivatingPanel` 不搶焦點、永遠置頂、跨所有 Desktop Space 與全螢幕空間顯示；角色預設以 **九宮格（每列 3 個自動換列）** 緊湊排列，滑鼠直接拖曳即可移動並自動記憶位置。
+- **Menu Bar 控制**：顯示活躍 Agent 數量與未讀數，可切換 **排列方式**（九宮格 3 欄 / 網格 4 欄 / 單排橫列）、顯示/隱藏、無 Agent 自動隱藏、模擬預覽模式（Demo）、重置位置與結束。
 - **自動偵測進程與專案名稱**：每 2 秒透過 `ps -axo pid,etime,comm,args` 與 `lsof -a -d cwd -Fn` 取得運作中的 `claude` / `codex` / `agy` 及其工作目錄最後一層資料夾名稱。
 - **唯讀本機 Log 狀態推斷**（不修改任何 CLI 設定）：
   - **Claude Code**：讀取 `~/.claude/projects/<encoded-cwd>/*.jsonl` 尾端事件與檔案 `mtime`。
