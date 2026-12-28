@@ -1,7 +1,7 @@
 import SwiftUI
 import AgentPetCore
 
-extension RGBColor {
+extension PetColor {
     var swiftUIColor: Color {
         Color(red: r, green: g, blue: b)
     }

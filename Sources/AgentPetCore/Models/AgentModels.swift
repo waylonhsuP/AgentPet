@@ -24,7 +24,7 @@ public enum AgentState: String, Codable, Equatable, Hashable, Sendable, CaseIter
 }
 
 /// RGB color representation without depending on AppKit/SwiftUI inside AgentPetCore.
-public struct RGBColor: Equatable, Hashable, Sendable, Codable {
+public struct PetColor: Equatable, Hashable, Sendable, Codable {
     public let r: Double
     public let g: Double
     public let b: Double
@@ -50,23 +50,23 @@ public struct AgentTheme: Equatable, Hashable, Sendable {
         case antenna     // Classic robot antenna (extensible default)
     }
 
-    public let bodyPrimary: RGBColor
-    public let bodyHighlight: RGBColor
-    public let bodyShadow: RGBColor
-    public let bellyColor: RGBColor
-    public let cheekColor: RGBColor
-    public let accentColor: RGBColor
-    public let outlineColor: RGBColor
+    public let bodyPrimary: PetColor
+    public let bodyHighlight: PetColor
+    public let bodyShadow: PetColor
+    public let bellyColor: PetColor
+    public let cheekColor: PetColor
+    public let accentColor: PetColor
+    public let outlineColor: PetColor
     public let accessory: AccessoryStyle
 
     public init(
-        bodyPrimary: RGBColor,
-        bodyHighlight: RGBColor,
-        bodyShadow: RGBColor,
-        bellyColor: RGBColor,
-        cheekColor: RGBColor,
-        accentColor: RGBColor,
-        outlineColor: RGBColor = RGBColor(hex: 0x26202C),
+        bodyPrimary: PetColor,
+        bodyHighlight: PetColor,
+        bodyShadow: PetColor,
+        bellyColor: PetColor,
+        cheekColor: PetColor,
+        accentColor: PetColor,
+        outlineColor: PetColor = PetColor(hex: 0x26202C),
         accessory: AccessoryStyle
     ) {
         self.bodyPrimary = bodyPrimary
@@ -81,34 +81,34 @@ public struct AgentTheme: Equatable, Hashable, Sendable {
 
     /// Warm terracotta coral palette for Claude Code.
     public static let claude = AgentTheme(
-        bodyPrimary: RGBColor(hex: 0xD97757),
-        bodyHighlight: RGBColor(hex: 0xF0A084),
-        bodyShadow: RGBColor(hex: 0xA84E32),
-        bellyColor: RGBColor(hex: 0xFBE5D8),
-        cheekColor: RGBColor(hex: 0xFF8C94),
-        accentColor: RGBColor(hex: 0xFFD166),
+        bodyPrimary: PetColor(hex: 0xD97757),
+        bodyHighlight: PetColor(hex: 0xF0A084),
+        bodyShadow: PetColor(hex: 0xA84E32),
+        bellyColor: PetColor(hex: 0xFBE5D8),
+        cheekColor: PetColor(hex: 0xFF8C94),
+        accentColor: PetColor(hex: 0xFFD166),
         accessory: .sprout
     )
 
     /// Cosmic indigo & cyan palette for Antigravity CLI (agy).
     public static let agy = AgentTheme(
-        bodyPrimary: RGBColor(hex: 0x5A78F6),
-        bodyHighlight: RGBColor(hex: 0x8BA8FF),
-        bodyShadow: RGBColor(hex: 0x3549A8),
-        bellyColor: RGBColor(hex: 0xDCEBFF),
-        cheekColor: RGBColor(hex: 0x73F2FF),
-        accentColor: RGBColor(hex: 0x5CE1E6),
+        bodyPrimary: PetColor(hex: 0x5A78F6),
+        bodyHighlight: PetColor(hex: 0x8BA8FF),
+        bodyShadow: PetColor(hex: 0x3549A8),
+        bellyColor: PetColor(hex: 0xDCEBFF),
+        cheekColor: PetColor(hex: 0x73F2FF),
+        accentColor: PetColor(hex: 0x5CE1E6),
         accessory: .halo
     )
 
     /// Mint green default palette for custom future CLI providers.
     public static let generic = AgentTheme(
-        bodyPrimary: RGBColor(hex: 0x4ECDC4),
-        bodyHighlight: RGBColor(hex: 0x82E6DF),
-        bodyShadow: RGBColor(hex: 0x2F968F),
-        bellyColor: RGBColor(hex: 0xE2FAF8),
-        cheekColor: RGBColor(hex: 0xFF9AA2),
-        accentColor: RGBColor(hex: 0xFFE66D),
+        bodyPrimary: PetColor(hex: 0x4ECDC4),
+        bodyHighlight: PetColor(hex: 0x82E6DF),
+        bodyShadow: PetColor(hex: 0x2F968F),
+        bellyColor: PetColor(hex: 0xE2FAF8),
+        cheekColor: PetColor(hex: 0xFF9AA2),
+        accentColor: PetColor(hex: 0xFFE66D),
         accessory: .antenna
     )
 }

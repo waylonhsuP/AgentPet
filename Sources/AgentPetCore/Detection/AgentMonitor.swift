@@ -132,9 +132,11 @@ public final class AgentMonitor: ObservableObject {
                 return lhs.pid < rhs.pid
             }
 
+            let finalInstances = instances
+
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.liveAgents = instances
+                self.liveAgents = finalInstances
                 self.isScanning = false
                 self.refreshDisplayList(now: now)
             }
