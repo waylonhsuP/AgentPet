@@ -1,10 +1,9 @@
 import SwiftUI
 import AgentPetCore
 
-/// Renders 12 iconic anime characters in crisp Minecraft 8×8 head + 3D accessory style
-/// on the shared 16×16 `PixelCanvas`.
+/// Renders 15 iconic anime & Chiikawa characters in crisp Minecraft 8×8 pixel-head style.
+/// Returns the hand color used for the typing-on-laptop animation.
 enum AnimePixelRenderer {
-    /// Returns the hand color used for the typing hands when `.working`.
     static func draw(
         character: AnimeCharacter,
         on canvas: PixelCanvas,
@@ -14,624 +13,189 @@ enum AnimePixelRenderer {
         tick: Int,
         outline: Color
     ) -> Color {
-        let headX = 4
-        let headY = 4 + bodyDY
+        let headX = 4, headY = 4 + bodyDY
         let shirtY = min(13, 13 + max(0, bodyDY))
+        let fair = (s: Color(hex: 0xFDE4D0), hi: Color(hex: 0xFFF3E8), sh: Color(hex: 0xE6BFAA))
+        let warm = (s: Color(hex: 0xF0C29C), hi: Color(hex: 0xFDE4D0), sh: Color(hex: 0xCF9972))
+        let blush = Color(hex: 0xFA9EB3, opacity: 0.65)
+        let mouth = Color(hex: 0xBA7569)
 
-        func h(_ dx: Int, _ dy: Int, _ w: Int = 1, _ hCount: Int = 1, color: Color) {
-            let x = headX + dx
-            let y = headY + dy
-            guard x >= 0, y >= 0, x + w <= 16, y + hCount <= 16 else { return }
-            canvas.px(x, y, w, hCount, color: color)
+        func draw(_ rects: [(Int, Int, Int, Int, Color)]) {
+            canvas.drawRects(rects, originX: headX, originY: headY)
         }
-
-        // Standard anime fair skin helper
-        let fairSkin = Color(red: 0.99, green: 0.88, blue: 0.79)
-        let fairHi = Color(red: 1.0, green: 0.94, blue: 0.88)
-        let fairShade = Color(red: 0.90, green: 0.74, blue: 0.63)
-        let warmSkin = Color(red: 0.93, green: 0.74, blue: 0.58)
-        let warmShade = Color(red: 0.80, green: 0.59, blue: 0.44)
-        let blush = Color(red: 0.97, green: 0.65, blue: 0.68).opacity(0.68)
-
-        func drawHumanBase(skin: Color, hi: Color, shade: Color, iris: Color, drawEyes: Bool = true) {
-            // Head cube outline + base skin
-            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
-            h(0, 0, 8, 8, color: skin)
-            h(1, 2, 2, 1, color: hi)
-            h(0, 6, 1, 2, color: shade)
-            h(7, 6, 1, 2, color: shade)
-            h(1, 7, 6, 1, color: shade)
-            h(1, 5, 1, 1, color: blush)
-            h(6, 5, 1, 1, color: blush)
-            h(3, 5, 2, 1, color: shade)
-            h(3, 6, 2, 1, color: Color(red: 0.76, green: 0.48, blue: 0.42))
-
-            if drawEyes {
-                drawAnimeEyes(on: canvas, headX: headX, headY: headY, iris: iris, state: state, tick: tick, outline: outline)
-            }
-        }
-
-        func drawCollar(primary: Color, secondary: Color, neck: Color) {
+        func collar(_ primary: Color, _ secondary: Color, neck: Color) {
             canvas.px(3, shirtY, 10, 2, color: outline)
             canvas.px(4, shirtY, 8, 2, color: primary)
-            canvas.px(4, shirtY, 2, 1, color: secondary)
-            canvas.px(10, shirtY + 1, 2, 1, color: secondary)
+            canvas.px(6, shirtY, 4, 2, color: secondary)
             canvas.px(7, shirtY, 2, 1, color: neck)
-            // Tiny CLI color pin on bottom-left corner of collar so Claude vs agy stays recognizable
-            canvas.px(4, shirtY + 1, 1, 1, color: theme.accentColor.swiftUIColor)
+            canvas.px(4, shirtY + 1, color: theme.accentColor.swiftUIColor)
+        }
+        func humanHead(_ skin: (s: Color, hi: Color, sh: Color), iris: Color, eyes: Bool = true) {
+            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
+            draw([(0,0,8,8,skin.s), (1,2,2,1,skin.hi), (0,7,8,1,skin.sh), (1,5,1,1,blush), (6,5,1,1,blush), (3,6,2,1,mouth)])
+            if eyes { canvas.drawBlockEyes(headX: headX, headY: headY, iris: iris, state: state, tick: tick, outline: outline) }
+        }
+        func mascotHead(fill: Color, shade: Color, hi: (Int, Int, Int, Int, Color)? = nil, eyeY: Int = 3) {
+            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
+            draw([(0,0,8,8,fill), (0,7,8,1,shade)])
+            if let hi { draw([hi]) }
+            canvas.drawMascotEyes(headX: headX, headY: headY, eyeY: eyeY, state: state, outline: outline)
         }
 
         switch character {
         case .gojo:
-            // Gojo Satoru: snowy spiky white hair + black blindfold (glows Six Eyes cyan when working!)
-            drawCollar(primary: Color(red: 0.13, green: 0.15, blue: 0.22), secondary: Color(red: 0.22, green: 0.26, blue: 0.36), neck: fairShade)
-            drawHumanBase(skin: fairSkin, hi: fairHi, shade: fairShade, iris: Color(red: 0.30, green: 0.90, blue: 1.0), drawEyes: false)
-
-            // Iconic black blindfold across hy = 3..4
-            let blindfold = Color(red: 0.10, green: 0.11, blue: 0.16)
-            h(-1, 3, 10, 2, color: blindfold)
-            h(1, 3, 6, 1, color: Color(red: 0.17, green: 0.19, blue: 0.26))
-            // Six Eyes ice-blue glint peeking while actively working!
+            collar(Color(hex: 0x212638), Color(hex: 0x38425C), neck: fair.sh)
+            humanHead(fair, iris: Color(hex: 0x4DE6FF), eyes: false)
+            let w = Color(hex: 0xF2F7FF), sv = Color(hex: 0xC7D6F0)
+            draw([(-1,3,10,2,Color(hex: 0x1A1C29)), (1,3,6,1,Color(hex: 0x2B3042)),
+                  (0,-1,8,4,w), (1,-2,2,1,w), (4,-2,2,1,w), (7,-2,1,1,sv), (0,1,1,2,sv), (7,1,1,2,sv), (3,0,2,1,sv)])
             if state == .working {
-                let glow = (tick % 4 < 2) ? Color(red: 0.45, green: 0.96, blue: 1.0) : Color(red: 0.22, green: 0.78, blue: 1.0)
-                h(2, 4, 1, 1, color: glow)
-                h(5, 4, 1, 1, color: glow)
+                let glow = (tick % 4 < 2) ? Color(hex: 0x73F5FF) : Color(hex: 0x38C7FF)
+                draw([(2,4,1,1,glow), (5,4,1,1,glow)])
             }
-
-            // Spiky snow-white hair towering upward
-            let whiteHair = Color(red: 0.95, green: 0.97, blue: 1.0)
-            let silverShade = Color(red: 0.78, green: 0.84, blue: 0.94)
-            h(0, 0, 8, 3, color: whiteHair)
-            h(0, -1, 8, 1, color: whiteHair)
-            h(1, -2, 2, 1, color: whiteHair)
-            h(4, -2, 2, 1, color: whiteHair)
-            h(7, -2, 1, 1, color: silverShade)
-            h(0, 1, 1, 2, color: silverShade)
-            h(7, 1, 1, 2, color: silverShade)
-            h(3, 0, 2, 1, color: silverShade)
-            return fairSkin
+            return fair.s
 
         case .luffy:
-            // Monkey D. Luffy: golden straw hat + crimson band + black messy hair + scar under eye
-            drawCollar(primary: Color(red: 0.84, green: 0.20, blue: 0.20), secondary: Color(red: 0.98, green: 0.82, blue: 0.28), neck: warmShade)
-            drawHumanBase(skin: warmSkin, hi: fairSkin, shade: warmShade, iris: Color(red: 0.12, green: 0.12, blue: 0.16))
-
-            // Iconic scar under left eye + wide grin
-            h(1, 5, 1, 1, color: Color(red: 0.56, green: 0.24, blue: 0.20))
-            h(2, 6, 4, 1, color: Color(red: 1.0, green: 0.98, blue: 0.96))
-
-            // Messy black hair under straw hat
-            let blackHair = Color(red: 0.13, green: 0.14, blue: 0.18)
-            h(0, 1, 8, 1, color: blackHair)
-            h(0, 2, 2, 1, color: blackHair)
-            h(4, 2, 1, 1, color: blackHair)
-            h(6, 2, 2, 1, color: blackHair)
-            h(-1, 2, 1, 2, color: blackHair)
-            h(8, 2, 1, 2, color: blackHair)
-
-            // Wide straw hat + bright red ribbon
-            let straw = Color(red: 0.96, green: 0.79, blue: 0.30)
-            let strawHi = Color(red: 1.0, green: 0.90, blue: 0.52)
-            let strawShade = Color(red: 0.82, green: 0.62, blue: 0.18)
-            let redRibbon = Color(red: 0.86, green: 0.17, blue: 0.18)
-            h(1, -2, 6, 1, color: strawHi)
-            h(0, -1, 8, 1, color: straw)
-            h(0, 0, 8, 1, color: redRibbon)
-            h(-2, 1, 12, 1, color: straw)
-            h(-2, 1, 2, 1, color: strawShade)
-            h(8, 1, 2, 1, color: strawShade)
-            return warmSkin
+            collar(Color(hex: 0xD63333), Color(hex: 0xFAD147), neck: warm.sh)
+            humanHead(warm, iris: Color(hex: 0x1F1F29))
+            let bk = Color(hex: 0x21242E), st = Color(hex: 0xF5C94D), sh = Color(hex: 0xD19E2E)
+            draw([(1,5,1,1,Color(hex: 0x8F3D33)), (2,6,4,1,Color(hex: 0xFFFAF5)),
+                  (0,1,8,1,bk), (0,2,2,1,bk), (4,2,1,1,bk), (6,2,2,1,bk), (-1,2,1,2,bk), (8,2,1,2,bk),
+                  (1,-2,6,1,Color(hex: 0xFFE685)), (0,-1,8,1,st), (0,0,8,1,Color(hex: 0xDB2B2E)),
+                  (-2,1,12,1,st), (-2,1,2,1,sh), (8,1,2,1,sh)])
+            return warm.s
 
         case .tanjiro:
-            // Tanjiro Kamado: green-and-black checkered haori + burgundy spiky hair + crimson forehead scar
             canvas.px(3, shirtY, 10, 2, color: outline)
             for cx in 0..<8 {
-                let topGreen = (cx % 2 == 0)
-                let green = Color(red: 0.15, green: 0.72, blue: 0.46)
-                let dark = Color(red: 0.11, green: 0.12, blue: 0.16)
-                canvas.px(4 + cx, shirtY, 1, 1, color: topGreen ? green : dark)
-                canvas.px(4 + cx, shirtY + 1, 1, 1, color: topGreen ? dark : green)
+                let g = Color(hex: 0x26B875), d = Color(hex: 0x1C1F29)
+                canvas.px(4 + cx, shirtY, color: cx % 2 == 0 ? g : d)
+                canvas.px(4 + cx, shirtY + 1, color: cx % 2 == 0 ? d : g)
             }
-            canvas.px(7, shirtY, 2, 1, color: fairShade)
-
-            drawHumanBase(skin: fairSkin, hi: fairHi, shade: fairShade, iris: Color(red: 0.58, green: 0.14, blue: 0.22))
-
-            // Iconic burgundy forehead scar on upper-left
-            h(1, 2, 2, 1, color: Color(red: 0.74, green: 0.15, blue: 0.22))
-            h(1, 3, 1, 1, color: Color(red: 0.62, green: 0.12, blue: 0.19))
-
-            // Dark crimson-brown spiky hair
-            let hairDark = Color(red: 0.22, green: 0.10, blue: 0.13)
-            let hairRed = Color(red: 0.54, green: 0.16, blue: 0.22)
-            h(0, 0, 8, 2, color: hairDark)
-            h(0, -1, 2, 1, color: hairRed)
-            h(3, -1, 2, 1, color: hairDark)
-            h(6, -1, 2, 1, color: hairRed)
-            h(3, 1, 2, 1, color: hairRed)
-            h(6, 2, 2, 1, color: hairDark)
-            h(-1, 1, 1, 2, color: hairRed)
-            h(8, 1, 1, 2, color: hairDark)
-            return fairSkin
+            canvas.px(7, shirtY, 2, 1, color: fair.sh)
+            humanHead(fair, iris: Color(hex: 0x942438))
+            let hd = Color(hex: 0x381A21), hr = Color(hex: 0x8A2938)
+            draw([(1,2,2,1,Color(hex: 0xBD2638)), (1,3,1,1,Color(hex: 0x9E1F30)),
+                  (0,0,8,2,hd), (0,-1,2,1,hr), (3,-1,2,1,hd), (6,-1,2,1,hr), (3,1,2,1,hr), (6,2,2,1,hd), (-1,1,1,2,hr), (8,1,1,2,hd)])
+            return fair.s
 
         case .nezuko:
-            // Nezuko Kamado: black hair with orange flame tips + pink ribbon + pink eyes + green bamboo muzzle
-            drawCollar(primary: Color(red: 0.94, green: 0.62, blue: 0.72), secondary: Color(red: 0.50, green: 0.18, blue: 0.24), neck: fairShade)
-            drawHumanBase(skin: fairSkin, hi: fairHi, shade: fairShade, iris: Color(red: 0.98, green: 0.45, blue: 0.68))
-
-            // Iconic green bamboo muzzle across mouth
-            let bamboo = Color(red: 0.26, green: 0.78, blue: 0.44)
-            let bambooShade = Color(red: 0.16, green: 0.56, blue: 0.30)
-            h(2, 6, 4, 1, color: bamboo)
-            h(3, 6, 1, 1, color: Color(red: 0.50, green: 0.92, blue: 0.62))
-            h(1, 6, 1, 1, color: Color(red: 0.78, green: 0.20, blue: 0.24))
-            h(6, 6, 1, 1, color: Color(red: 0.78, green: 0.20, blue: 0.24))
-            h(2, 7, 4, 1, color: bambooShade)
-
-            // Long black hair with orange tips + pink ribbon
-            let black = Color(red: 0.13, green: 0.13, blue: 0.17)
-            let orangeTip = Color(red: 0.95, green: 0.49, blue: 0.20)
-            h(0, 0, 8, 2, color: black)
-            h(0, 2, 2, 1, color: black)
-            h(6, 2, 2, 1, color: black)
-            h(1, 0, 2, 1, color: Color(red: 0.98, green: 0.55, blue: 0.74)) // pink ribbon
-            h(-1, 1, 1, 6, color: black)
-            h(8, 1, 1, 6, color: black)
-            h(-1, 7, 1, 3, color: orangeTip)
-            h(8, 7, 1, 3, color: orangeTip)
-            return fairSkin
+            collar(Color(hex: 0xF09EB8), Color(hex: 0x802E3D), neck: fair.sh)
+            humanHead(fair, iris: Color(hex: 0xFA73AD))
+            let bk = Color(hex: 0x21212B), og = Color(hex: 0xF27D33)
+            draw([(2,6,4,1,Color(hex: 0x42C770)), (3,6,1,1,Color(hex: 0x80EB9E)), (1,6,1,1,Color(hex: 0xC7333D)), (6,6,1,1,Color(hex: 0xC7333D)),
+                  (2,7,4,1,Color(hex: 0x298F4D)), (0,0,8,2,bk), (0,2,2,1,bk), (6,2,2,1,bk), (1,0,2,1,Color(hex: 0xFA8CBD)),
+                  (-1,1,1,6,bk), (8,1,1,6,bk), (-1,7,1,3,og), (8,7,1,3,og)])
+            return fair.s
 
         case .naruto:
-            // Naruto Uzumaki: golden spiky hair + Konoha silver headband + whiskers + orange collar
-            drawCollar(primary: Color(red: 0.96, green: 0.46, blue: 0.12), secondary: Color(red: 0.15, green: 0.16, blue: 0.22), neck: warmShade)
-            drawHumanBase(skin: warmSkin, hi: fairSkin, shade: warmShade, iris: Color(red: 0.22, green: 0.62, blue: 0.96))
-
-            // Whisker marks on cheeks
-            let whisker = Color(red: 0.62, green: 0.40, blue: 0.26)
-            h(0, 5, 1, 1, color: whisker)
-            h(7, 5, 1, 1, color: whisker)
-            h(0, 6, 1, 1, color: whisker)
-            h(7, 6, 1, 1, color: whisker)
-
-            // Konoha navy headband + metallic silver forehead plate
-            let navy = Color(red: 0.15, green: 0.25, blue: 0.46)
-            let metal = Color(red: 0.80, green: 0.85, blue: 0.91)
-            h(0, 1, 8, 2, color: navy)
-            h(2, 1, 4, 2, color: metal)
-            h(3, 1, 2, 1, color: Color(red: 0.94, green: 0.97, blue: 1.0))
-
-            // Spiky golden hair bursting above headband
-            let gold = Color(red: 1.0, green: 0.83, blue: 0.22)
-            let goldHi = Color(red: 1.0, green: 0.94, blue: 0.55)
-            h(0, 0, 8, 1, color: gold)
-            h(0, -1, 2, 1, color: gold)
-            h(2, -2, 2, 2, color: goldHi)
-            h(5, -2, 2, 2, color: gold)
-            h(7, -1, 1, 1, color: goldHi)
-            return warmSkin
+            collar(Color(hex: 0xF5751F), Color(hex: 0x262938), neck: warm.sh)
+            humanHead(warm, iris: Color(hex: 0x389EF5))
+            let wk = Color(hex: 0x9E6642), gd = Color(hex: 0xFFD438), gh = Color(hex: 0xFFF08C)
+            draw([(0,5,1,2,wk), (7,5,1,2,wk), (0,1,8,2,Color(hex: 0x264075)), (2,1,4,2,Color(hex: 0xCCD9E8)), (3,1,2,1,Color(hex: 0xF0F7FF)),
+                  (0,0,8,1,gd), (0,-1,2,1,gd), (2,-2,2,2,gh), (5,-2,2,2,gd), (7,-1,1,1,gh)])
+            return warm.s
 
         case .miku:
-            // Hatsune Miku: turquoise twin-tails + magenta hair ties + cyan eyes
-            drawCollar(primary: Color(red: 0.78, green: 0.81, blue: 0.86), secondary: Color(red: 0.22, green: 0.82, blue: 0.76), neck: fairShade)
-            drawHumanBase(skin: fairSkin, hi: fairHi, shade: fairShade, iris: Color(red: 0.18, green: 0.82, blue: 0.78))
-
-            let teal = Color(red: 0.22, green: 0.82, blue: 0.76)
-            let tealHi = Color(red: 0.52, green: 0.96, blue: 0.90)
-            let tealShade = Color(red: 0.13, green: 0.62, blue: 0.60)
-            let magenta = Color(red: 1.0, green: 0.30, blue: 0.56)
-            let tailBounce = (state == .working && tick % 4 < 2) ? -1 : 0
-
-            h(0, 0, 8, 2, color: teal)
-            h(0, 2, 8, 1, color: teal)
-            h(3, 2, 1, 1, color: fairSkin)
-            h(1, 0, 3, 1, color: tealHi)
-            h(5, 0, 2, 1, color: tealHi)
-            // Square black & magenta hair ties
-            h(-1, 1, 1, 2, color: outline)
-            h(-1, 1, 1, 1, color: magenta)
-            h(8, 1, 1, 2, color: outline)
-            h(8, 1, 1, 1, color: magenta)
-            // Long turquoise twin-tails
-            h(-2, 2 + tailBounce, 1, 8, color: teal)
-            h(-2, 2 + tailBounce, 1, 2, color: tealHi)
-            h(-1, 3 + tailBounce, 1, 6, color: tealShade)
-            h(9, 2 + tailBounce, 1, 8, color: teal)
-            h(9, 2 + tailBounce, 1, 2, color: tealHi)
-            h(8, 3 + tailBounce, 1, 6, color: tealShade)
-            return fairSkin
+            collar(Color(hex: 0xC7CFDB), Color(hex: 0x38D1C2), neck: fair.sh)
+            humanHead(fair, iris: Color(hex: 0x2ED1C7))
+            let tl = Color(hex: 0x38D1C2), th = Color(hex: 0x85F5E6), ts = Color(hex: 0x219E99), mg = Color(hex: 0xFF4D8F)
+            let b = (state == .working && tick % 4 < 2) ? -1 : 0
+            draw([(0,0,8,3,tl), (3,2,1,1,fair.s), (1,0,3,1,th), (5,0,2,1,th),
+                  (-1,1,1,2,outline), (-1,1,1,1,mg), (8,1,1,2,outline), (8,1,1,1,mg),
+                  (-2,2+b,1,8,tl), (-2,2+b,1,2,th), (-1,3+b,1,6,ts), (9,2+b,1,8,tl), (9,2+b,1,2,th), (8,3+b,1,6,ts)])
+            return fair.s
 
         case .frieren:
-            // Frieren: silvery-white twin-tails + pointy elf ears + emerald eyes + white/gold robe
-            drawCollar(primary: Color(red: 0.95, green: 0.96, blue: 0.99), secondary: Color(red: 0.90, green: 0.74, blue: 0.28), neck: fairShade)
-            drawHumanBase(skin: fairSkin, hi: fairHi, shade: fairShade, iris: Color(red: 0.26, green: 0.72, blue: 0.48))
-
-            // Pointy elf ears protruding left and right
-            h(-2, 4, 2, 1, color: fairSkin)
-            h(-2, 4, 1, 1, color: fairHi)
-            h(8, 4, 2, 1, color: fairSkin)
-            h(9, 4, 1, 1, color: fairHi)
-
-            // Silvery-white middle-parted hair + twin-tails
-            let silver = Color(red: 0.92, green: 0.95, blue: 0.99)
-            let silverShade = Color(red: 0.74, green: 0.80, blue: 0.89)
-            h(0, 0, 8, 2, color: silver)
-            h(0, 2, 3, 1, color: silver)
-            h(5, 2, 3, 1, color: silver)
-            h(0, 3, 1, 1, color: silverShade)
-            h(7, 3, 1, 1, color: silverShade)
-            // Side twin-tails below the elf ears
-            h(-1, 1, 1, 3, color: silver)
-            h(8, 1, 1, 3, color: silver)
-            h(-1, 5, 1, 4, color: silverShade)
-            h(8, 5, 1, 4, color: silverShade)
-            return fairSkin
+            collar(Color(hex: 0xF2F5FC), Color(hex: 0xE6BD47), neck: fair.sh)
+            humanHead(fair, iris: Color(hex: 0x42B87A))
+            let sv = Color(hex: 0xEBF2FC), ss = Color(hex: 0xBDCCE3)
+            draw([(-2,4,2,1,fair.s), (-2,4,1,1,fair.hi), (8,4,2,1,fair.s), (9,4,1,1,fair.hi),
+                  (0,0,8,2,sv), (0,2,3,1,sv), (5,2,3,1,sv), (0,3,1,1,ss), (7,3,1,1,ss),
+                  (-1,1,1,3,sv), (8,1,1,3,sv), (-1,5,1,4,ss), (8,5,1,4,ss)])
+            return fair.s
 
         case .anya:
-            // Anya Forger: sakura-pink bob + iconic black/gold cone hair ornaments + bright green eyes
-            drawCollar(primary: Color(red: 0.14, green: 0.14, blue: 0.19), secondary: Color(red: 0.95, green: 0.78, blue: 0.26), neck: fairShade)
-            drawHumanBase(skin: fairSkin, hi: fairHi, shade: fairShade, iris: Color(red: 0.28, green: 0.78, blue: 0.50))
-
-            let pink = Color(red: 0.96, green: 0.63, blue: 0.75)
-            let pinkHi = Color(red: 1.0, green: 0.78, blue: 0.86)
-            let pinkShade = Color(red: 0.84, green: 0.48, blue: 0.62)
-            let gold = Color(red: 0.98, green: 0.82, blue: 0.30)
-
-            // Pink bob hair
-            h(0, 0, 8, 2, color: pink)
-            h(0, 2, 3, 1, color: pink)
-            h(5, 2, 3, 1, color: pink)
-            h(1, 0, 3, 1, color: pinkHi)
-            h(-1, 1, 1, 5, color: pink)
-            h(8, 1, 1, 5, color: pink)
-            h(-1, 5, 1, 1, color: pinkShade)
-            h(8, 5, 1, 1, color: pinkShade)
-
-            // Iconic black-and-gold cone ornaments on top corners
-            h(0, -2, 2, 2, color: outline)
-            h(0, -1, 2, 1, color: gold)
-            h(6, -2, 2, 2, color: outline)
-            h(6, -1, 2, 1, color: gold)
-            return fairSkin
+            collar(Color(hex: 0x242430), Color(hex: 0xF2C742), neck: fair.sh)
+            humanHead(fair, iris: Color(hex: 0x47C780))
+            let pk = Color(hex: 0xF5A1BF), ph = Color(hex: 0xFFC7DB), ps = Color(hex: 0xD67A9E), gd = Color(hex: 0xFAD14D)
+            draw([(0,0,8,2,pk), (0,2,3,1,pk), (5,2,3,1,pk), (1,0,3,1,ph), (-1,1,1,5,pk), (8,1,1,5,pk), (-1,5,1,1,ps), (8,5,1,1,ps),
+                  (0,-2,2,2,outline), (0,-1,2,1,gd), (6,-2,2,2,outline), (6,-1,2,1,gd)])
+            return fair.s
 
         case .goku:
-            // Son Goku: transforms into SUPER SAIYAN (golden hair + teal eyes) while `.working`!
-            let superSaiyan = (state == .working)
-            drawCollar(primary: Color(red: 0.96, green: 0.42, blue: 0.10), secondary: Color(red: 0.16, green: 0.34, blue: 0.78), neck: warmShade)
-            let eyeColor = superSaiyan ? Color(red: 0.18, green: 0.92, blue: 0.72) : Color(red: 0.10, green: 0.11, blue: 0.15)
-            drawHumanBase(skin: warmSkin, hi: fairSkin, shade: warmShade, iris: eyeColor)
-
-            let hairMain = superSaiyan ? Color(red: 1.0, green: 0.88, blue: 0.22) : Color(red: 0.12, green: 0.13, blue: 0.17)
-            let hairHi = superSaiyan ? Color(red: 1.0, green: 0.97, blue: 0.68) : Color(red: 0.25, green: 0.27, blue: 0.34)
-
-            // Iconic tall dramatic spiky Goku hair
-            h(0, 0, 8, 2, color: hairMain)
-            h(0, 2, 2, 1, color: hairMain)
-            h(6, 2, 2, 1, color: hairMain)
-            h(3, 2, 2, 1, color: hairMain)
-            h(-1, -1, 2, 2, color: hairMain)
-            h(7, -1, 2, 2, color: hairMain)
-            h(1, -2, 2, 2, color: hairHi)
-            h(3, -3, 2, 3, color: hairMain)
-            h(4, -3, 1, 2, color: hairHi)
-            h(5, -2, 2, 2, color: hairMain)
-            return warmSkin
+            let ssj = (state == .working)
+            collar(Color(hex: 0xF56B1A), Color(hex: 0x2957C7), neck: warm.sh)
+            humanHead(warm, iris: ssj ? Color(hex: 0x2EEBB8) : Color(hex: 0x1A1C26))
+            let hm = ssj ? Color(hex: 0xFFE038) : Color(hex: 0x1F212B)
+            let hh = ssj ? Color(hex: 0xFFF7AD) : Color(hex: 0x404557)
+            draw([(0,0,8,2,hm), (0,2,2,1,hm), (3,2,2,1,hm), (6,2,2,1,hm), (-1,-1,2,2,hm), (7,-1,2,2,hm),
+                  (1,-2,2,2,hh), (3,-3,2,3,hm), (4,-3,1,2,hh), (5,-2,2,2,hm)])
+            return warm.s
 
         case .pikachu:
-            // Pikachu: bright electric yellow block head + black-tipped ears + red electric cheeks!
-            let yellow = Color(red: 1.0, green: 0.85, blue: 0.20)
-            let yellowHi = Color(red: 1.0, green: 0.94, blue: 0.48)
-            let yellowShade = Color(red: 0.88, green: 0.68, blue: 0.10)
-            drawCollar(primary: yellow, secondary: yellowShade, neck: yellow)
-
-            // Head cube
-            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
-            h(0, 0, 8, 8, color: yellow)
-            h(1, 1, 3, 1, color: yellowHi)
-            h(0, 7, 8, 1, color: yellowShade)
-
-            // Tall pointy ears with iconic black tips
-            h(0, -2, 2, 1, color: outline)
-            h(0, -1, 2, 1, color: yellow)
-            h(6, -2, 2, 1, color: outline)
-            h(6, -1, 2, 1, color: yellow)
-
-            // Shiny black eyes (or sleeping eyelids)
-            if state == .idle {
-                h(1, 4, 2, 1, color: outline)
-                h(5, 4, 2, 1, color: outline)
-            } else {
-                h(1, 3, 2, 2, color: outline)
-                h(5, 3, 2, 2, color: outline)
-                h(1, 3, 1, 1, color: .white)
-                h(5, 3, 1, 1, color: .white)
-            }
-
-            // Tiny nose + cute smile
-            h(3, 5, 2, 1, color: outline)
-            h(2, 6, 4, 1, color: Color(red: 0.55, green: 0.24, blue: 0.16))
-
-            // Iconic bright red electric cheeks (spark bright when working!)
-            let cheekColor = (state == .working && tick % 3 == 0)
-                ? Color(red: 1.0, green: 0.46, blue: 0.24)
-                : Color(red: 0.96, green: 0.22, blue: 0.20)
-            h(0, 5, 2, 2, color: cheekColor)
-            h(6, 5, 2, 2, color: cheekColor)
-            return yellow
+            let y = Color(hex: 0xFFD933), ys = Color(hex: 0xE0AD1A)
+            collar(y, ys, neck: y)
+            mascotHead(fill: y, shade: ys, hi: (1,1,3,1,Color(hex: 0xFFF07A)))
+            let ck = (state == .working && tick % 3 == 0) ? Color(hex: 0xFF753D) : Color(hex: 0xF53833)
+            draw([(0,-2,2,1,outline), (0,-1,2,1,y), (6,-2,2,1,outline), (6,-1,2,1,y),
+                  (3,5,2,1,outline), (2,6,4,1,Color(hex: 0x8C3D29)), (0,5,2,2,ck), (6,5,2,2,ck)])
+            return y
 
         case .chopper:
-            // Tony Tony Chopper: pink X hat + brown reindeer antlers + tan fur + iconic blue nose!
-            let fur = Color(red: 0.84, green: 0.64, blue: 0.44)
-            let furHi = Color(red: 0.93, green: 0.76, blue: 0.58)
-            let furShade = Color(red: 0.68, green: 0.48, blue: 0.30)
-            drawCollar(primary: Color(red: 0.82, green: 0.22, blue: 0.26), secondary: furShade, neck: fur)
-
+            let fur = Color(hex: 0xD6A370), fs = Color(hex: 0xAD7A4D), ant = Color(hex: 0x70472E)
+            collar(Color(hex: 0xD13842), fs, neck: fur)
             canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
-            h(0, 0, 8, 8, color: fur)
-            h(1, 2, 6, 4, color: furHi)
-            h(0, 7, 8, 1, color: furShade)
-
-            // Eyes
-            drawAnimeEyes(on: canvas, headX: headX, headY: headY, iris: outline, state: state, tick: tick, outline: outline)
-
-            // Iconic bright blue reindeer nose + cute mouth
-            h(3, 5, 2, 1, color: Color(red: 0.20, green: 0.52, blue: 0.96))
-            h(3, 6, 2, 1, color: Color(red: 0.54, green: 0.28, blue: 0.22))
-
-            // Brown antlers sticking out on both sides of the hat
-            let antler = Color(red: 0.44, green: 0.28, blue: 0.18)
-            h(-2, -1, 2, 1, color: antler)
-            h(-2, -2, 1, 1, color: antler)
-            h(8, -1, 2, 1, color: antler)
-            h(9, -2, 1, 1, color: antler)
-
-            // Bright pink top hat + crisp white X
-            let hatPink = Color(red: 0.94, green: 0.43, blue: 0.61)
-            let hatShade = Color(red: 0.78, green: 0.30, blue: 0.48)
-            h(0, -2, 8, 3, color: hatPink)
-            h(-1, 1, 10, 1, color: hatShade)
-            // White X cross on front of hat
-            h(2, -2, 1, 1, color: .white)
-            h(5, -2, 1, 1, color: .white)
-            h(3, -1, 2, 1, color: .white)
-            h(2, 0, 1, 1, color: .white)
-            h(5, 0, 1, 1, color: .white)
+            draw([(0,0,8,8,fur), (1,2,6,4,Color(hex: 0xEDC294)), (0,7,8,1,fs),
+                  (3,5,2,1,Color(hex: 0x3385F5)), (3,6,2,1,Color(hex: 0x8A4738)),
+                  (-2,-1,2,1,ant), (-2,-2,1,1,ant), (8,-1,2,1,ant), (9,-2,1,1,ant),
+                  (0,-2,8,3,Color(hex: 0xF06E9C)), (-1,1,10,1,Color(hex: 0xC74D7A)),
+                  (2,-2,1,1,.white), (5,-2,1,1,.white), (3,-1,2,1,.white), (2,0,1,1,.white), (5,0,1,1,.white)])
+            canvas.drawBlockEyes(headX: headX, headY: headY, iris: outline, state: state, tick: tick, outline: outline)
             return fur
 
         case .pochita:
-            // Pochita (Chainsaw Man): adorable bright orange block puppy + metallic forehead chainsaw!
-            let orange = Color(red: 1.0, green: 0.49, blue: 0.16)
-            let orangeHi = Color(red: 1.0, green: 0.66, blue: 0.36)
-            let orangeShade = Color(red: 0.82, green: 0.34, blue: 0.08)
-            drawCollar(primary: orange, secondary: orangeShade, neck: orange)
-
-            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
-            h(0, 0, 8, 8, color: orange)
-            h(1, 1, 6, 2, color: orangeHi)
-            h(0, 7, 8, 1, color: orangeShade)
-
-            // Cute little dog ears on top-left and top-right
-            h(0, -1, 2, 1, color: orangeShade)
-            h(6, -1, 2, 1, color: orangeShade)
-
-            // Shiny adorable puppy eyes
-            if state == .idle {
-                h(1, 4, 2, 1, color: outline)
-                h(5, 4, 2, 1, color: outline)
-            } else {
-                h(1, 4, 2, 2, color: outline)
-                h(5, 4, 2, 2, color: outline)
-                h(1, 4, 1, 1, color: .white)
-                h(5, 4, 1, 1, color: .white)
-            }
-
-            // Cute ':3' puppy mouth
-            h(3, 6, 2, 1, color: .white)
-            h(3, 5, 2, 1, color: orangeShade)
-
-            // Iconic metallic silver chainsaw blade sticking straight up from forehead!
+            let og = Color(hex: 0xFF7D29), os = Color(hex: 0xD15714)
+            collar(og, os, neck: og)
+            mascotHead(fill: og, shade: os, hi: (1,1,6,2,Color(hex: 0xFFA85C)), eyeY: 4)
             let rev = (state == .working && tick % 2 == 0)
-            let bladeMetal = rev ? Color(red: 0.88, green: 0.93, blue: 0.98) : Color(red: 0.65, green: 0.71, blue: 0.79)
-            let bladeEdge = rev ? Color(red: 0.25, green: 0.28, blue: 0.34) : outline
-            h(2, -3, 1, 4, color: bladeEdge)
-            h(5, -3, 1, 4, color: bladeEdge)
-            h(3, -3, 2, 5, color: bladeMetal)
-            h(3, 1, 2, 1, color: Color(red: 0.30, green: 0.34, blue: 0.40))
-            return orange
+            let bm = rev ? Color(hex: 0xE0EDFA) : Color(hex: 0xA6B5C9), be = rev ? Color(hex: 0x404757) : outline
+            draw([(0,-1,2,1,os), (6,-1,2,1,os), (3,6,2,1,.white), (3,5,2,1,os),
+                  (2,-3,1,4,be), (5,-3,1,4,be), (3,-3,2,5,bm), (3,1,2,1,Color(hex: 0x4D5766))])
+            return og
 
         case .chiikawa:
-            // Chiikawa (吉伊卡哇): chubby snow-white critter, tiny rounded ears, rosy cheeks & pink bear pochette!
-            let fur = Color(red: 0.99, green: 0.99, blue: 0.98)
-            let furShade = Color(red: 0.90, green: 0.88, blue: 0.86)
-            let pinkCheek = Color(red: 0.99, green: 0.68, blue: 0.75)
-            let pochette = Color(red: 0.96, green: 0.56, blue: 0.68)
-            drawCollar(primary: fur, secondary: pochette, neck: fur)
-            // Signature diagonal pink pochette bag detail on collar
-            canvas.px(9, shirtY, 2, 2, color: pochette)
-
-            // Cute tiny rounded white ears on top corners with crisp dark outline cap
-            h(0, -3, 2, 1, color: outline)
-            h(-1, -2, 3, 2, color: outline)
-            h(0, -2, 2, 2, color: fur)
-            h(6, -3, 2, 1, color: outline)
-            h(6, -2, 3, 2, color: outline)
-            h(6, -2, 2, 2, color: fur)
-
-            // Round chubby white head
-            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
-            h(0, 0, 8, 8, color: fur)
-            h(0, 7, 8, 1, color: furShade)
-            // Connect ears cleanly into head
-            h(0, -1, 2, 1, color: fur)
-            h(6, -1, 2, 1, color: fur)
-
-            // Tiny soft eyebrows
-            h(1, 2, 1, 1, color: Color(red: 0.52, green: 0.46, blue: 0.45))
-            h(6, 2, 1, 1, color: Color(red: 0.52, green: 0.46, blue: 0.45))
-
-            // Big glossy round eyes (closed when idle)
-            if state == .idle {
-                h(1, 4, 2, 1, color: outline)
-                h(5, 4, 2, 1, color: outline)
-            } else {
-                h(1, 3, 2, 2, color: outline)
-                h(5, 3, 2, 2, color: outline)
-                h(1, 3, 1, 1, color: .white)
-                h(5, 3, 1, 1, color: .white)
-            }
-
-            // Soft sakura pink cheeks + tiny `w` smile
-            h(0, 5, 2, 1, color: pinkCheek)
-            h(6, 5, 2, 1, color: pinkCheek)
-            h(3, 5, 2, 1, color: outline)
-            if state == .working && tick % 2 == 0 {
-                // Excited tiny open mouth while working!
-                h(3, 6, 2, 1, color: Color(red: 0.96, green: 0.52, blue: 0.58))
-            }
+            let fur = Color(hex: 0xFCFCFA), pk = Color(hex: 0xFCADBF), poc = Color(hex: 0xF58FAD), br = Color(hex: 0x857573)
+            collar(fur, poc, neck: fur)
+            canvas.px(9, shirtY, 2, 2, color: poc)
+            draw([(0,-3,2,1,outline), (-1,-2,3,2,outline), (0,-2,2,2,fur), (6,-3,2,1,outline), (6,-2,3,2,outline), (6,-2,2,2,fur)])
+            mascotHead(fill: fur, shade: Color(hex: 0xE6E0DB))
+            draw([(0,-1,2,1,fur), (6,-1,2,1,fur), (1,2,1,1,br), (6,2,1,1,br), (0,5,2,1,pk), (6,5,2,1,pk), (3,5,2,1,outline)])
+            if state == .working && tick % 2 == 0 { draw([(3,6,2,1,Color(hex: 0xF58594))]) }
             return fur
 
         case .hachiware:
-            // Hachiware (小八貓): snow-white cat with iconic sky-blue `八` parted bangs & blue cat ears!
-            let fur = Color(red: 0.99, green: 0.99, blue: 1.0)
-            let furShade = Color(red: 0.87, green: 0.91, blue: 0.96)
-            let skyBlue = Color(red: 0.43, green: 0.72, blue: 0.95)
-            let deepBlue = Color(red: 0.28, green: 0.54, blue: 0.82)
-            let pinkCheek = Color(red: 0.99, green: 0.68, blue: 0.75)
-            drawCollar(primary: fur, secondary: skyBlue, neck: fur)
-
-            // Pointy sky-blue cat ears
-            h(0, -3, 2, 2, color: outline)
-            h(0, -2, 2, 2, color: skyBlue)
-            h(0, -2, 1, 1, color: deepBlue)
-            h(6, -3, 2, 2, color: outline)
-            h(6, -2, 2, 2, color: skyBlue)
-            h(7, -2, 1, 1, color: deepBlue)
-
-            // Head base
-            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
-            h(0, 0, 8, 8, color: fur)
-            h(0, 7, 8, 1, color: furShade)
-
-            // Iconic sky-blue `八` parted forehead bangs (leaving crisp white V in center!)
-            h(0, 0, 3, 2, color: skyBlue)
-            h(0, 2, 2, 1, color: skyBlue)
-            h(5, 0, 3, 2, color: skyBlue)
-            h(6, 2, 2, 1, color: skyBlue)
-            h(0, 0, 1, 2, color: deepBlue)
-            h(7, 0, 1, 2, color: deepBlue)
-
-            // Expressive shiny cat eyes
-            if state == .idle {
-                h(1, 4, 2, 1, color: outline)
-                h(5, 4, 2, 1, color: outline)
-            } else {
-                h(1, 3, 2, 2, color: outline)
-                h(5, 3, 2, 2, color: outline)
-                h(1, 3, 1, 1, color: .white)
-                h(5, 3, 1, 1, color: .white)
-            }
-
-            // Rosy cheeks + cheerful `:3` cat mouth
-            h(0, 5, 1, 1, color: pinkCheek)
-            h(7, 5, 1, 1, color: pinkCheek)
-            h(3, 5, 2, 1, color: outline)
-            h(3, 6, 2, 1, color: Color(red: 0.96, green: 0.56, blue: 0.62))
+            let fur = Color(hex: 0xFCFCFF), sb = Color(hex: 0x6EB8F2), db = Color(hex: 0x478AD1), pk = Color(hex: 0xFCADBF)
+            collar(fur, sb, neck: fur)
+            draw([(0,-3,2,2,outline), (0,-2,2,2,sb), (0,-2,1,1,db), (6,-3,2,2,outline), (6,-2,2,2,sb), (7,-2,1,1,db)])
+            mascotHead(fill: fur, shade: Color(hex: 0xDEE8F5))
+            draw([(0,0,3,2,sb), (0,2,2,1,sb), (5,0,3,2,sb), (6,2,2,1,sb), (0,0,1,2,db), (7,0,1,2,db),
+                  (0,5,1,1,pk), (7,5,1,1,pk), (3,5,2,1,outline), (3,6,2,1,Color(hex: 0xF58F9E))])
             return fur
 
         case .usagi:
-            // Usagi (烏薩奇): creamy-yellow chaotic bunny with tall upright pink-lined ears & Yaha! grin!
-            let cream = Color(red: 1.0, green: 0.93, blue: 0.66)
-            let creamHi = Color(red: 1.0, green: 0.97, blue: 0.82)
-            let creamShade = Color(red: 0.92, green: 0.80, blue: 0.46)
-            let earPink = Color(red: 0.98, green: 0.67, blue: 0.72)
-            let peachCheek = Color(red: 0.99, green: 0.64, blue: 0.62)
-            drawCollar(primary: cream, secondary: creamShade, neck: cream)
-
-            // Iconic tall upright bunny ears with pastel pink inner ears and crisp outline cap!
-            h(1, -4, 2, 1, color: outline)
-            h(0, -3, 3, 3, color: outline)
-            h(1, -3, 2, 3, color: cream)
-            h(1, -2, 1, 2, color: earPink)
-            h(5, -4, 2, 1, color: outline)
-            h(5, -3, 3, 3, color: outline)
-            h(5, -3, 2, 3, color: cream)
-            h(6, -2, 1, 2, color: earPink)
-
-            // Chubby cream-yellow bunny head
-            canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
-            h(0, 0, 8, 8, color: cream)
-            h(1, 0, 6, 2, color: creamHi)
-            h(0, 7, 8, 1, color: creamShade)
-            // Seamless ear base into head
-            h(1, -1, 2, 1, color: cream)
-            h(5, -1, 2, 1, color: cream)
-
-            // Mischievous tiny eyebrows
-            h(1, 2, 2, 1, color: Color(red: 0.58, green: 0.42, blue: 0.24))
-            h(5, 2, 2, 1, color: Color(red: 0.58, green: 0.42, blue: 0.24))
-
-            // High-energy shiny eyes (closed when idle)
-            if state == .idle {
-                h(1, 4, 2, 1, color: outline)
-                h(5, 4, 2, 1, color: outline)
-            } else {
-                h(1, 3, 2, 2, color: outline)
-                h(5, 3, 2, 2, color: outline)
-                h(1, 3, 1, 1, color: .white)
-                h(5, 3, 1, 1, color: .white)
-            }
-
-            // Bright peachy cheeks + energetic Usagi grin (`呀哈!` open mouth when working!)
-            h(0, 5, 2, 1, color: peachCheek)
-            h(6, 5, 2, 1, color: peachCheek)
+            let cr = Color(hex: 0xFFEDA8), cs = Color(hex: 0xEBCC75), ep = Color(hex: 0xFAABB8), pc = Color(hex: 0xFCA39E), br = Color(hex: 0x946B3D)
+            collar(cr, cs, neck: cr)
+            draw([(1,-4,2,1,outline), (0,-3,3,3,outline), (1,-3,2,3,cr), (1,-2,1,2,ep),
+                  (5,-4,2,1,outline), (5,-3,3,3,outline), (5,-3,2,3,cr), (6,-2,1,2,ep)])
+            mascotHead(fill: cr, shade: cs, hi: (1,0,6,2,Color(hex: 0xFFF7D1)))
+            draw([(1,-1,2,1,cr), (5,-1,2,1,cr), (1,2,2,1,br), (5,2,2,1,br), (0,5,2,1,pc), (6,5,2,1,pc)])
             if state == .working {
-                h(2, 5, 4, 1, color: outline)
-                h(3, 6, 2, 1, color: Color(red: 0.96, green: 0.42, blue: 0.48))
+                draw([(2,5,4,1,outline), (3,6,2,1,Color(hex: 0xF56B7A))])
             } else {
-                h(3, 5, 2, 1, color: outline)
-                h(3, 6, 2, 1, color: Color(red: 0.92, green: 0.52, blue: 0.54))
+                draw([(3,5,2,1,outline), (3,6,2,1,Color(hex: 0xEB858A))])
             }
-            return cream
-        }
-    }
-
-    private static func drawAnimeEyes(
-        on canvas: PixelCanvas,
-        headX: Int,
-        headY: Int,
-        iris: Color,
-        state: AgentState,
-        tick: Int,
-        outline: Color
-    ) {
-        switch state {
-        case .working:
-            canvas.px(headX + 1, headY + 4, 1, 1, color: .white)
-            canvas.px(headX + 2, headY + 4, 1, 1, color: iris)
-            canvas.px(headX + 5, headY + 4, 1, 1, color: iris)
-            canvas.px(headX + 6, headY + 4, 1, 1, color: .white)
-
-        case .waiting:
-            let isBlinking = (tick % 26) == 0
-            if isBlinking {
-                canvas.px(headX + 1, headY + 4, 2, 1, color: outline)
-                canvas.px(headX + 5, headY + 4, 2, 1, color: outline)
-            } else {
-                let lookRight = (tick / 10) % 2 == 0
-                if lookRight {
-                    canvas.px(headX + 1, headY + 4, 1, 1, color: .white)
-                    canvas.px(headX + 2, headY + 4, 1, 1, color: iris)
-                    canvas.px(headX + 5, headY + 4, 1, 1, color: .white)
-                    canvas.px(headX + 6, headY + 4, 1, 1, color: iris)
-                } else {
-                    canvas.px(headX + 1, headY + 4, 1, 1, color: iris)
-                    canvas.px(headX + 2, headY + 4, 1, 1, color: .white)
-                    canvas.px(headX + 5, headY + 4, 1, 1, color: iris)
-                    canvas.px(headX + 6, headY + 4, 1, 1, color: .white)
-                }
-            }
-
-        case .idle:
-            canvas.px(headX + 1, headY + 4, 2, 1, color: outline)
-            canvas.px(headX + 5, headY + 4, 2, 1, color: outline)
+            return cr
         }
     }
 }

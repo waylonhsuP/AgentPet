@@ -1,8 +1,7 @@
 import Foundation
 
-/// Read-only utility for inspecting the tail of large JSONL/text log files and their mtime.
+/// Read-only utilities for JSONL/log inspection, recursive log discovery, and shared provider status helpers.
 public enum LogTailReader {
-    /// Result of a read-only tail inspection.
     public struct TailResult: Sendable {
         public let lines: [String]
         public let modificationDate: Date
@@ -13,72 +12,128 @@ public enum LogTailReader {
         }
     }
 
-    /// Reads at most `maxBytes` from the end of `url` along with its file modification time.
-    /// Never modifies or locks the file.
-    public static func readTail(of url: URL, maxBytes: Int = 65_536) -> TailResult? {
-        let fm = FileManager.default
-        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-              let mtime = attrs[.modificationDate] as? Date else {
-            return nil
-        }
+    static let ignoredExecutables: Set<String> = [
+        "ps", "lsof", "grep", "egrep", "fgrep", "rg", "ag",
+        "tail", "head", "cat", "less", "more", "awk", "sed",
+        "vi", "vim", "nvim", "nano", "emacs", "code", "open",
+        "sh", "zsh", "bash", "fish"
+    ]
 
+    static let waitingAfterTurnSeconds: TimeInterval = 30
+    static let waitingForApprovalSeconds: TimeInterval = 180
+
+    /// Reads at most `maxBytes` from the end of `url` along with its file modification time.
+    public static func readTail(of url: URL, maxBytes: Int = 65_536) -> TailResult? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mtime = attrs[.modificationDate] as? Date else { return nil }
         let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         guard let handle = try? FileHandle(forReadingFrom: url) else {
             return TailResult(lines: [], modificationDate: mtime)
         }
         defer { try? handle.close() }
 
-        let readOffset: UInt64
-        let didSeek: Bool
-        if fileSize > UInt64(maxBytes) {
-            readOffset = fileSize - UInt64(maxBytes)
-            didSeek = true
-        } else {
-            readOffset = 0
-            didSeek = false
-        }
-
+        let didSeek = fileSize > UInt64(maxBytes)
         do {
-            if didSeek {
-                try handle.seek(toOffset: readOffset)
-            }
+            if didSeek { try handle.seek(toOffset: fileSize - UInt64(maxBytes)) }
             guard let data = try handle.readToEnd(), !data.isEmpty else {
                 return TailResult(lines: [], modificationDate: mtime)
             }
-            let text = String(decoding: data, as: UTF8.self)
-            var lines = text
+            var lines = String(decoding: data, as: UTF8.self)
                 .split(whereSeparator: \.isNewline)
                 .map(String.init)
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-
-            // Drop the first line if we started mid-file and it might be truncated.
-            if didSeek && lines.count > 1 {
-                lines.removeFirst()
-            }
+            if didSeek && lines.count > 1 { lines.removeFirst() }
             return TailResult(lines: lines, modificationDate: mtime)
         } catch {
             return TailResult(lines: [], modificationDate: mtime)
         }
     }
 
-    /// Parses a JSON line into a dictionary if valid.
     public static func parseJSONObject(_ line: String) -> [String: Any]? {
         guard let data = line.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return obj
     }
 
-    /// Formats a relative age like "3s 前" or "2m 前" for tooltip display.
     public static func formatAge(_ seconds: TimeInterval) -> String {
         let clamped = max(0, Int(seconds))
-        if clamped < 60 {
-            return "\(clamped)s 前"
-        } else if clamped < 3600 {
-            return "\(clamped / 60)m 前"
-        } else {
-            return "\(clamped / 3600)h 前"
+        if clamped < 60 { return "\(clamped)s 前" }
+        if clamped < 3600 { return "\(clamped / 60)m 前" }
+        return "\(clamped / 3600)h 前"
+    }
+
+    /// Recursively collects matching files up to `maxDepth` with their modification dates.
+    static func collectFiles(
+        in directory: URL,
+        maxDepth: Int,
+        includeHidden: Bool = false,
+        matching predicate: (URL) -> Bool
+    ) -> [(url: URL, mtime: Date)] {
+        var results: [(url: URL, mtime: Date)] = []
+        func walk(_ dir: URL, depth: Int) {
+            guard depth <= maxDepth else { return }
+            let options: FileManager.DirectoryEnumerationOptions = includeHidden ? [] : [.skipsHiddenFiles]
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey],
+                options: options
+            ) else { return }
+            for url in items {
+                let name = url.lastPathComponent
+                if name == "." || name == ".." { continue }
+                let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey])
+                if vals?.isDirectory == true {
+                    walk(url, depth: depth + 1)
+                } else if vals?.isRegularFile == true && predicate(url) {
+                    results.append((url: url, mtime: vals?.contentModificationDate ?? .distantPast))
+                }
+            }
         }
+        walk(directory, depth: 0)
+        return results
+    }
+
+    /// Shared status snapshot helper encoding common working -> waiting -> idle age tiers.
+    static func timedSnapshot(
+        age: TimeInterval,
+        mtime: Date,
+        source: String,
+        workingWindow: TimeInterval = 0,
+        workingDetail: String = "",
+        waitingWindow: TimeInterval = 0,
+        waitingDetail: String = ""
+    ) -> AgentStatusSnapshot {
+        let ageText = formatAge(age)
+        if workingWindow > 0 && age < workingWindow {
+            return AgentStatusSnapshot(state: .working, detail: "\(workingDetail)（\(ageText)）", source: source, lastActivity: mtime)
+        }
+        if waitingWindow > 0 && age < waitingWindow {
+            return AgentStatusSnapshot(state: .waiting, detail: "\(waitingDetail)（\(ageText)）", source: source, lastActivity: mtime)
+        }
+        return AgentStatusSnapshot(state: .idle, detail: "已閒置（\(ageText)）", source: source, lastActivity: mtime)
+    }
+
+    static func inspectLogStatus(
+        latestLog: URL?,
+        process: ProcessEntry,
+        isResumed: Bool,
+        missingDetail: String,
+        unreadableDetail: String,
+        source: String,
+        evaluate: ([String], Date) -> AgentStatusSnapshot
+    ) -> AgentStatusSnapshot {
+        guard let latestLog else {
+            let isFresh = process.startedAt != nil && !isResumed
+            return AgentStatusSnapshot(
+                state: .idle,
+                detail: isFresh ? "新對話待機中" : missingDetail,
+                source: source,
+                lastActivity: process.startedAt
+            )
+        }
+        guard let tail = readTail(of: latestLog) else {
+            return AgentStatusSnapshot(state: .idle, detail: unreadableDetail, source: source, lastActivity: nil)
+        }
+        return evaluate(tail.lines, tail.modificationDate)
     }
 }

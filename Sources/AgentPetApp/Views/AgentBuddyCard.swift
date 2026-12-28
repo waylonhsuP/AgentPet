@@ -2,30 +2,7 @@ import AppKit
 import SwiftUI
 import AgentPetCore
 
-/// Lightweight NSMenuItem subclass executing a closure on `@MainActor`.
-@MainActor
-private final class ActionMenuItem: NSMenuItem {
-    private let handler: () -> Void
-
-    init(title: String, isChecked: Bool = false, handler: @escaping () -> Void) {
-        self.handler = handler
-        super.init(title: title, action: #selector(invoke), keyEquivalent: "")
-        self.target = self
-        self.state = isChecked ? .on : .off
-    }
-
-    @available(*, unavailable)
-    required init(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    @objc private func invoke() {
-        handler()
-    }
-}
-
-/// Renders a single Minecraft/Anime-face agent buddy with project folder label, left-click mini chat,
-/// drag-to-move, hover details, and right-click quick actions.
+/// Renders a single agent buddy with project label, left-click mini chat, drag-to-move, hover details, and right-click menu.
 struct AgentBuddyCard: View {
     let agent: AgentInstance
     let onHoverEnter: (AgentInstance, NSRect) -> Void
@@ -47,41 +24,28 @@ struct AgentBuddyCard: View {
     @State private var isHovered = false
     @State private var clickPulse = false
 
-    private var isIdleUnread: Bool {
-        agent.state == .idle && agent.hasUnread
-    }
+    private var isIdleUnread: Bool { agent.state == .idle && agent.hasUnread }
+    private var isHighlighted: Bool { isIdleUnread || agent.state == .working }
 
     private var stateDotColor: Color {
-        if isIdleUnread {
-            return Color(red: 1.0, green: 0.30, blue: 0.38)
-        }
+        if isIdleUnread { return Color(hex: 0xFF4D61) }
         switch agent.state {
-        case .working: return Color(red: 0.30, green: 0.90, blue: 0.56)
-        case .waiting: return Color(red: 1.0, green: 0.80, blue: 0.25)
-        case .idle: return Color(red: 0.65, green: 0.72, blue: 0.85)
+        case .working: return Color(hex: 0x4DE68F)
+        case .waiting: return Color(hex: 0xFFCC40)
+        case .idle:    return Color(hex: 0xA6B8D9)
         }
     }
 
     private var pillBorderColor: Color {
-        if isHovered {
-            return agent.theme.accentColor.swiftUIColor.opacity(0.95)
-        }
-        if isIdleUnread {
-            return Color(red: 1.0, green: 0.34, blue: 0.42).opacity(0.95)
-        }
-        if agent.state == .working {
-            return Color(red: 0.28, green: 0.90, blue: 0.56).opacity(0.90)
-        }
+        if isHovered { return agent.theme.accentColor.swiftUIColor.opacity(0.95) }
+        if isIdleUnread { return Color(hex: 0xFF576B, opacity: 0.95) }
+        if agent.state == .working { return Color(hex: 0x47E68F, opacity: 0.90) }
         return agent.theme.bodyPrimary.swiftUIColor.opacity(0.45)
     }
 
     private var pillBackgroundColor: Color {
-        if isIdleUnread {
-            return Color(red: 0.26, green: 0.08, blue: 0.12).opacity(isHovered ? 0.92 : 0.82)
-        }
-        if agent.state == .working {
-            return Color(red: 0.06, green: 0.22, blue: 0.14).opacity(isHovered ? 0.92 : 0.82)
-        }
+        if isIdleUnread { return Color(hex: 0x42141F, opacity: isHovered ? 0.92 : 0.82) }
+        if agent.state == .working { return Color(hex: 0x0F3824, opacity: isHovered ? 0.92 : 0.82) }
         return Color.black.opacity(isHovered ? 0.84 : 0.66)
     }
 
@@ -93,55 +57,24 @@ struct AgentBuddyCard: View {
                 .animation(.easeOut(duration: 0.10), value: clickPulse)
 
             HStack(spacing: 4) {
-                Circle()
-                    .fill(stateDotColor)
-                    .frame(width: (isIdleUnread || agent.state == .working) ? 6 : 5, height: (isIdleUnread || agent.state == .working) ? 6 : 5)
-
+                Circle().fill(stateDotColor).frame(width: isHighlighted ? 6 : 5, height: isHighlighted ? 6 : 5)
                 Text(agent.projectLabel)
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    .font(.system(size: 10, weight: .semibold, design: .rounded)).foregroundColor(.white)
+                    .lineLimit(1).truncationMode(.middle)
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
-            .background(
-                Capsule()
-                    .fill(pillBackgroundColor)
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(
-                                pillBorderColor,
-                                lineWidth: (isIdleUnread || agent.state == .working) ? 1.3 : 1.0
-                            )
-                    )
-            )
+            .padding(.horizontal, 7).padding(.vertical, 2.5)
+            .glassPill(fill: pillBackgroundColor, stroke: pillBorderColor, lineWidth: isHighlighted ? 1.3 : 1.0)
             .frame(maxWidth: 92)
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 4)
+        .padding(4)
         .overlay(
             AlwaysActiveHoverArea(
-                onHoverEnter: { screenRect in
-                    isHovered = true
-                    onHoverEnter(agent, screenRect)
-                },
-                onHoverExit: {
-                    isHovered = false
-                    onHoverExit(agent.id)
-                },
-                onClick: { screenRect in
-                    triggerClickPulse()
-                    onOpenChat(agent, screenRect)
-                },
-                onDragStart: {
-                    isHovered = false
-                    onDragStart()
-                },
+                onHoverEnter: { isHovered = true; onHoverEnter(agent, $0) },
+                onHoverExit: { isHovered = false; onHoverExit(agent.id) },
+                onClick: { triggerClickPulse(); onOpenChat(agent, $0) },
+                onDragStart: { isHovered = false; onDragStart() },
                 onDragEnd: onDragEnd,
-                onRightClick: { event, view in
-                    showContextMenu(event: event, in: view)
-                }
+                onRightClick: { showContextMenu(event: $0, in: $1) }
             )
         )
     }
@@ -149,120 +82,60 @@ struct AgentBuddyCard: View {
     @MainActor
     private func triggerClickPulse() {
         clickPulse = true
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            clickPulse = false
-        }
+        Task { @MainActor in try? await Task.sleep(nanoseconds: 120_000_000); clickPulse = false }
     }
 
     @MainActor
     private func showContextMenu(event: NSEvent, in view: NSView) {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
+        let menu = NSMenu(); menu.autoenablesItems = false
+        func addSubmenu(_ title: String, build: (NSMenu) -> Void) {
+            let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let sub = NSMenu(); sub.autoenablesItems = false; build(sub); parent.submenu = sub; menu.addItem(parent)
+        }
 
         if agent.hasUnread {
-            menu.addItem(ActionMenuItem(title: "標記為已讀") {
-                onMarkAsRead(agent)
-            })
+            menu.addItem(ActionMenuItem(title: "標記為已讀") { onMarkAsRead(agent) })
             menu.addItem(.separator())
         }
+        menu.addItem(ActionMenuItem(title: "聚焦所屬視窗 (Terminal / IDE)") { onFocusHost(agent) })
 
-        menu.addItem(ActionMenuItem(title: "聚焦所屬視窗 (Terminal / IDE)") {
-            onFocusHost(agent)
-        })
-
-        // Smart generic IDE action: focuses an already-running IDE, or prompts to pick one if none is open.
         let running = IDEService.runningIDEs()
-        let ideTitle: String
-        if let preferred = IDEService.preferredBundleId,
-           let matched = running.first(where: { $0.bundleId == preferred }) {
-            ideTitle = "用 \(matched.name) 開啟 / 聚焦此專案"
-        } else if let firstRunning = running.first {
-            ideTitle = "用 \(firstRunning.name) 開啟 / 聚焦此專案"
-        } else {
-            ideTitle = "用 IDE 開啟此專案..."
-        }
-        menu.addItem(ActionMenuItem(title: ideTitle) {
-            onOpenInIDE(agent)
-        })
+        let activeIDE = IDEService.preferredBundleId.flatMap { pref in running.first { $0.bundleId == pref } } ?? running.first
+        menu.addItem(ActionMenuItem(title: activeIDE.map { "用 \($0.name) 開啟 / 聚焦此專案" } ?? "用 IDE 開啟此專案...") { onOpenInIDE(agent) })
 
-        // Submenu listing all installed IDEs so the user can always pick a specific editor explicitly.
-        let chooseIDEParent = NSMenuItem(title: "選擇指定 IDE 開啟", action: nil, keyEquivalent: "")
-        let chooseIDESubmenu = NSMenu()
-        chooseIDESubmenu.autoenablesItems = false
-        let installed = IDEService.installedIDEs()
-        let preferredId = IDEService.preferredBundleId
-        for ide in installed {
-            let isPreferred = (ide.bundleId == preferredId)
-            chooseIDESubmenu.addItem(ActionMenuItem(title: ide.name, isChecked: isPreferred) {
-                onOpenInSpecificIDE(agent, ide)
-            })
+        addSubmenu("選擇指定 IDE 開啟") { sub in
+            let installed = IDEService.installedIDEs(), pref = IDEService.preferredBundleId
+            for ide in installed {
+                sub.addItem(ActionMenuItem(title: ide.name, isChecked: ide.bundleId == pref) { onOpenInSpecificIDE(agent, ide) })
+            }
+            if !installed.isEmpty { sub.addItem(.separator()) }
+            sub.addItem(ActionMenuItem(title: "選擇其他應用程式...") { onPickCustomIDE(agent) })
         }
-        if !installed.isEmpty {
-            chooseIDESubmenu.addItem(.separator())
-        }
-        chooseIDESubmenu.addItem(ActionMenuItem(title: "選擇其他應用程式...") {
-            onPickCustomIDE(agent)
-        })
-        chooseIDEParent.submenu = chooseIDESubmenu
-        menu.addItem(chooseIDEParent)
 
         menu.addItem(.separator())
-
-        // Submenu to switch this agent's AI model live (`/model`) or for next `--resume` turn.
-        let modelParent = NSMenuItem(title: "切換 Model", action: nil, keyEquivalent: "")
-        let modelSubmenu = NSMenu()
-        modelSubmenu.autoenablesItems = false
-        let currentOverride = AgentModelOverrideStore.shared.model(for: agent.id)?.lowercased() ?? ""
-        for option in AgentModelCatalog.allOptions(for: agent.providerId) {
-            let title = option.detail.isEmpty ? option.label : "\(option.label)（\(option.detail)）"
-            let isChecked = option.isDefault
-                ? currentOverride.isEmpty
-                : (currentOverride == option.id.lowercased())
-            modelSubmenu.addItem(ActionMenuItem(title: title, isChecked: isChecked) {
-                onSwitchModel(agent, option.id)
-            })
+        addSubmenu("切換 Model") { sub in
+            let current = AgentModelOverrideStore.shared.model(for: agent.id)?.lowercased() ?? ""
+            for opt in AgentModelCatalog.allOptions(for: agent.providerId) {
+                let title = opt.detail.isEmpty ? opt.label : "\(opt.label)（\(opt.detail)）"
+                let checked = opt.isDefault ? current.isEmpty : (current == opt.id.lowercased())
+                sub.addItem(ActionMenuItem(title: title, isChecked: checked) { onSwitchModel(agent, opt.id) })
+            }
+            sub.addItem(.separator())
+            sub.addItem(ActionMenuItem(title: "自訂 Model ID...") { onPromptCustomModel(agent) })
         }
-        modelSubmenu.addItem(.separator())
-        modelSubmenu.addItem(ActionMenuItem(title: "自訂 Model ID...") {
-            onPromptCustomModel(agent)
-        })
-        modelParent.submenu = modelSubmenu
-        menu.addItem(modelParent)
 
         menu.addItem(.separator())
-
-        menu.addItem(ActionMenuItem(title: "隨機換一張臉") {
-            onRerollAvatar(agent)
-        })
-
-        // Submenu to hand-pick any of the 12 anime characters
-        let animeParent = NSMenuItem(title: "指定動漫角色", action: nil, keyEquivalent: "")
-        let animeSubmenu = NSMenu()
-        animeSubmenu.autoenablesItems = false
-        for character in AnimeCharacter.allCases {
-            let targetAvatar = PetAvatar.anime(character)
-            let isCurrent = (agent.avatar == targetAvatar)
-            animeSubmenu.addItem(ActionMenuItem(title: character.menuTitle, isChecked: isCurrent) {
-                onSelectAvatar(agent, targetAvatar)
-            })
+        menu.addItem(ActionMenuItem(title: "隨機換一張臉") { onRerollAvatar(agent) })
+        addSubmenu("指定動漫角色") { sub in
+            for ch in AnimeCharacter.allCases {
+                let target = PetAvatar.anime(ch)
+                sub.addItem(ActionMenuItem(title: ch.menuTitle, isChecked: agent.avatar == target) { onSelectAvatar(agent, target) })
+            }
         }
-        animeParent.submenu = animeSubmenu
-        menu.addItem(animeParent)
 
         menu.addItem(.separator())
-
-        let closeItem = ActionMenuItem(title: "關閉此進程 (PID \(agent.pid))") {
-            onTerminateAgent(agent, false)
-        }
-        closeItem.isEnabled = !agent.isDemo
-        menu.addItem(closeItem)
-
-        let forceKillItem = ActionMenuItem(title: "強制結束進程 (SIGKILL)") {
-            onTerminateAgent(agent, true)
-        }
-        forceKillItem.isEnabled = !agent.isDemo
-        menu.addItem(forceKillItem)
+        menu.addItem(ActionMenuItem(title: "關閉此進程 (PID \(agent.pid))", enabled: !agent.isDemo) { onTerminateAgent(agent, false) })
+        menu.addItem(ActionMenuItem(title: "強制結束進程 (SIGKILL)", enabled: !agent.isDemo) { onTerminateAgent(agent, true) })
 
         NSMenu.popUpContextMenu(menu, with: event, for: view)
     }

@@ -2,12 +2,21 @@ import SwiftUI
 import AgentPetCore
 
 extension PetColor {
-    var swiftUIColor: Color {
-        Color(red: r, green: g, blue: b)
+    var swiftUIColor: Color { Color(red: r, green: g, blue: b) }
+}
+
+extension Color {
+    init(hex: UInt32, opacity: Double = 1.0) {
+        self.init(
+            red: Double((hex >> 16) & 0xFF) / 255.0,
+            green: Double((hex >> 8) & 0xFF) / 255.0,
+            blue: Double(hex & 0xFF) / 255.0,
+            opacity: opacity
+        )
     }
 }
 
-/// Helper wrapping SwiftUI `GraphicsContext` on a crisp 16×16 logical pixel grid.
+/// Crisp 16×16 logical pixel grid wrapper over SwiftUI `GraphicsContext`.
 struct PixelCanvas {
     let context: GraphicsContext
     let originX: Double
@@ -15,18 +24,62 @@ struct PixelCanvas {
     let cell: Double
 
     func px(_ x: Int, _ y: Int, _ w: Int = 1, _ h: Int = 1, color: Color) {
-        let rect = CGRect(
-            x: originX + Double(x) * cell,
-            y: originY + Double(y) * cell,
-            width: Double(w) * cell,
-            height: Double(h) * cell
-        )
+        let rect = CGRect(x: originX + Double(x) * cell, y: originY + Double(y) * cell, width: Double(w) * cell, height: Double(h) * cell)
         context.fill(Path(rect), with: .color(color))
+    }
+
+    func clippedPx(_ x: Int, _ y: Int, _ w: Int = 1, _ h: Int = 1, color: Color) {
+        guard x >= 0, y >= 0, x + w <= 16, y + h <= 16 else { return }
+        px(x, y, w, h, color: color)
+    }
+
+    func drawRects(_ rects: [(Int, Int, Int, Int, Color)], originX ox: Int, originY oy: Int) {
+        for (dx, dy, w, h, c) in rects { clippedPx(ox + dx, oy + dy, w, h, color: c) }
+    }
+
+    /// Shared classic 2×1 Minecraft / anime block eyes with working, curious-waiting blink, and sleeping states.
+    func drawBlockEyes(headX: Int, headY: Int, iris: Color, state: AgentState, tick: Int, outline: Color) {
+        switch state {
+        case .working:
+            px(headX + 1, headY + 4, color: .white); px(headX + 2, headY + 4, color: iris)
+            px(headX + 5, headY + 4, color: iris);   px(headX + 6, headY + 4, color: .white)
+        case .waiting:
+            if tick % 26 == 0 {
+                px(headX + 1, headY + 4, 2, 1, color: outline); px(headX + 5, headY + 4, 2, 1, color: outline)
+            } else if (tick / 10) % 2 == 0 {
+                px(headX + 1, headY + 4, color: .white); px(headX + 2, headY + 4, color: iris)
+                px(headX + 5, headY + 4, color: .white); px(headX + 6, headY + 4, color: iris)
+            } else {
+                px(headX + 1, headY + 4, color: iris);   px(headX + 2, headY + 4, color: .white)
+                px(headX + 5, headY + 4, color: iris);   px(headX + 6, headY + 4, color: .white)
+            }
+        case .idle:
+            px(headX + 1, headY + 4, 2, 1, color: outline); px(headX + 5, headY + 4, 2, 1, color: outline)
+        }
+    }
+
+    /// Shared shiny 2×2 mascot eyes (Pikachu, Pochita, Chiikawa, Hachiware, Usagi).
+    func drawMascotEyes(headX: Int, headY: Int, eyeY: Int = 3, state: AgentState, outline: Color) {
+        if state == .idle {
+            px(headX + 1, headY + 4, 2, 1, color: outline); px(headX + 5, headY + 4, 2, 1, color: outline)
+        } else {
+            px(headX + 1, headY + eyeY, 2, 2, color: outline); px(headX + 5, headY + eyeY, 2, 2, color: outline)
+            px(headX + 1, headY + eyeY, color: .white);        px(headX + 5, headY + eyeY, color: .white)
+        }
+    }
+
+    func drawRadialGlow(cx: Double, cy: Double, rx: Double, ry: Double, color: Color, opacity: Double) {
+        let center = CGPoint(x: originX + cx * cell, y: originY + cy * cell)
+        let rect = CGRect(x: center.x - rx * cell, y: center.y - ry * cell, width: rx * 2 * cell, height: ry * 2 * cell)
+        context.fill(
+            Path(ellipseIn: rect),
+            with: .radialGradient(Gradient(colors: [color.opacity(opacity), color.opacity(0)]), center: center, startRadius: 1, endRadius: max(rx, ry) * cell)
+        )
     }
 }
 
 /// Self-drawn Minecraft-style 8×8 pixel head supporting 50 randomized Minecraft faces
-/// and 12 iconic anime characters with animations for `working` / `waiting` / `idle`.
+/// and 15 iconic anime characters with animations for `working` / `waiting` / `idle`.
 struct PixelBuddyView: View {
     let theme: AgentTheme
     let avatar: PetAvatar
@@ -35,85 +88,43 @@ struct PixelBuddyView: View {
     let seed: Int
 
     var body: some View {
-        // 12 fps gives a crisp retro pixel-art rhythm while keeping CPU usage negligible.
         TimelineView(.animation(minimumInterval: 1.0 / 12.0)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate + Double(seed % 7) * 0.37
             let tick = Int(floor(t * 8.0))
             let swayX: CGFloat = state == .waiting ? CGFloat(sin(t * 3.0) * 2.2) : 0
-            // Idle agents with unread messages stay awake instead of closing eyes to sleep.
             let faceState: AgentState = (state == .idle && hasUnread) ? .waiting : state
 
             Canvas { context, size in
-                let grid = 16.0
-                let cell = floor(min(size.width, size.height) / grid)
-                let originX = floor((size.width - cell * grid) / 2.0)
-                let originY = floor((size.height - cell * grid) / 2.0)
-                let canvas = PixelCanvas(context: context, originX: originX, originY: originY, cell: cell)
-
-                let outline = Color(red: 0.12, green: 0.11, blue: 0.15)
-
-                // Vertical animation offset in logical pixels
-                let bodyDY: Int
-                switch state {
-                case .working:
-                    bodyDY = (tick % 4 < 2) ? 0 : -1
-                case .waiting:
-                    bodyDY = (tick % 12 == 0) ? -1 : 0
-                case .idle:
-                    if hasUnread {
-                        // Subtle eager hop to catch your eye when there's an unread reply
-                        bodyDY = (tick % 10 == 0) ? -1 : 0
-                    } else {
-                        bodyDY = (Int(floor(t * 0.85)) % 2 == 0) ? 1 : 0
-                    }
+                let cell = floor(min(size.width, size.height) / 16.0)
+                let canvas = PixelCanvas(
+                    context: context,
+                    originX: floor((size.width - cell * 16.0) / 2.0),
+                    originY: floor((size.height - cell * 16.0) / 2.0),
+                    cell: cell
+                )
+                let outline = Color(hex: 0x1F1C26)
+                let bodyDY: Int = switch state {
+                case .working: (tick % 4 < 2) ? 0 : -1
+                case .waiting: (tick % 12 == 0) ? -1 : 0
+                case .idle: hasUnread ? ((tick % 10 == 0) ? -1 : 0) : ((Int(floor(t * 0.85)) % 2 == 0) ? 1 : 0)
                 }
 
-                // 1. Soft ground shadow
                 canvas.px(3, 15, 10, 1, color: Color.black.opacity(0.26))
 
-                // 2. Render either an iconic anime character or a randomized 10×5 Minecraft head
-                let typingHandColor: Color
+                let handColor: Color
                 switch avatar {
                 case .anime(let character):
-                    typingHandColor = AnimePixelRenderer.draw(
-                        character: character,
-                        on: canvas,
-                        theme: theme,
-                        state: faceState,
-                        bodyDY: bodyDY,
-                        tick: tick,
-                        outline: outline
-                    )
-
-                case .minecraft(let mcAvatar):
-                    typingHandColor = drawMinecraftFace(
-                        mcAvatar,
-                        on: canvas,
-                        faceState: faceState,
-                        bodyDY: bodyDY,
-                        tick: tick,
-                        outline: outline
-                    )
+                    handColor = AnimePixelRenderer.draw(character: character, on: canvas, theme: theme, state: faceState, bodyDY: bodyDY, tick: tick, outline: outline)
+                case .minecraft(let mc):
+                    handColor = drawMinecraftFace(mc, on: canvas, faceState: faceState, bodyDY: bodyDY, tick: tick, outline: outline)
                 }
 
-                // 3. State-specific props & animated effects
                 switch state {
-                case .working:
-                    drawGlowingLaptop(
-                        on: canvas,
-                        skinHand: typingHandColor,
-                        tick: tick,
-                        t: t,
-                        outline: outline
-                    )
-                case .waiting:
-                    drawQuestionBubble(on: canvas, tick: tick, outline: outline)
+                case .working: drawGlowingLaptop(on: canvas, skinHand: handColor, tick: tick, t: t, outline: outline)
+                case .waiting: drawQuestionBubble(on: canvas, tick: tick, outline: outline)
                 case .idle:
-                    if hasUnread {
-                        drawUnreadMessageBadge(on: canvas, tick: tick, t: t, outline: outline)
-                    } else {
-                        drawSleepingZzz(on: canvas, t: t)
-                    }
+                    if hasUnread { drawUnreadMessageBadge(on: canvas, tick: tick, t: t, outline: outline) }
+                    else { drawSleepingZzz(on: canvas, t: t) }
                 }
             }
             .offset(x: swayX)
@@ -121,435 +132,104 @@ struct PixelBuddyView: View {
         .frame(width: 64, height: 64)
     }
 
-    private func drawMinecraftFace(
-        _ mcAvatar: MinecraftAvatar,
-        on canvas: PixelCanvas,
-        faceState: AgentState,
-        bodyDY: Int,
-        tick: Int,
-        outline: Color
-    ) -> Color {
-        let skin = mcAvatar.skinTone.palette
-        let skinBase = skin.base.swiftUIColor
-        let skinHi = skin.highlight.swiftUIColor
-        let skinShade = skin.shade.swiftUIColor
-        let skinNose = skin.nose.swiftUIColor
-        let skinMouth = skin.mouth.swiftUIColor
-        let skinCheek = skin.cheek.swiftUIColor
-        let irisColor = skin.iris.swiftUIColor
-
-        // Cute Minecraft shoulders/shirt colored by CLI theme (Claude coral vs agy indigo)
+    private func drawMinecraftFace(_ mc: MinecraftAvatar, on canvas: PixelCanvas, faceState: AgentState, bodyDY: Int, tick: Int, outline: Color) -> Color {
+        let s = mc.skinTone.palette
+        let base = s.base.swiftUIColor, hi = s.highlight.swiftUIColor, sh = s.shade.swiftUIColor
         let shirtY = min(13, 13 + max(0, bodyDY))
         canvas.px(3, shirtY, 10, 2, color: outline)
         canvas.px(4, shirtY, 8, 2, color: theme.bodyPrimary.swiftUIColor)
         canvas.px(4, shirtY, 2, 1, color: theme.bodyHighlight.swiftUIColor)
         canvas.px(10, shirtY + 1, 2, 1, color: theme.bodyShadow.swiftUIColor)
-        canvas.px(7, shirtY, 2, 1, color: skinShade)
+        canvas.px(7, shirtY, 2, 1, color: sh)
 
-        // Minecraft 8×8 head block
-        let headX = 4
-        let headY = 4 + bodyDY
+        let headX = 4, headY = 4 + bodyDY
         canvas.px(headX - 1, headY - 1, 10, 10, color: outline)
-        canvas.px(headX, headY, 8, 8, color: skinBase)
+        canvas.drawRects([
+            (0, 0, 8, 8, base), (1, 2, 2, 1, hi), (0, 3, 1, 1, hi),
+            (0, 6, 1, 2, sh), (7, 6, 1, 2, sh), (1, 7, 6, 1, sh),
+            (1, 5, 1, 1, s.cheek.swiftUIColor.opacity(0.65)), (6, 5, 1, 1, s.cheek.swiftUIColor.opacity(0.65)),
+            (3, 5, 2, 1, s.nose.swiftUIColor), (3, 6, 2, 1, s.mouth.swiftUIColor)
+        ], originX: headX, originY: headY)
 
-        // Subtle block-pixel skin shading
-        canvas.px(headX + 1, headY + 2, 2, 1, color: skinHi)
-        canvas.px(headX, headY + 3, 1, 1, color: skinHi)
-        canvas.px(headX, headY + 6, 1, 2, color: skinShade)
-        canvas.px(headX + 7, headY + 6, 1, 2, color: skinShade)
-        canvas.px(headX + 1, headY + 7, 6, 1, color: skinShade)
-
-        // Soft cheeks, 2px nose, 2px mouth
-        canvas.px(headX + 1, headY + 5, 1, 1, color: skinCheek.opacity(0.65))
-        canvas.px(headX + 6, headY + 5, 1, 1, color: skinCheek.opacity(0.65))
-        canvas.px(headX + 3, headY + 5, 2, 1, color: skinNose)
-        canvas.px(headX + 3, headY + 6, 2, 1, color: skinMouth)
-
-        // Classic Minecraft 2×1 eyes
-        drawMinecraftEyes(
-            on: canvas,
-            headX: headX,
-            headY: headY,
-            iris: irisColor,
-            faceState: faceState,
-            outline: outline,
-            tick: tick
-        )
-
-        // Hair layer (10 distinct hairstyles)
-        drawHairstyle(
-            mcAvatar.hairstyle,
-            on: canvas,
-            headX: headX,
-            headY: headY,
-            outline: outline,
-            tick: tick
-        )
-
-        return skinBase
+        canvas.drawBlockEyes(headX: headX, headY: headY, iris: s.iris.swiftUIColor, state: faceState, tick: tick, outline: outline)
+        drawHairstyle(mc.hairstyle, on: canvas, headX: headX, headY: headY, outline: outline, tick: tick)
+        return base
     }
 
-    // MARK: - Minecraft Eyes
+    private func drawHairstyle(_ style: MinecraftHairstyle, on canvas: PixelCanvas, headX: Int, headY: Int, outline: Color, tick: Int) {
+        let c = style.colors
+        let m = c.primary.swiftUIColor, hi = c.highlight.swiftUIColor, sh = c.shadow.swiftUIColor, ac = (c.accent ?? c.highlight).swiftUIColor
+        let bounce = (state == .working && tick % 4 < 2) ? -1 : 0
 
-    private func drawMinecraftEyes(
-        on canvas: PixelCanvas,
-        headX: Int,
-        headY: Int,
-        iris: Color,
-        faceState: AgentState,
-        outline: Color,
-        tick: Int
-    ) {
-        switch faceState {
-        case .working:
-            // Classic Minecraft Steve/Alex 2×1 eyes: outer sclera white + inner colored iris
-            canvas.px(headX + 1, headY + 4, 1, 1, color: .white)
-            canvas.px(headX + 2, headY + 4, 1, 1, color: iris)
-            canvas.px(headX + 5, headY + 4, 1, 1, color: iris)
-            canvas.px(headX + 6, headY + 4, 1, 1, color: .white)
-
-        case .waiting:
-            let isBlinking = (tick % 26) == 0
-            if isBlinking {
-                canvas.px(headX + 1, headY + 4, 2, 1, color: outline)
-                canvas.px(headX + 5, headY + 4, 2, 1, color: outline)
-            } else {
-                // Slightly curious sideways glance on alternating beats
-                let lookRight = (tick / 10) % 2 == 0
-                if lookRight {
-                    canvas.px(headX + 1, headY + 4, 1, 1, color: .white)
-                    canvas.px(headX + 2, headY + 4, 1, 1, color: iris)
-                    canvas.px(headX + 5, headY + 4, 1, 1, color: .white)
-                    canvas.px(headX + 6, headY + 4, 1, 1, color: iris)
-                } else {
-                    canvas.px(headX + 1, headY + 4, 1, 1, color: iris)
-                    canvas.px(headX + 2, headY + 4, 1, 1, color: .white)
-                    canvas.px(headX + 5, headY + 4, 1, 1, color: iris)
-                    canvas.px(headX + 6, headY + 4, 1, 1, color: .white)
-                }
-            }
-
-        case .idle:
-            // Peaceful closed sleeping eyelids
-            canvas.px(headX + 1, headY + 4, 2, 1, color: outline)
-            canvas.px(headX + 5, headY + 4, 2, 1, color: outline)
-        }
-    }
-
-    // MARK: - 10 Minecraft Hairstyles
-
-    private func drawHairstyle(
-        _ style: MinecraftHairstyle,
-        on canvas: PixelCanvas,
-        headX: Int,
-        headY: Int,
-        outline: Color,
-        tick: Int
-    ) {
-        let colors = style.colors
-        let main = colors.primary.swiftUIColor
-        let hi = colors.highlight.swiftUIColor
-        let sh = colors.shadow.swiftUIColor
-        let accent = (colors.accent ?? colors.highlight).swiftUIColor
-
-        func h(_ dx: Int, _ dy: Int, _ w: Int = 1, _ hCount: Int = 1, color: Color) {
-            let x = headX + dx
-            let y = headY + dy
-            guard x >= 0, y >= 0, x + w <= 16, y + hCount <= 16 else { return }
-            canvas.px(x, y, w, hCount, color: color)
-        }
-
-        switch style {
+        let rects: [(Int, Int, Int, Int, Color)] = switch style {
         case .classicSteve:
-            // Classic Minecraft Steve flat hairline + sideburns
-            h(0, 0, 8, 2, color: main)
-            h(0, 2, 1, 1, color: sh)
-            h(7, 2, 1, 1, color: sh)
-            h(1, 0, 2, 1, color: hi)
-            h(5, 0, 2, 1, color: hi)
-            h(0, 1, 1, 1, color: sh)
-            h(7, 1, 1, 1, color: sh)
-
+            [(0,0,8,2,m), (0,2,1,1,sh), (7,2,1,1,sh), (1,0,2,1,hi), (5,0,2,1,hi), (0,1,1,1,sh), (7,1,1,1,sh)]
         case .sideSwept:
-            // Blonde diagonal side-swept bangs
-            h(0, 0, 8, 2, color: main)
-            h(0, 2, 5, 1, color: main)
-            h(0, 3, 2, 1, color: sh)
-            h(7, 2, 1, 2, color: sh)
-            h(1, 0, 4, 1, color: hi)
-            h(2, 1, 2, 1, color: hi)
-            // Soft outer side lock
-            h(-1, 1, 1, 3, color: sh)
-
+            [(0,0,8,2,m), (0,2,5,1,m), (0,3,2,1,sh), (7,2,1,2,sh), (1,0,4,1,hi), (2,1,2,1,hi), (-1,1,1,3,sh)]
         case .spikyPunk:
-            // Jagged punk spikes poking above the head cube
-            h(0, 0, 8, 2, color: main)
-            h(0, -1, 1, 1, color: main)
-            h(2, -1, 2, 1, color: main)
-            h(5, -1, 1, 1, color: main)
-            h(7, -1, 1, 1, color: main)
-            // Vibrant crimson spike tips
-            h(2, -1, 1, 1, color: accent)
-            h(5, -1, 1, 1, color: accent)
-            h(1, 0, 2, 1, color: hi)
-            h(0, 2, 1, 1, color: sh)
-            h(7, 2, 1, 1, color: sh)
-
+            [(0,0,8,2,m), (0,-1,1,1,m), (2,-1,2,1,m), (5,-1,1,1,m), (7,-1,1,1,m), (2,-1,1,1,ac), (5,-1,1,1,ac), (1,0,2,1,hi), (0,2,1,1,sh), (7,2,1,1,sh)]
         case .bobCut:
-            // Thick rounded bob framing both cheeks
-            h(0, 0, 8, 2, color: main)
-            h(0, 2, 3, 1, color: main)
-            h(4, 2, 4, 1, color: main)
-            h(1, 0, 3, 1, color: hi)
-            h(5, 0, 2, 1, color: hi)
-            // Face-framing side hair (outer + inner edges)
-            h(-1, 1, 1, 6, color: main)
-            h(8, 1, 1, 6, color: main)
-            h(-1, 6, 1, 1, color: sh)
-            h(8, 6, 1, 1, color: sh)
-            h(0, 3, 1, 2, color: sh)
-            h(7, 3, 1, 2, color: sh)
-
+            [(0,0,8,2,m), (0,2,3,1,m), (4,2,4,1,m), (1,0,3,1,hi), (5,0,2,1,hi), (-1,1,1,6,m), (8,1,1,6,m), (-1,6,1,1,sh), (8,6,1,1,sh), (0,3,1,2,sh), (7,3,1,2,sh)]
         case .twinTails:
-            // Cute pink bangs + bouncing twin pigtails on both sides
-            let tailBounce = (state == .working && tick % 4 < 2) ? -1 : 0
-            h(0, 0, 8, 2, color: main)
-            h(0, 2, 8, 1, color: main)
-            h(2, 2, 1, 1, color: hi)
-            h(1, 0, 3, 1, color: hi)
-            h(5, 0, 2, 1, color: hi)
-            // Yellow hair ties
-            h(-1, 2, 1, 1, color: accent)
-            h(8, 2, 1, 1, color: accent)
-            // Twin tails hanging outside head
-            h(-2, 3 + tailBounce, 1, 4, color: main)
-            h(-1, 3 + tailBounce, 1, 3, color: sh)
-            h(9, 3 + tailBounce, 1, 4, color: main)
-            h(8, 3 + tailBounce, 1, 3, color: sh)
-            h(-2, 3 + tailBounce, 1, 1, color: hi)
-            h(9, 3 + tailBounce, 1, 1, color: hi)
-
+            [(0,0,8,3,m), (2,2,1,1,hi), (1,0,3,1,hi), (5,0,2,1,hi), (-1,2,1,1,ac), (8,2,1,1,ac),
+             (-2,3+bounce,1,4,m), (-1,3+bounce,1,3,sh), (9,3+bounce,1,4,m), (8,3+bounce,1,3,sh), (-2,3+bounce,1,1,hi), (9,3+bounce,1,1,hi)]
         case .fluffyCurly:
-            // Big puffy curly crown extending above & around the upper head
-            h(1, -2, 6, 1, color: main)
-            h(0, -1, 8, 1, color: main)
-            h(0, 0, 8, 2, color: main)
-            h(-1, 0, 1, 4, color: main)
-            h(8, 0, 1, 4, color: main)
-            h(0, 2, 2, 1, color: sh)
-            h(6, 2, 2, 1, color: sh)
-            // Checkered curl highlights
-            h(2, -2, 1, 1, color: hi)
-            h(5, -2, 1, 1, color: hi)
-            h(1, -1, 1, 1, color: hi)
-            h(4, -1, 1, 1, color: hi)
-            h(6, 0, 1, 1, color: hi)
-            h(-1, 1, 1, 1, color: hi)
-            h(8, 2, 1, 1, color: sh)
-
+            [(1,-2,6,1,m), (0,-1,8,3,m), (-1,0,1,4,m), (8,0,1,4,m), (0,2,2,1,sh), (6,2,2,1,sh),
+             (2,-2,1,1,hi), (5,-2,1,1,hi), (1,-1,1,1,hi), (4,-1,1,1,hi), (6,0,1,1,hi), (-1,1,1,1,hi), (8,2,1,1,sh)]
         case .longStraight:
-            // Sleek midnight-blue long straight hair flowing down to shoulders
-            h(0, 0, 8, 2, color: main)
-            h(0, 2, 3, 1, color: main)
-            h(5, 2, 3, 1, color: main)
-            h(1, 0, 2, 1, color: hi)
-            h(5, 0, 2, 1, color: hi)
-            // Long straight outer strands
-            h(-1, 1, 1, 9, color: main)
-            h(8, 1, 1, 9, color: main)
-            h(-1, 2, 1, 2, color: hi)
-            h(8, 2, 1, 2, color: hi)
-            h(0, 3, 1, 5, color: sh)
-            h(7, 3, 1, 5, color: sh)
-
+            [(0,0,8,2,m), (0,2,3,1,m), (5,2,3,1,m), (1,0,2,1,hi), (5,0,2,1,hi), (-1,1,1,9,m), (8,1,1,9,m), (-1,2,1,2,hi), (8,2,1,2,hi), (0,3,1,5,sh), (7,3,1,5,sh)]
         case .headbandSport:
-            // Silver tousled top hair + bold crimson headband
-            h(0, 0, 8, 2, color: main)
-            h(1, -1, 2, 1, color: hi)
-            h(4, -1, 2, 1, color: main)
-            h(6, -1, 1, 1, color: hi)
-            h(1, 0, 3, 1, color: hi)
-            // Vibrant sports headband across hy = 2
-            h(0, 2, 8, 1, color: accent)
-            h(1, 2, 2, 1, color: Color.white.opacity(0.85))
-            // Headband tail pixels on right
-            h(8, 2, 1, 1, color: accent)
-
+            [(0,0,8,2,m), (1,-1,2,1,hi), (4,-1,2,1,m), (6,-1,1,1,hi), (1,0,3,1,hi), (0,2,9,1,ac), (1,2,2,1,Color.white.opacity(0.85))]
         case .curtainMiddle:
-            // Soft middle-parted curtain bangs
-            h(0, 0, 8, 2, color: main)
-            h(0, 2, 3, 1, color: main)
-            h(5, 2, 3, 1, color: main)
-            h(0, 3, 2, 1, color: main)
-            h(6, 3, 2, 1, color: main)
-            h(0, 4, 1, 1, color: sh)
-            h(7, 4, 1, 1, color: sh)
-            h(1, 0, 2, 1, color: hi)
-            h(5, 0, 2, 1, color: hi)
-            h(1, 2, 1, 1, color: hi)
-            h(6, 2, 1, 1, color: hi)
-
+            [(0,0,8,2,m), (0,2,3,1,m), (5,2,3,1,m), (0,3,2,1,m), (6,3,2,1,m), (0,4,1,1,sh), (7,4,1,1,sh), (1,0,2,1,hi), (5,0,2,1,hi), (1,2,1,1,hi), (6,2,1,1,hi)]
         case .mintCrest:
-            // Shaved dark sides + elevated mint-streaked mohawk/crest
-            h(0, 0, 8, 1, color: sh)
-            h(2, -1, 4, 3, color: main)
-            h(3, -1, 2, 2, color: accent)
-            h(2, 0, 1, 1, color: hi)
-            h(5, 0, 1, 1, color: hi)
-            h(3, 1, 2, 1, color: accent.opacity(0.85))
-            h(0, 1, 1, 1, color: outline)
-            h(7, 1, 1, 1, color: outline)
+            [(0,0,8,1,sh), (2,-1,4,3,m), (3,-1,2,2,ac), (2,0,1,1,hi), (5,0,1,1,hi), (3,1,2,1,ac.opacity(0.85)), (0,1,1,1,outline), (7,1,1,1,outline)]
         }
+        canvas.drawRects(rects, originX: headX, originY: headY)
     }
 
-    // MARK: - State Props & Animations
-
-    private func drawGlowingLaptop(
-        on canvas: PixelCanvas,
-        skinHand: Color,
-        tick: Int,
-        t: TimeInterval,
-        outline: Color
-    ) {
-        // Soft pulsing glow radiating from the mini laptop screen
-        let pulse = 0.30 + 0.16 * sin(t * 6.5)
-        let glowCenter = CGPoint(x: canvas.originX + 8.0 * canvas.cell, y: canvas.originY + 13.0 * canvas.cell)
-        let glowRect = CGRect(
-            x: glowCenter.x - 5.5 * canvas.cell,
-            y: glowCenter.y - 3.5 * canvas.cell,
-            width: 11.0 * canvas.cell,
-            height: 7.0 * canvas.cell
-        )
-        let glowColor = Color(red: 0.42, green: 0.94, blue: 1.0)
-        canvas.context.fill(
-            Path(ellipseIn: glowRect),
-            with: .radialGradient(
-                Gradient(colors: [glowColor.opacity(pulse), glowColor.opacity(0.0)]),
-                center: glowCenter,
-                startRadius: 1,
-                endRadius: 5.5 * canvas.cell
-            )
-        )
-
-        // Mini Minecraft-style laptop lid + glowing screen
-        let screenBright = (tick % 3 == 0)
-            ? Color(red: 0.74, green: 0.98, blue: 1.0)
-            : Color(red: 0.44, green: 0.90, blue: 0.98)
-
-        canvas.px(4, 11, 8, 4, color: outline)
-        canvas.px(5, 12, 6, 2, color: screenBright)
-
-        // Animated code lines flashing on the mini screen
+    private func drawGlowingLaptop(on canvas: PixelCanvas, skinHand: Color, tick: Int, t: TimeInterval, outline: Color) {
+        canvas.drawRadialGlow(cx: 8, cy: 13, rx: 5.5, ry: 3.5, color: Color(hex: 0x6BF0FF), opacity: 0.30 + 0.16 * sin(t * 6.5))
+        let screen = (tick % 3 == 0) ? Color(hex: 0xBDFBFF) : Color(hex: 0x70E6FA)
         let codeOffset = tick % 3
+        canvas.px(4, 11, 8, 4, color: outline)
+        canvas.px(5, 12, 6, 2, color: screen)
         canvas.px(6, 12, 2 + codeOffset, 1, color: Color.white.opacity(0.95))
-        canvas.px(6, 13, 3 - (codeOffset % 2), 1, color: Color(red: 0.14, green: 0.45, blue: 0.65))
-
-        // Metallic laptop base
-        canvas.px(3, 14, 10, 1, color: Color(red: 0.74, green: 0.78, blue: 0.85))
-
-        // Tiny pixel hands rapidly typing alternating left / right
-        let leftHandY = (tick % 2 == 0) ? 13 : 14
-        let rightHandY = (tick % 2 == 1) ? 13 : 14
-        canvas.px(3, leftHandY, 1, 1, color: skinHand)
-        canvas.px(12, rightHandY, 1, 1, color: skinHand)
-
-        // Rising mini spark pixel
-        let sparkPhase = tick % 6
-        if sparkPhase < 3 {
-            canvas.px(
-                8 + (sparkPhase % 2 == 0 ? -1 : 0),
-                10 - sparkPhase,
-                1,
-                1,
-                color: Color(red: 1.0, green: 0.94, blue: 0.48)
-            )
-        }
+        canvas.px(6, 13, 3 - (codeOffset % 2), 1, color: Color(hex: 0x2473A6))
+        canvas.px(3, 14, 10, 1, color: Color(hex: 0xBDC7D9))
+        canvas.px(3, (tick % 2 == 0) ? 13 : 14, color: skinHand)
+        canvas.px(12, (tick % 2 == 1) ? 13 : 14, color: skinHand)
+        if tick % 6 < 3 { canvas.px(8 + (tick % 2 == 0 ? -1 : 0), 10 - (tick % 6), color: Color(hex: 0xFFF07A)) }
     }
 
     private func drawQuestionBubble(on canvas: PixelCanvas, tick: Int, outline: Color) {
-        let bob = ((tick / 3) % 2 == 0) ? 0 : 1
-        let y0 = bob
-
-        let bubbleFill = Color(red: 1.0, green: 0.94, blue: 0.68)
-        let questionColor = Color(red: 0.78, green: 0.34, blue: 0.08)
-
-        // Crisp pixel speech bubble at top-right of head
-        canvas.px(11, y0, 4, 1, color: outline)
-        canvas.px(10, y0 + 1, 1, 3, color: outline)
-        canvas.px(15, y0 + 1, 1, 3, color: outline)
-        canvas.px(11, y0 + 4, 4, 1, color: outline)
-        canvas.px(11, y0 + 1, 4, 3, color: bubbleFill)
-        canvas.px(11, y0 + 5, 1, 1, color: outline)
-
-        // Bold pixel '?' glyph inside bubble
-        canvas.px(12, y0 + 1, 2, 1, color: questionColor)
-        canvas.px(13, y0 + 2, 1, 1, color: questionColor)
-        canvas.px(12, y0 + 3, 1, 1, color: questionColor)
+        let y0 = ((tick / 3) % 2 == 0) ? 0 : 1
+        let q = Color(hex: 0xC75714)
+        canvas.px(11, y0, 4, 1, color: outline); canvas.px(10, y0 + 1, 1, 3, color: outline)
+        canvas.px(15, y0 + 1, 1, 3, color: outline); canvas.px(11, y0 + 4, 4, 1, color: outline)
+        canvas.px(11, y0 + 1, 4, 3, color: Color(hex: 0xFFF0AD)); canvas.px(11, y0 + 5, color: outline)
+        canvas.px(12, y0 + 1, 2, 1, color: q); canvas.px(13, y0 + 2, color: q); canvas.px(12, y0 + 3, color: q)
     }
 
     private func drawSleepingZzz(on canvas: PixelCanvas, t: TimeInterval) {
-        let phase1 = t.truncatingRemainder(dividingBy: 2.4) / 2.4
-        let phase2 = (t + 1.2).truncatingRemainder(dividingBy: 2.4) / 2.4
-
-        for phase in [phase1, phase2] {
+        for phase in [t.truncatingRemainder(dividingBy: 2.4) / 2.4, (t + 1.2).truncatingRemainder(dividingBy: 2.4) / 2.4] {
             let opacity = sin(phase * .pi) * 0.95
             guard opacity > 0.08 else { continue }
-
-            let zx = 11 + Int(round(phase * 2.0))
-            let zy = 4 - Int(round(phase * 4.0))
-            let color = Color(red: 0.86, green: 0.93, blue: 1.0).opacity(opacity)
-
+            let zx = 11 + Int(round(phase * 2.0)), zy = 4 - Int(round(phase * 4.0))
             if zy >= 0 && zx + 2 < 16 {
-                canvas.px(zx, zy, 3, 1, color: color)
-                canvas.px(zx + 1, zy + 1, 1, 1, color: color)
-                canvas.px(zx, zy + 2, 3, 1, color: color)
+                let c = Color(hex: 0xDBEDFF, opacity: opacity)
+                canvas.px(zx, zy, 3, 1, color: c); canvas.px(zx + 1, zy + 1, color: c); canvas.px(zx, zy + 2, 3, 1, color: c)
             }
         }
     }
 
-    private func drawUnreadMessageBadge(
-        on canvas: PixelCanvas,
-        tick: Int,
-        t: TimeInterval,
-        outline: Color
-    ) {
-        let bob = ((tick / 3) % 2 == 0) ? 0 : 1
-        let y0 = bob
-
-        // Soft pulsing coral glow behind the unread notification bubble
-        let pulse = 0.28 + 0.18 * sin(t * 5.0)
-        let glowCenter = CGPoint(
-            x: canvas.originX + 12.5 * canvas.cell,
-            y: canvas.originY + (Double(y0) + 2.5) * canvas.cell
-        )
-        let glowRect = CGRect(
-            x: glowCenter.x - 4.0 * canvas.cell,
-            y: glowCenter.y - 4.0 * canvas.cell,
-            width: 8.0 * canvas.cell,
-            height: 8.0 * canvas.cell
-        )
-        let coral = Color(red: 1.0, green: 0.28, blue: 0.36)
-        canvas.context.fill(
-            Path(ellipseIn: glowRect),
-            with: .radialGradient(
-                Gradient(colors: [coral.opacity(pulse), coral.opacity(0.0)]),
-                center: glowCenter,
-                startRadius: 1,
-                endRadius: 4.0 * canvas.cell
-            )
-        )
-
-        // Crisp coral-red pixel notification bubble at top-right of head
-        canvas.px(11, y0, 4, 1, color: outline)
-        canvas.px(10, y0 + 1, 1, 4, color: outline)
-        canvas.px(15, y0 + 1, 1, 4, color: outline)
-        canvas.px(11, y0 + 5, 4, 1, color: outline)
-        canvas.px(11, y0 + 1, 4, 4, color: coral)
-        // Tiny speech tail pointing toward character
-        canvas.px(10, y0 + 5, 1, 1, color: outline)
-
-        // Bold white pixel '!' exclamation glyph inside bubble
-        canvas.px(12, y0 + 1, 2, 2, color: .white)
-        canvas.px(12, y0 + 4, 2, 1, color: .white)
+    private func drawUnreadMessageBadge(on canvas: PixelCanvas, tick: Int, t: TimeInterval, outline: Color) {
+        let y0 = ((tick / 3) % 2 == 0) ? 0 : 1
+        let coral = Color(hex: 0xFF475C)
+        canvas.drawRadialGlow(cx: 12.5, cy: Double(y0) + 2.5, rx: 4, ry: 4, color: coral, opacity: 0.28 + 0.18 * sin(t * 5.0))
+        canvas.px(11, y0, 4, 1, color: outline); canvas.px(10, y0 + 1, 1, 4, color: outline)
+        canvas.px(15, y0 + 1, 1, 4, color: outline); canvas.px(11, y0 + 5, 4, 1, color: outline)
+        canvas.px(11, y0 + 1, 4, 4, color: coral); canvas.px(10, y0 + 5, color: outline)
+        canvas.px(12, y0 + 1, 2, 2, color: .white); canvas.px(12, y0 + 4, 2, 1, color: .white)
     }
 }

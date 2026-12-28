@@ -9,7 +9,6 @@ public final class LocalHookServer: @unchecked Sendable {
 
     private let onEvent: @Sendable (HookEvent) -> Void
     private let queue = DispatchQueue(label: "com.agentpet.hookserver", qos: .utility, attributes: .concurrent)
-
     private var unixSource: DispatchSourceRead?
     private var httpSource: DispatchSourceRead?
 
@@ -23,78 +22,58 @@ public final class LocalHookServer: @unchecked Sendable {
         self.onEvent = onEvent
     }
 
-    deinit {
-        stop()
-    }
+    deinit { stop() }
 
     public func start() {
-        startUnixSocketListener()
-        if httpPort > 0 {
-            startHTTPListener()
-        }
+        unixSource = startUnixListener()
+        if httpPort > 0 { httpSource = startHTTPListener() }
     }
 
     public func stop() {
-        unixSource?.cancel()
-        unixSource = nil
-        httpSource?.cancel()
-        httpSource = nil
+        unixSource?.cancel(); unixSource = nil
+        httpSource?.cancel(); httpSource = nil
         Darwin.unlink(socketPath)
     }
 
-    // MARK: - Unix Domain Socket Listener
+    private enum Mode { case unix, http }
 
-    private func startUnixSocketListener() {
+    private func makeAcceptSource(fd: Int32, mode: Mode) -> DispatchSourceRead {
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            while Darwin.poll(&pfd, 1, 0) > 0 {
+                let clientFD = Darwin.accept(fd, nil, nil)
+                guard clientFD >= 0 else { break }
+                self?.queue.async { [weak self] in self?.handleClient(fd: clientFD, mode: mode) }
+            }
+        }
+        source.setCancelHandler { Darwin.close(fd) }
+        source.resume()
+        return source
+    }
+
+    private func startUnixListener() -> DispatchSourceRead? {
         Darwin.unlink(socketPath)
-
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return nil }
 
         var addr = sockaddr_un()
         addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
         addr.sun_family = sa_family_t(AF_UNIX)
-
         let pathBytes = Array(socketPath.utf8CString)
-        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
-        guard pathBytes.count <= maxPathLen else {
-            Darwin.close(fd)
-            return
-        }
+        guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { Darwin.close(fd); return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { dst in pathBytes.withUnsafeBytes { dst.copyMemory(from: $0) } }
 
-        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
-            pathBytes.withUnsafeBytes { src in
-                dst.copyMemory(from: src)
-            }
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-
-        let bindStatus = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-
-        guard bindStatus == 0, Darwin.listen(fd, 16) == 0 else {
-            Darwin.close(fd)
-            return
-        }
-
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        source.setEventHandler { [weak self] in
-            self?.acceptLoop(listenFD: fd, mode: .unix)
-        }
-        source.setCancelHandler {
-            Darwin.close(fd)
-        }
-        source.resume()
-        unixSource = source
+        guard bound == 0, Darwin.listen(fd, 16) == 0 else { Darwin.close(fd); return nil }
+        return makeAcceptSource(fd: fd, mode: .unix)
     }
 
-    // MARK: - Localhost HTTP Listener (127.0.0.1)
-
-    private func startHTTPListener() {
+    private func startHTTPListener() -> DispatchSourceRead? {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return }
-
+        guard fd >= 0 else { return nil }
         var reuse: Int32 = 1
         Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
 
@@ -102,144 +81,74 @@ public final class LocalHookServer: @unchecked Sendable {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = httpPort.bigEndian
-        addr.sin_addr = in_addr(s_addr: UInt32(0x7F000001).bigEndian) // 127.0.0.1 strictly
+        addr.sin_addr = in_addr(s_addr: UInt32(0x7F000001).bigEndian)
 
-        let bindStatus = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
-
-        guard bindStatus == 0, Darwin.listen(fd, 16) == 0 else {
-            Darwin.close(fd)
-            return
-        }
-
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        source.setEventHandler { [weak self] in
-            self?.acceptLoop(listenFD: fd, mode: .http)
-        }
-        source.setCancelHandler {
-            Darwin.close(fd)
-        }
-        source.resume()
-        httpSource = source
-    }
-
-    // MARK: - Connection Handling
-
-    private enum Mode {
-        case unix
-        case http
-    }
-
-    private func acceptLoop(listenFD: Int32, mode: Mode) {
-        var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
-        while Darwin.poll(&pfd, 1, 0) > 0 {
-            let clientFD = Darwin.accept(listenFD, nil, nil)
-            if clientFD < 0 {
-                break
-            }
-            queue.async { [weak self] in
-                self?.handleClient(fd: clientFD, mode: mode)
-            }
-        }
+        guard bound == 0, Darwin.listen(fd, 16) == 0 else { Darwin.close(fd); return nil }
+        return makeAcceptSource(fd: fd, mode: .http)
     }
 
     private func handleClient(fd: Int32, mode: Mode) {
         defer { Darwin.close(fd) }
-
         var noSigPipe: Int32 = 1
-        Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-
         var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
         var buffer = [UInt8](repeating: 0, count: 16_384)
-        var data = Data()
-
         let firstRead = Darwin.read(fd, &buffer, buffer.count)
         guard firstRead > 0 else { return }
-        data.append(contentsOf: buffer[0..<firstRead])
+        var data = Data(buffer[0..<firstRead])
 
         if mode == .http, let raw = String(data: data, encoding: .utf8),
-           let expectedLength = Self.expectedHTTPBodyLength(from: raw),
-           expectedLength > 0 {
-            let separator = raw.contains("\r\n\r\n") ? "\r\n\r\n" : "\n\n"
-            if let range = raw.range(of: separator) {
-                var bodyBytes = raw[range.upperBound...].utf8.count
-                while bodyBytes < expectedLength && data.count < 65_536 {
-                    let more = Darwin.read(fd, &buffer, buffer.count)
-                    if more <= 0 { break }
-                    data.append(contentsOf: buffer[0..<more])
-                    bodyBytes += more
-                }
+           let expected = Self.expectedHTTPBodyLength(from: raw), expected > 0,
+           let range = raw.range(of: raw.contains("\r\n\r\n") ? "\r\n\r\n" : "\n\n") {
+            var bodyBytes = raw[range.upperBound...].utf8.count
+            while bodyBytes < expected && data.count < 65_536 {
+                let more = Darwin.read(fd, &buffer, buffer.count)
+                if more <= 0 { break }
+                data.append(contentsOf: buffer[0..<more])
+                bodyBytes += more
             }
         }
 
         switch mode {
         case .unix:
-            handleUnixPayload(data, fd: fd)
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            let accepted = text.split(whereSeparator: \.isNewline).reduce(0) { count, line in
+                guard let lineData = String(line).data(using: .utf8), let event = Self.decodeHookEvent(from: lineData) else { return count }
+                onEvent(event); return count + 1
+            }
+            writeAll(accepted > 0 ? "{\"ok\":true,\"accepted\":\(accepted)}\n" : "{\"ok\":false}\n", to: fd)
+
         case .http:
-            handleHTTPPayload(data, fd: fd)
-        }
-    }
-
-    private func handleUnixPayload(_ data: Data, fd: Int32) {
-        guard let text = String(data: data, encoding: .utf8) else { return }
-        var accepted = 0
-        for line in text.split(whereSeparator: \.isNewline) {
-            if let lineData = String(line).data(using: .utf8),
-               let event = Self.decodeHookEvent(from: lineData) {
-                onEvent(event)
-                accepted += 1
+            guard let raw = String(data: data, encoding: .utf8), let req = Self.parseHTTPRequest(raw) else {
+                writeHTTP("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_http\"}", to: fd); return
             }
-        }
-        let reply = accepted > 0 ? "{\"ok\":true,\"accepted\":\(accepted)}\n" : "{\"ok\":false}\n"
-        writeAll(reply, to: fd)
-    }
-
-    private func handleHTTPPayload(_ data: Data, fd: Int32) {
-        guard let raw = String(data: data, encoding: .utf8),
-              let parsed = Self.parseHTTPRequest(raw) else {
-            writeHTTPResponse(status: "400 Bad Request", body: "{\"ok\":false,\"error\":\"invalid_http\"}", to: fd)
-            return
-        }
-
-        if parsed.method == "GET" && parsed.path == "/health" {
-            let body = "{\"ok\":true,\"socket\":\"\(socketPath)\",\"httpPort\":\(httpPort)}"
-            writeHTTPResponse(status: "200 OK", body: body, to: fd)
-            return
-        }
-
-        if parsed.method == "POST" && parsed.path == "/event" {
-            if let event = Self.decodeHookEvent(from: parsed.body) {
-                onEvent(event)
-                writeHTTPResponse(status: "200 OK", body: "{\"ok\":true}", to: fd)
+            if req.method == "GET" && req.path == "/health" {
+                writeHTTP("200 OK", "{\"ok\":true,\"socket\":\"\(socketPath)\",\"httpPort\":\(httpPort)}", to: fd)
+            } else if req.method == "POST" && req.path == "/event" {
+                if let event = Self.decodeHookEvent(from: req.body) {
+                    onEvent(event); writeHTTP("200 OK", "{\"ok\":true}", to: fd)
+                } else {
+                    writeHTTP("400 Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", to: fd)
+                }
             } else {
-                writeHTTPResponse(status: "400 Bad Request", body: "{\"ok\":false,\"error\":\"invalid_json\"}", to: fd)
+                writeHTTP("404 Not Found", "{\"ok\":false,\"error\":\"not_found\"}", to: fd)
             }
-            return
         }
-
-        writeHTTPResponse(status: "404 Not Found", body: "{\"ok\":false,\"error\":\"not_found\"}", to: fd)
     }
 
-    private func writeHTTPResponse(status: String, body: String, to fd: Int32) {
-        let bodyData = Data(body.utf8)
-        let response = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n\(body)"
-        writeAll(response, to: fd)
+    private func writeHTTP(_ status: String, _ body: String, to fd: Int32) {
+        writeAll("HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)", to: fd)
     }
 
     private func writeAll(_ string: String, to fd: Int32) {
         let bytes = Array(string.utf8)
-        bytes.withUnsafeBytes { ptr in
-            guard let base = ptr.baseAddress else { return }
-            _ = Darwin.write(fd, base, bytes.count)
-        }
+        bytes.withUnsafeBytes { if let base = $0.baseAddress { _ = Darwin.write(fd, base, bytes.count) } }
     }
-
-    // MARK: - Pure Parsing Helpers (Unit-Testable)
 
     public struct ParsedHTTPRequest: Equatable, Sendable {
         public let method: String
@@ -252,39 +161,18 @@ public final class LocalHookServer: @unchecked Sendable {
     }
 
     public static func parseHTTPRequest(_ raw: String) -> ParsedHTTPRequest? {
-        let separator = raw.contains("\r\n\r\n") ? "\r\n\r\n" : "\n\n"
-        guard let range = raw.range(of: separator) else {
-            // Allow header-only GET requests without trailing body.
-            let lines = raw.split(whereSeparator: \.isNewline)
-            guard let requestLine = lines.first else { return nil }
-            let parts = requestLine.split(separator: " ")
-            guard parts.count >= 2 else { return nil }
-            return ParsedHTTPRequest(method: String(parts[0]), path: String(parts[1]), body: Data())
-        }
-
-        let headerBlock = raw[..<range.lowerBound]
-        let bodyString = String(raw[range.upperBound...])
-        guard let requestLine = headerBlock.split(whereSeparator: \.isNewline).first else {
-            return nil
-        }
-        let parts = requestLine.split(separator: " ")
+        let sep = raw.contains("\r\n\r\n") ? "\r\n\r\n" : "\n\n"
+        let headerPart = raw.range(of: sep).map { raw[..<$0.lowerBound] } ?? raw[...]
+        let bodyString = raw.range(of: sep).map { String(raw[$0.upperBound...]) } ?? ""
+        guard let firstLine = headerPart.split(whereSeparator: \.isNewline).first else { return nil }
+        let parts = firstLine.split(separator: " ")
         guard parts.count >= 2 else { return nil }
-
-        return ParsedHTTPRequest(
-            method: String(parts[0]),
-            path: String(parts[1]),
-            body: Data(bodyString.utf8)
-        )
+        return ParsedHTTPRequest(method: String(parts[0]), path: String(parts[1]), body: Data(bodyString.utf8))
     }
 
     public static func expectedHTTPBodyLength(from raw: String) -> Int? {
-        for line in raw.split(whereSeparator: \.isNewline) {
-            if line.lowercased().hasPrefix("content-length:") {
-                let value = line.dropFirst("content-length:".count)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return Int(value)
-            }
-        }
-        return nil
+        raw.split(whereSeparator: \.isNewline)
+            .first { $0.lowercased().hasPrefix("content-length:") }
+            .flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
 }
