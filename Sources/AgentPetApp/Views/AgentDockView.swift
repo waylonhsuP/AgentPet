@@ -2,23 +2,8 @@ import AppKit
 import SwiftUI
 import AgentPetCore
 
-/// Internal slot union allowing agents, resting placeholder, and `+ 新增` button to share grid cells cleanly.
-private enum DockSlot: Identifiable {
-    case agent(AgentInstance)
-    case empty
-    case addButton
-
-    var id: String {
-        switch self {
-        case .agent(let agent): return "agent-\(agent.id)"
-        case .empty: return "empty-slot"
-        case .addButton: return "add-button-slot"
-        }
-    }
-}
-
-/// Root floating dock displaying all active AI CLI agents plus a `+ 新增` launcher button,
-/// arranged by default in a 3-column 九宮格 grid (switchable to 4-column grid or horizontal strip).
+/// Root floating dock displaying all active AI CLI agents plus an Add Agent launcher button.
+/// Arranged by default in a 3-column 九宮格 grid with the `+ 新增 Agent` pill placed cleanly below the grid.
 struct AgentDockView: View {
     @ObservedObject var monitor: AgentMonitor
     let onHoverAgent: (AgentInstance?, NSRect?) -> Void
@@ -37,32 +22,53 @@ struct AgentDockView: View {
 
     private static let gridCellWidth: CGFloat = 100
 
-    private var dockSlots: [DockSlot] {
-        if monitor.agents.isEmpty {
-            return [.empty, .addButton]
-        }
-        return monitor.agents.map(DockSlot.agent) + [.addButton]
-    }
-
     var body: some View {
         Group {
             if let columns = monitor.dockLayoutMode.columns {
-                let rows = DockGridLayout.chunkRows(dockSlots, columns: columns)
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                        HStack(alignment: .bottom, spacing: 6) {
-                            ForEach(row) { slot in
-                                slotView(slot, inGridCell: true)
-                                    .frame(width: Self.gridCellWidth)
+                VStack(alignment: .center, spacing: 5) {
+                    if monitor.agents.isEmpty {
+                        EmptyAgentDockView(
+                            onDragStart: { onHoverAgent(nil, nil) },
+                            onDragEnd: onDragEnd
+                        )
+                    } else {
+                        let rows = DockGridLayout.chunkRows(monitor.agents, columns: columns)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                                HStack(alignment: .bottom, spacing: 6) {
+                                    ForEach(row) { agent in
+                                        buddyCard(for: agent)
+                                            .frame(width: Self.gridCellWidth)
+                                    }
+                                }
                             }
                         }
                     }
+
+                    AddAgentFooterPill(
+                        onClick: onOpenNewAgent,
+                        onDragStart: { onHoverAgent(nil, nil) },
+                        onDragEnd: onDragEnd
+                    )
                 }
             } else {
                 HStack(alignment: .bottom, spacing: 6) {
-                    ForEach(dockSlots) { slot in
-                        slotView(slot, inGridCell: false)
+                    if monitor.agents.isEmpty {
+                        EmptyAgentDockView(
+                            onDragStart: { onHoverAgent(nil, nil) },
+                            onDragEnd: onDragEnd
+                        )
+                    } else {
+                        ForEach(monitor.agents) { agent in
+                            buddyCard(for: agent)
+                        }
                     }
+
+                    AddAgentStripButton(
+                        onClick: onOpenNewAgent,
+                        onDragStart: { onHoverAgent(nil, nil) },
+                        onDragEnd: onDragEnd
+                    )
                 }
             }
         }
@@ -72,53 +78,82 @@ struct AgentDockView: View {
         .fixedSize()
     }
 
-    @ViewBuilder
-    private func slotView(_ slot: DockSlot, inGridCell: Bool) -> some View {
-        switch slot {
-        case .agent(let agent):
-            AgentBuddyCard(
-                agent: agent,
-                onHoverEnter: { hovered, rect in
-                    onHoverAgent(hovered, rect)
-                },
-                onHoverExit: { id in
-                    onEndHoverAgent(id)
-                },
-                onOpenChat: onOpenChat,
-                onFocusHost: onFocusHost,
-                onOpenInIDE: onOpenInIDE,
-                onOpenInSpecificIDE: onOpenInSpecificIDE,
-                onPickCustomIDE: onPickCustomIDE,
-                onMarkAsRead: onMarkAsRead,
-                onRerollAvatar: onRerollAgent,
-                onSelectAvatar: onSelectAvatar,
-                onTerminateAgent: onTerminateAgent,
-                onDragStart: {
-                    onHoverAgent(nil, nil)
-                },
-                onDragEnd: onDragEnd
-            )
-
-        case .empty:
-            EmptyAgentDockView(
-                onDragStart: { onHoverAgent(nil, nil) },
-                onDragEnd: onDragEnd
-            )
-
-        case .addButton:
-            AddAgentDockButton(
-                inGridCell: inGridCell,
-                onClick: onOpenNewAgent,
-                onDragStart: { onHoverAgent(nil, nil) },
-                onDragEnd: onDragEnd
-            )
-        }
+    private func buddyCard(for agent: AgentInstance) -> some View {
+        AgentBuddyCard(
+            agent: agent,
+            onHoverEnter: { hovered, rect in
+                onHoverAgent(hovered, rect)
+            },
+            onHoverExit: { id in
+                onEndHoverAgent(id)
+            },
+            onOpenChat: onOpenChat,
+            onFocusHost: onFocusHost,
+            onOpenInIDE: onOpenInIDE,
+            onOpenInSpecificIDE: onOpenInSpecificIDE,
+            onPickCustomIDE: onPickCustomIDE,
+            onMarkAsRead: onMarkAsRead,
+            onRerollAvatar: onRerollAgent,
+            onSelectAvatar: onSelectAvatar,
+            onTerminateAgent: onTerminateAgent,
+            onDragStart: {
+                onHoverAgent(nil, nil)
+            },
+            onDragEnd: onDragEnd
+        )
     }
 }
 
-/// Compact floating `+` button on the dock to launch a new agent without opening a terminal.
-private struct AddAgentDockButton: View {
-    let inGridCell: Bool
+/// Compact floating pill placed cleanly below the grid so it never occupies a character slot.
+private struct AddAgentFooterPill: View {
+    let onClick: (NSRect) -> Void
+    let onDragStart: () -> Void
+    let onDragEnd: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "plus")
+                .font(.system(size: 10, weight: .bold))
+            Text("新增 Agent")
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+        }
+        .foregroundColor(.white.opacity(isHovered ? 1.0 : 0.78))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(
+            Capsule()
+                .fill(Color.black.opacity(isHovered ? 0.78 : 0.46))
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            isHovered
+                                ? Color(red: 0.48, green: 0.84, blue: 1.0).opacity(0.95)
+                                : Color.white.opacity(0.20),
+                            lineWidth: 1.0
+                        )
+                )
+        )
+        .scaleEffect(isHovered ? 1.05 : 1.0)
+        .animation(.easeOut(duration: 0.14), value: isHovered)
+        .overlay(
+            AlwaysActiveHoverArea(
+                onHoverEnter: { _ in isHovered = true },
+                onHoverExit: { isHovered = false },
+                onClick: onClick,
+                onDragStart: {
+                    isHovered = false
+                    onDragStart()
+                },
+                onDragEnd: onDragEnd
+            )
+        )
+    }
+}
+
+/// Compact floating `+` button used alongside the single-row horizontal strip.
+private struct AddAgentStripButton: View {
     let onClick: (NSRect) -> Void
     let onDragStart: () -> Void
     let onDragEnd: () -> Void
@@ -139,13 +174,12 @@ private struct AddAgentDockButton: View {
                                 lineWidth: 1.1
                             )
                     )
-                    .frame(width: inGridCell ? 34 : 28, height: inGridCell ? 34 : 28)
+                    .frame(width: 28, height: 28)
 
                 Image(systemName: "plus")
-                    .font(.system(size: inGridCell ? 14 : 12, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(.white.opacity(isHovered ? 1.0 : 0.78))
             }
-            .frame(height: inGridCell ? 64 : nil, alignment: .center)
             .scaleEffect(isHovered ? 1.10 : 1.0)
             .animation(.easeOut(duration: 0.14), value: isHovered)
 
