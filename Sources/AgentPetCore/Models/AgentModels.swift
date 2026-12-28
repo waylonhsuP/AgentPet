@@ -113,16 +113,18 @@ public struct AgentTheme: Equatable, Hashable, Sendable {
     )
 }
 
-/// Raw process entry parsed from `ps -axo pid,comm,args`.
+/// Raw process entry parsed from `ps -axo pid,etime,comm,args`.
 public struct ProcessEntry: Equatable, Hashable, Sendable {
     public let pid: Int32
     public let comm: String
     public let args: String
+    public let startedAt: Date?
 
-    public init(pid: Int32, comm: String, args: String) {
+    public init(pid: Int32, comm: String, args: String, startedAt: Date? = nil) {
         self.pid = pid
         self.comm = comm
         self.args = args
+        self.startedAt = startedAt
     }
 
     /// Lowercased executable basename extracted from `comm`.
@@ -171,6 +173,8 @@ public struct AgentInstance: Identifiable, Equatable, Hashable, Sendable {
     public let statusDetail: String
     public let statusSource: String
     public let lastActivity: Date?
+    public let startedAt: Date?
+    public let launchArgs: String
     public let isDemo: Bool
 
     public init(
@@ -185,6 +189,8 @@ public struct AgentInstance: Identifiable, Equatable, Hashable, Sendable {
         statusDetail: String,
         statusSource: String,
         lastActivity: Date?,
+        startedAt: Date? = nil,
+        launchArgs: String = "",
         isDemo: Bool = false
     ) {
         self.pid = pid
@@ -198,6 +204,8 @@ public struct AgentInstance: Identifiable, Equatable, Hashable, Sendable {
         self.statusDetail = statusDetail
         self.statusSource = statusSource
         self.lastActivity = lastActivity
+        self.startedAt = startedAt
+        self.launchArgs = launchArgs
         self.isDemo = isDemo
     }
 }

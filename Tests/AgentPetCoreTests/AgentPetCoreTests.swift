@@ -307,4 +307,68 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertNil(registry.match(process: headlessClaude))
         XCTAssertNil(registry.match(process: headlessAgy))
     }
+
+    func testProcessStartTimeAndFreshSessionIsolation() throws {
+        let now = Date()
+        let psWithEtime = """
+          PID     ELAPSED COMM   ARGS
+         1234       00:10 claude claude
+         5678    01:02:03 agy    agy --resume old-session
+         9012  1-00:00:05 claude claude
+        """
+        let entries = ProcessScanner.parse(output: psWithEtime, now: now)
+        XCTAssertEqual(entries.count, 3)
+        XCTAssertEqual(try XCTUnwrap(entries[0].startedAt).timeIntervalSince(now), -10, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(entries[1].startedAt).timeIntervalSince(now), -3723, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(entries[2].startedAt).timeIntervalSince(now), -86405, accuracy: 0.5)
+
+        // Create a temporary projects directory containing an OLD session JSONL from 5 minutes ago.
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("agentpet-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let cwd = "/Users/demo/repo/my-app"
+        let projectDir = tempRoot.appendingPathComponent(ClaudeAgentProvider.encodeProjectPath(cwd), isDirectory: true)
+        try fm.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+        let oldLogURL = projectDir.appendingPathComponent("old-session-id.jsonl")
+        let oldContent = #"{"type":"user","sessionId":"old-session-id","message":{"role":"user","content":"Old prompt"}}"# + "\n"
+        try oldContent.write(to: oldLogURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-300)], ofItemAtPath: oldLogURL.path)
+
+        let provider = ClaudeAgentProvider(projectsRootURL: tempRoot)
+
+        // 1. Fresh Claude started 10s ago WITHOUT --resume must ignore the 5-minute-old JSONL!
+        let freshResult = provider.locateLatestProjectLog(
+            for: cwd,
+            startedAt: now.addingTimeInterval(-10),
+            launchArgs: "claude"
+        )
+        XCTAssertNil(freshResult)
+
+        // 2. Claude started 10s ago WITH --continue or --resume SHOULD load the older JSONL!
+        let continuedResult = provider.locateLatestProjectLog(
+            for: cwd,
+            startedAt: now.addingTimeInterval(-10),
+            launchArgs: "claude --continue"
+        )
+        XCTAssertEqual(continuedResult?.lastPathComponent, "old-session-id.jsonl")
+
+        let explicitResume = provider.locateLatestProjectLog(
+            for: cwd,
+            startedAt: now.addingTimeInterval(-10),
+            launchArgs: "claude --resume old-session-id"
+        )
+        XCTAssertEqual(explicitResume?.lastPathComponent, "old-session-id.jsonl")
+
+        // 3. `/clear` inside a transcript clears earlier messages from the mini chat drawer.
+        let clearLines = [
+            #"{"type":"user","uuid":"1","message":{"role":"user","content":"Before clear"}}"#,
+            #"{"type":"user","uuid":"2","message":{"role":"user","content":"<command-name>/clear</command-name>"}}"#,
+            #"{"type":"user","uuid":"3","message":{"role":"user","content":"After clear"}}"#
+        ]
+        let parsedAfterClear = ChatTranscriptReader.parseClaudeTranscript(lines: clearLines)
+        XCTAssertEqual(parsedAfterClear.messages.count, 1)
+        XCTAssertEqual(parsedAfterClear.messages.first?.text, "After clear")
+    }
 }

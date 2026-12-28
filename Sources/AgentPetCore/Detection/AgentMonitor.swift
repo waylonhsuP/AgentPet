@@ -184,6 +184,8 @@ public final class AgentMonitor: ObservableObject {
                     statusDetail: snapshot.detail,
                     statusSource: snapshot.source,
                     lastActivity: snapshot.lastActivity,
+                    startedAt: item.process.startedAt,
+                    launchArgs: item.process.args,
                     isDemo: false
                 )
             )
@@ -289,6 +291,8 @@ public final class AgentMonitor: ObservableObject {
                 statusDetail: agent.statusDetail,
                 statusSource: agent.statusSource,
                 lastActivity: agent.lastActivity,
+                startedAt: agent.startedAt,
+                launchArgs: agent.launchArgs,
                 isDemo: agent.isDemo
             )
         }
@@ -305,6 +309,8 @@ public final class AgentMonitor: ObservableObject {
             statusDetail: matched.event.detail ?? "即時 Hook 通知",
             statusSource: "hook",
             lastActivity: matched.receivedAt,
+            startedAt: agent.startedAt,
+            launchArgs: agent.launchArgs,
             isDemo: agent.isDemo
         )
     }

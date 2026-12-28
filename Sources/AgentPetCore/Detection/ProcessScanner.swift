@@ -1,14 +1,14 @@
 import Foundation
 
-/// Scans active OS processes using `ps -axo pid,comm,args`.
+/// Scans active OS processes using `ps -axo pid,etime,comm,args`.
 public struct ProcessScanner: Sendable {
     public init() {}
 
-    /// Runs `/bin/ps -axo pid,comm,args` and returns parsed process entries.
-    public func scan() -> [ProcessEntry] {
+    /// Runs `/bin/ps -axo pid,etime,comm,args` and returns parsed process entries including process start times.
+    public func scan(now: Date = Date()) -> [ProcessEntry] {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-axo", "pid,comm,args"]
+        process.arguments = ["-axo", "pid,etime,comm,args"]
 
         let stdout = Pipe()
         let stderr = Pipe()
@@ -28,11 +28,11 @@ public struct ProcessScanner: Sendable {
         guard let output = String(data: data, encoding: .utf8) else {
             return []
         }
-        return Self.parse(output: output)
+        return Self.parse(output: output, now: now)
     }
 
-    /// Parses raw stdout from `ps -axo pid,comm,args`.
-    public static func parse(output: String) -> [ProcessEntry] {
+    /// Parses raw stdout from `ps -axo pid,etime,comm,args` (also backwards-compatible with `pid,comm,args`).
+    public static func parse(output: String, now: Date = Date()) -> [ProcessEntry] {
         var entries: [ProcessEntry] = []
         let selfPid = ProcessInfo.processInfo.processIdentifier
 
@@ -50,26 +50,65 @@ public struct ProcessScanner: Sendable {
                 continue
             }
 
-            let afterPid = trimmed[pidEnd...].drop(while: { $0.isWhitespace })
-            if afterPid.isEmpty { continue }
+            var cursor = trimmed[pidEnd...].drop(while: { $0.isWhitespace })
+            if cursor.isEmpty { continue }
+
+            // Optional ELAPSED (`etime`) column: `MM:SS`, `HH:MM:SS`, or `DD-HH:MM:SS`.
+            var startedAt: Date?
+            if let tokenEnd = cursor.firstIndex(where: { $0.isWhitespace }) {
+                let maybeEtime = String(cursor[..<tokenEnd])
+                if let elapsed = parseElapsedSeconds(maybeEtime) {
+                    startedAt = now.addingTimeInterval(-elapsed)
+                    cursor = cursor[tokenEnd...].drop(while: { $0.isWhitespace })
+                }
+            }
+            if cursor.isEmpty { continue }
 
             // Extract `comm` and `args`.
-            // Standard CLI processes have no spaces in `comm`; `.app/Contents/` paths may contain spaces,
-            // in which case `args` still holds the full invocation string.
             let comm: String
             let args: String
-            if let commEnd = afterPid.firstIndex(where: { $0.isWhitespace }) {
-                comm = String(afterPid[..<commEnd])
-                let argsSlice = afterPid[commEnd...].drop(while: { $0.isWhitespace })
+            if let commEnd = cursor.firstIndex(where: { $0.isWhitespace }) {
+                comm = String(cursor[..<commEnd])
+                let argsSlice = cursor[commEnd...].drop(while: { $0.isWhitespace })
                 args = argsSlice.isEmpty ? comm : String(argsSlice)
             } else {
-                comm = String(afterPid)
+                comm = String(cursor)
                 args = comm
             }
 
-            entries.append(ProcessEntry(pid: pid, comm: comm, args: args))
+            entries.append(ProcessEntry(pid: pid, comm: comm, args: args, startedAt: startedAt))
         }
 
         return entries
+    }
+
+    /// Parses BSD/macOS `ps` `etime` format (`MM:SS`, `HH:MM:SS`, or `DD-HH:MM:SS`) into seconds.
+    public static func parseElapsedSeconds(_ raw: String) -> TimeInterval? {
+        guard raw.contains(":") else { return nil }
+        // Only digits, `-`, and `:` are valid in `etime`.
+        for ch in raw {
+            if !(ch.isASCII && (ch.isNumber || ch == ":" || ch == "-")) {
+                return nil
+            }
+        }
+
+        var days: Double = 0
+        var timePart = raw
+        if let dashIndex = raw.firstIndex(of: "-") {
+            let dayStr = String(raw[..<dashIndex])
+            guard let d = Double(dayStr) else { return nil }
+            days = d
+            timePart = String(raw[raw.index(after: dashIndex)...])
+        }
+
+        let comps = timePart.split(separator: ":").compactMap { Double($0) }
+        switch comps.count {
+        case 2:
+            return days * 86_400 + comps[0] * 60 + comps[1]
+        case 3:
+            return days * 86_400 + comps[0] * 3600 + comps[1] * 60 + comps[2]
+        default:
+            return nil
+        }
     }
 }

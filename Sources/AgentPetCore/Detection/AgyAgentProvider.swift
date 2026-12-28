@@ -78,12 +78,17 @@ public struct AgyAgentProvider: AgentProvider {
     }
 
     public func inspectStatus(process: ProcessEntry, cwd: String?, now: Date = Date()) -> AgentStatusSnapshot {
-        guard let latestTranscript = locateLatestTranscript(for: cwd) else {
+        guard let latestTranscript = locateLatestTranscript(
+            for: cwd,
+            startedAt: process.startedAt,
+            launchArgs: process.args
+        ) else {
+            let isFresh = process.startedAt != nil && !ClaudeAgentProvider.isResumedLaunch(args: process.args)
             return AgentStatusSnapshot(
                 state: .idle,
-                detail: "找不到紀錄（~/.gemini/antigravity-cli/brain）",
+                detail: isFresh ? "新對話待機中" : "找不到紀錄（~/.gemini/antigravity-cli/brain）",
                 source: "agy-log",
-                lastActivity: nil
+                lastActivity: process.startedAt
             )
         }
 
@@ -101,7 +106,11 @@ public struct AgyAgentProvider: AgentProvider {
 
     // MARK: - Brain Transcript Discovery
 
-    public func locateLatestTranscript(for cwd: String?) -> URL? {
+    public func locateLatestTranscript(
+        for cwd: String?,
+        startedAt: Date? = nil,
+        launchArgs: String = ""
+    ) -> URL? {
         let fm = FileManager.default
         guard fm.fileExists(atPath: brainRootURL.path) else { return nil }
 
@@ -119,6 +128,11 @@ public struct AgyAgentProvider: AgentProvider {
         // Prefer structured `.jsonl` transcripts over generic `.log` files so background
         // heartbeat/debug logs do not keep the agent stuck in `.working`.
         var candidates = jsonlCandidates.isEmpty ? fallbackLogCandidates : jsonlCandidates
+        if !ClaudeAgentProvider.isResumedLaunch(args: launchArgs), let startedAt {
+            let minDate = startedAt.addingTimeInterval(-2.0)
+            candidates = candidates.filter { $0.mtime >= minDate }
+        }
+
         guard !candidates.isEmpty else { return nil }
         candidates.sort { $0.mtime > $1.mtime }
 

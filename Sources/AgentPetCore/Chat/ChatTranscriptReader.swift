@@ -55,7 +55,11 @@ public enum ChatTranscriptReader {
         switch agent.providerId {
         case "claude":
             let provider = ClaudeAgentProvider()
-            guard let logURL = provider.locateLatestProjectLog(for: agent.cwd),
+            guard let logURL = provider.locateLatestProjectLog(
+                for: agent.cwd,
+                startedAt: agent.startedAt,
+                launchArgs: agent.launchArgs
+            ),
                   let tail = LogTailReader.readTail(of: logURL, maxBytes: 262_144) else {
                 return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
             }
@@ -69,7 +73,11 @@ public enum ChatTranscriptReader {
 
         case "agy":
             let provider = AgyAgentProvider()
-            guard let logURL = provider.locateLatestTranscript(for: agent.cwd),
+            guard let logURL = provider.locateLatestTranscript(
+                for: agent.cwd,
+                startedAt: agent.startedAt,
+                launchArgs: agent.launchArgs
+            ),
                   let tail = LogTailReader.readTail(of: logURL, maxBytes: 262_144) else {
                 return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
             }
@@ -100,6 +108,12 @@ public enum ChatTranscriptReader {
         let fallbackISO = ISO8601DateFormatter()
 
         for (index, line) in lines.enumerated() {
+            // If the user ran `/clear` in the terminal, reset displayed messages to match the cleared terminal.
+            if line.contains("<command-name>/clear</command-name>") {
+                messages.removeAll()
+                continue
+            }
+
             guard let json = LogTailReader.parseJSONObject(line) else { continue }
 
             if let sid = json["sessionId"] as? String, !sid.isEmpty {

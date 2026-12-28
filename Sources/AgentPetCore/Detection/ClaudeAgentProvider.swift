@@ -79,12 +79,17 @@ public struct ClaudeAgentProvider: AgentProvider {
     }
 
     public func inspectStatus(process: ProcessEntry, cwd: String?, now: Date = Date()) -> AgentStatusSnapshot {
-        guard let latestLog = locateLatestProjectLog(for: cwd) else {
+        guard let latestLog = locateLatestProjectLog(
+            for: cwd,
+            startedAt: process.startedAt,
+            launchArgs: process.args
+        ) else {
+            let isFresh = process.startedAt != nil && !Self.isResumedLaunch(args: process.args)
             return AgentStatusSnapshot(
                 state: .idle,
-                detail: "找不到專案紀錄（~/.claude/projects）",
+                detail: isFresh ? "新對話待機中" : "找不到專案紀錄（~/.claude/projects）",
                 source: "claude-log",
-                lastActivity: nil
+                lastActivity: process.startedAt
             )
         }
 
@@ -115,49 +120,105 @@ public struct ClaudeAgentProvider: AgentProvider {
         return String(trimmed.unicodeScalars.map { allowed.contains($0) ? Character($0) : Character("-") })
     }
 
-    public func locateLatestProjectLog(for cwd: String?) -> URL? {
+    /// Returns true if the process was launched with `--resume`, `-r`, `--continue`, or `-c`.
+    public static func isResumedLaunch(args: String) -> Bool {
+        let tokens = args.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        return tokens.contains { token in
+            token == "--resume" || token == "-r" || token == "--continue" || token == "-c"
+                || token.hasPrefix("--resume=")
+        }
+    }
+
+    /// Extracts an explicit session ID if launched with `--resume <id>` or `-r <id>`.
+    public static func explicitResumeSessionId(args: String) -> String? {
+        let tokens = args.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        for (idx, token) in tokens.enumerated() {
+            if token.hasPrefix("--resume=") {
+                let value = String(token.dropFirst("--resume=".count))
+                return value.isEmpty ? nil : value
+            }
+            if (token == "--resume" || token == "-r"), idx + 1 < tokens.count {
+                let next = tokens[idx + 1]
+                if !next.hasPrefix("-") {
+                    return next
+                }
+            }
+        }
+        return nil
+    }
+
+    public func locateLatestProjectLog(
+        for cwd: String?,
+        startedAt: Date? = nil,
+        launchArgs: String = ""
+    ) -> URL? {
         let fm = FileManager.default
         guard fm.fileExists(atPath: projectsRootURL.path) else { return nil }
+        guard let cwd, !cwd.isEmpty else { return nil }
 
-        if let cwd, !cwd.isEmpty {
-            let resolved = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path
-            let paths = resolved == cwd ? [cwd] : [cwd, resolved]
+        let resumed = Self.isResumedLaunch(args: launchArgs)
+        let explicitSessionId = Self.explicitResumeSessionId(args: launchArgs)
+        // Fresh non-resumed sessions must NOT inherit stale `.jsonl` logs from earlier closed sessions.
+        let minModDate: Date? = resumed ? nil : startedAt?.addingTimeInterval(-2.0)
 
-            var candidates: [String] = []
-            for path in paths {
-                candidates.append(Self.encodeProjectPath(path))
-                candidates.append(Self.relaxedEncodeProjectPath(path))
-            }
+        let projectDirs = candidateProjectDirectories(for: cwd)
 
-            for name in candidates {
-                let dir = projectsRootURL.appendingPathComponent(name, isDirectory: true)
-                if let latest = newestJSONL(in: dir) {
-                    return latest
+        // 1. If launched with explicit `--resume <sessionId>`, check that exact file first.
+        if let explicitSessionId {
+            for dir in projectDirs {
+                let exactURL = dir.appendingPathComponent("\(explicitSessionId).jsonl")
+                if fm.fileExists(atPath: exactURL.path) {
+                    return exactURL
                 }
             }
+        }
 
-            // Fallback: scan project directories for a case-insensitive or relaxed match.
-            if let subdirs = try? fm.contentsOfDirectory(
-                at: projectsRootURL,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) {
-                let targetRelaxed = Self.relaxedEncodeProjectPath(cwd).lowercased()
-                for dir in subdirs {
-                    let dirName = dir.lastPathComponent.lowercased()
-                    if dirName == targetRelaxed || dirName.hasSuffix(targetRelaxed) {
-                        if let latest = newestJSONL(in: dir) {
-                            return latest
-                        }
-                    }
-                }
+        // 2. Otherwise pick the newest JSONL in the matched project directory respecting `minModDate`.
+        for dir in projectDirs {
+            if let latest = newestJSONL(in: dir, modifiedAtOrAfter: minModDate) {
+                return latest
             }
         }
 
         return nil
     }
 
-    private func newestJSONL(in directory: URL) -> URL? {
+    private func candidateProjectDirectories(for cwd: String) -> [URL] {
+        let fm = FileManager.default
+        let resolved = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path
+        let paths = resolved == cwd ? [cwd] : [cwd, resolved]
+
+        var dirs: [URL] = []
+        var seen: Set<String> = []
+
+        for path in paths {
+            for name in [Self.encodeProjectPath(path), Self.relaxedEncodeProjectPath(path)] {
+                let dir = projectsRootURL.appendingPathComponent(name, isDirectory: true)
+                if seen.insert(dir.path).inserted, fm.fileExists(atPath: dir.path) {
+                    dirs.append(dir)
+                }
+            }
+        }
+
+        if let subdirs = try? fm.contentsOfDirectory(
+            at: projectsRootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let targetRelaxed = Self.relaxedEncodeProjectPath(cwd).lowercased()
+            for dir in subdirs {
+                let dirName = dir.lastPathComponent.lowercased()
+                if (dirName == targetRelaxed || dirName.hasSuffix(targetRelaxed)),
+                   seen.insert(dir.path).inserted {
+                    dirs.append(dir)
+                }
+            }
+        }
+
+        return dirs
+    }
+
+    private func newestJSONL(in directory: URL, modifiedAtOrAfter minDate: Date?) -> URL? {
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(
             at: directory,
@@ -174,6 +235,9 @@ public struct ClaudeAgentProvider: AgentProvider {
             let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
             guard values?.isRegularFile == true else { continue }
             let mtime = values?.contentModificationDate ?? Date.distantPast
+            if let minDate, mtime < minDate {
+                continue
+            }
             if mtime > newestDate {
                 newestDate = mtime
                 newestURL = url

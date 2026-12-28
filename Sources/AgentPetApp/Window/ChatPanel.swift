@@ -119,11 +119,14 @@ final class ChatPanelController {
         panel.orderOut(nil)
     }
 
-    /// Keeps the header status / avatar in sync when AgentMonitor refreshes live agents.
+    /// Keeps the header status / avatar in sync when AgentMonitor refreshes live agents,
+    /// and closes the drawer automatically if the underlying agent process has exited.
     func syncAgents(_ agents: [AgentInstance]) {
         guard let activeAgentId, let store else { return }
         if let updated = agents.first(where: { $0.id == activeAgentId }) {
             store.updateAgent(updated)
+        } else {
+            close()
         }
     }
 
