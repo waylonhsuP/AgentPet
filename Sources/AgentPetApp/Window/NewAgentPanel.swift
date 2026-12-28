@@ -36,7 +36,7 @@ final class NewAgentPanel: NSPanel {
 
 @MainActor
 final class NewAgentPanelController {
-    private let panelSize = NSSize(width: 390, height: 345)
+    private let panelSize = NSSize(width: 390, height: 430)
     private let panel: NewAgentPanel
     private let hostingView = NSHostingView(rootView: AnyView(EmptyView()))
 

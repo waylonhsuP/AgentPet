@@ -35,6 +35,8 @@ struct AgentBuddyCard: View {
     let onOpenInIDE: (AgentInstance) -> Void
     let onOpenInSpecificIDE: (AgentInstance, IDEAppInfo) -> Void
     let onPickCustomIDE: (AgentInstance) -> Void
+    let onSwitchModel: (AgentInstance, String) -> Void
+    let onPromptCustomModel: (AgentInstance) -> Void
     let onMarkAsRead: (AgentInstance) -> Void
     let onRerollAvatar: (AgentInstance) -> Void
     let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
@@ -195,6 +197,29 @@ struct AgentBuddyCard: View {
         })
         chooseIDEParent.submenu = chooseIDESubmenu
         menu.addItem(chooseIDEParent)
+
+        menu.addItem(.separator())
+
+        // Submenu to switch this agent's AI model live (`/model`) or for next `--resume` turn.
+        let modelParent = NSMenuItem(title: "切換 Model", action: nil, keyEquivalent: "")
+        let modelSubmenu = NSMenu()
+        modelSubmenu.autoenablesItems = false
+        let currentOverride = AgentModelOverrideStore.shared.model(for: agent.id)?.lowercased() ?? ""
+        for option in AgentModelCatalog.allOptions(for: agent.providerId) {
+            let title = option.detail.isEmpty ? option.label : "\(option.label)（\(option.detail)）"
+            let isChecked = option.isDefault
+                ? currentOverride.isEmpty
+                : (currentOverride == option.id.lowercased())
+            modelSubmenu.addItem(ActionMenuItem(title: title, isChecked: isChecked) {
+                onSwitchModel(agent, option.id)
+            })
+        }
+        modelSubmenu.addItem(.separator())
+        modelSubmenu.addItem(ActionMenuItem(title: "自訂 Model ID...") {
+            onPromptCustomModel(agent)
+        })
+        modelParent.submenu = modelSubmenu
+        menu.addItem(modelParent)
 
         menu.addItem(.separator())
 

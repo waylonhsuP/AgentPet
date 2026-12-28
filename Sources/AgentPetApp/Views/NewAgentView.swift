@@ -10,6 +10,8 @@ struct NewAgentView: View {
     let onClose: () -> Void
 
     @State private var selectedProviderId: String = "claude"
+    @State private var selectedModelId: String = ""
+    @State private var customModelInput: String = ""
     @State private var selectedFolderPath: String = ""
     @State private var selectedMode: AgentLaunchMode = .backgroundTmux
     @State private var claudeAvailable: Bool = true
@@ -20,13 +22,22 @@ struct NewAgentView: View {
     @State private var isLaunching: Bool = false
     @State private var errorMessage: String?
 
+    private var effectiveLaunchModel: String? {
+        let custom = customModelInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            return custom
+        }
+        return selectedModelId.isEmpty ? nil : selectedModelId
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             headerBar
             Divider().background(Color.white.opacity(0.12))
 
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 11) {
                 providerSelector
+                modelSelector
                 folderSelector
                 modeSelector
 
@@ -56,7 +67,7 @@ struct NewAgentView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 14)
         }
-        .frame(width: 390, height: 345)
+        .frame(width: 390, height: 430)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Color(red: 0.09, green: 0.10, blue: 0.14).opacity(0.96))
@@ -140,7 +151,13 @@ struct NewAgentView: View {
         available: Bool
     ) -> some View {
         let isSelected = (selectedProviderId == id)
-        return Button(action: { selectedProviderId = id }) {
+        return Button(action: {
+            if selectedProviderId != id {
+                selectedProviderId = id
+                selectedModelId = ""
+                customModelInput = ""
+            }
+        }) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(available ? accent : Color.gray.opacity(0.45))
@@ -174,6 +191,83 @@ struct NewAgentView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    private var modelSelector: some View {
+        let options = AgentModelCatalog.allOptions(for: selectedProviderId)
+        let accent: Color = {
+            switch selectedProviderId {
+            case "codex": return AgentTheme.codex.bodyPrimary.swiftUIColor
+            case "agy": return AgentTheme.agy.bodyPrimary.swiftUIColor
+            default: return AgentTheme.claude.bodyPrimary.swiftUIColor
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("選擇 Model（可選）")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.62))
+                Spacer()
+                if let active = effectiveLaunchModel {
+                    Text(active)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(accent)
+                        .lineLimit(1)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(options) { option in
+                        let isChosen = customModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && selectedModelId == option.id
+                        Button(action: {
+                            customModelInput = ""
+                            selectedModelId = option.id
+                        }) {
+                            Text(option.label)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundColor(isChosen ? .white : .white.opacity(0.76))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule()
+                                        .fill(isChosen ? accent.opacity(0.35) : Color.white.opacity(0.07))
+                                        .overlay(
+                                            Capsule().strokeBorder(
+                                                isChosen ? accent.opacity(0.95) : Color.white.opacity(0.14),
+                                                lineWidth: isChosen ? 1.1 : 0.8
+                                            )
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help(option.detail.isEmpty ? option.label : option.detail)
+                    }
+                }
+            }
+
+            TextField("或輸入自訂 Model ID（留空則依上方選項）...", text: $customModelInput)
+                .textFieldStyle(.plain)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundColor(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(
+                                    customModelInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        ? Color.white.opacity(0.12)
+                                        : accent.opacity(0.85),
+                                    lineWidth: 0.9
+                                )
+                        )
+                )
+        }
     }
 
     private var folderSelector: some View {
@@ -426,7 +520,8 @@ struct NewAgentView: View {
         let request = AgentLaunchRequest(
             providerId: selectedProviderId,
             directoryPath: selectedFolderPath,
-            mode: selectedMode
+            mode: selectedMode,
+            model: effectiveLaunchModel
         )
 
         Task.detached(priority: .userInitiated) {

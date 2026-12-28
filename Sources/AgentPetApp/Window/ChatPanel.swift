@@ -37,7 +37,7 @@ final class ChatPanel: NSPanel {
 /// Manages opening, switching, live-updating, and positioning the floating mini chat drawer.
 @MainActor
 final class ChatPanelController {
-    private let panelSize = NSSize(width: 360, height: 420)
+    private let panelSize = NSSize(width: 360, height: 446)
     private let panel: ChatPanel
     private let hostingView = NSHostingView(rootView: AnyView(EmptyView()))
 
@@ -120,6 +120,14 @@ final class ChatPanelController {
         activeAgentId = nil
         onActiveAgentChanged?(nil)
         panel.orderOut(nil)
+    }
+
+    /// Applies a model switch directly to the active chat drawer if it matches `agentId`.
+    @discardableResult
+    func switchModel(for agentId: String, to model: String) -> Bool {
+        guard isOpen, activeAgentId == agentId, let store else { return false }
+        store.switchModel(to: model)
+        return true
     }
 
     /// Keeps the header status / avatar in sync when AgentMonitor refreshes live agents,

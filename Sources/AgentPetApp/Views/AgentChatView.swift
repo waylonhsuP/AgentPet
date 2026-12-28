@@ -12,7 +12,10 @@ struct AgentChatView: View {
     let onClose: () -> Void
 
     @State private var draftText: String = ""
+    @State private var isEditingCustomModel: Bool = false
+    @State private var customModelDraft: String = ""
     @FocusState private var isInputFocused: Bool
+    @FocusState private var isCustomModelFocused: Bool
 
     private var statusColor: Color {
         switch store.agent.state {
@@ -25,6 +28,8 @@ struct AgentChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            Divider().background(Color.white.opacity(0.08))
+            modelSwitcherBar
             Divider().background(Color.white.opacity(0.12))
             messageList
             if let error = store.errorMessage {
@@ -36,7 +41,7 @@ struct AgentChatView: View {
             Divider().background(Color.white.opacity(0.12))
             composerBar
         }
-        .frame(width: 360, height: 420)
+        .frame(width: 360, height: 446)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Color(red: 0.09, green: 0.10, blue: 0.14).opacity(0.95))
@@ -51,6 +56,135 @@ struct AgentChatView: View {
                 try? await Task.sleep(nanoseconds: 80_000_000)
                 isInputFocused = true
             }
+        }
+    }
+
+    // MARK: - Model Switcher Bar
+
+    private var modelSwitcherBar: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Menu {
+                    let options = AgentModelCatalog.allOptions(for: store.agent.providerId)
+                    ForEach(options) { option in
+                        Button(action: {
+                            isEditingCustomModel = false
+                            store.switchModel(to: option.id)
+                        }) {
+                            let isCurrent = isCurrentModelOption(option)
+                            let suffix = option.detail.isEmpty ? "" : " — \(option.detail)"
+                            Text((isCurrent ? "✓ " : "") + option.label + suffix)
+                        }
+                    }
+
+                    Divider()
+
+                    Button("自訂 Model ID...") {
+                        customModelDraft = store.effectiveModel ?? ""
+                        isEditingCustomModel = true
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 50_000_000)
+                            isCustomModelFocused = true
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "cpu")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(store.agent.theme.accentColor.swiftUIColor)
+
+                        Text("Model: \(store.effectiveModelDisplay)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.92))
+                            .lineLimit(1)
+
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Capsule()
+                            .fill(Color.white.opacity(0.08))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(store.agent.theme.accentColor.swiftUIColor.opacity(0.38), lineWidth: 0.8)
+                            )
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("切換此 Agent 使用的模型")
+
+                Spacer(minLength: 4)
+
+                Text(store.deliveryChannel.isLiveOriginalProcess ? "即時 /model" : "續聊指定模型")
+                    .font(.system(size: 9.5, design: .rounded))
+                    .foregroundColor(.white.opacity(0.45))
+            }
+
+            if isEditingCustomModel {
+                HStack(spacing: 6) {
+                    TextField("輸入 Model ID（如 opus / gpt-5.4）", text: $customModelDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.white)
+                        .focused($isCustomModelFocused)
+                        .onSubmit {
+                            applyCustomModel()
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(0.09))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(store.agent.theme.accentColor.swiftUIColor.opacity(0.65), lineWidth: 0.9)
+                                )
+                        )
+
+                    Button("套用") {
+                        applyCustomModel()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(store.agent.theme.bodyPrimary.swiftUIColor)
+                    )
+
+                    Button(action: { isEditingCustomModel = false }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.white.opacity(0.65))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color.white.opacity(0.02))
+    }
+
+    private func isCurrentModelOption(_ option: AgentModelOption) -> Bool {
+        let current = store.effectiveModel?.lowercased() ?? ""
+        if option.isDefault {
+            return current.isEmpty
+        }
+        return current == option.id.lowercased() || current.contains(option.id.lowercased())
+    }
+
+    private func applyCustomModel() {
+        let trimmed = customModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        isEditingCustomModel = false
+        if !trimmed.isEmpty {
+            store.switchModel(to: trimmed)
         }
     }
 

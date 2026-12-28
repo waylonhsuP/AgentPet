@@ -15,38 +15,54 @@ public enum AgentResumeCommandBuilder {
     }
 
     /// Builds CLI arguments to continue an existing session via `--resume` without switching focus.
-    public static func build(providerId: String, sessionId: String?, prompt: String) -> CommandSpec {
+    public static func build(
+        providerId: String,
+        sessionId: String?,
+        prompt: String,
+        model: String? = nil
+    ) -> CommandSpec {
         let trimmedSession = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasSession = trimmedSession.map { !$0.isEmpty } ?? false
+        let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasModel = trimmedModel.map { !$0.isEmpty } ?? false
 
         switch providerId.lowercased() {
         case "claude":
-            if hasSession, let sid = trimmedSession {
-                return CommandSpec(executableName: "claude", arguments: ["--resume", sid, "-p", prompt])
-            } else {
-                return CommandSpec(executableName: "claude", arguments: ["--continue", "-p", prompt])
+            var args: [String] = hasSession ? ["--resume", trimmedSession!] : ["--continue"]
+            if hasModel, let m = trimmedModel {
+                args += ["--model", m]
             }
+            args += ["-p", prompt]
+            return CommandSpec(executableName: "claude", arguments: args)
 
         case "codex":
-            if hasSession, let sid = trimmedSession {
-                return CommandSpec(executableName: "codex", arguments: ["exec", "resume", sid, prompt])
-            } else {
-                return CommandSpec(executableName: "codex", arguments: ["exec", prompt])
+            // Codex CLI requires flags like `-m <model>` between `exec` and `resume`.
+            var args: [String] = ["exec"]
+            if hasModel, let m = trimmedModel {
+                args += ["-m", m]
             }
+            if hasSession, let sid = trimmedSession {
+                args += ["resume", sid, prompt]
+            } else {
+                args += [prompt]
+            }
+            return CommandSpec(executableName: "codex", arguments: args)
 
         case "agy":
-            if hasSession, let sid = trimmedSession {
-                return CommandSpec(executableName: "agy", arguments: ["--resume", sid, "-p", prompt])
-            } else {
-                return CommandSpec(executableName: "agy", arguments: ["-p", prompt])
+            var args: [String] = hasSession ? ["--resume", trimmedSession!] : []
+            if hasModel, let m = trimmedModel {
+                args += ["--model", m]
             }
+            args += ["-p", prompt]
+            return CommandSpec(executableName: "agy", arguments: args)
 
         default:
-            if hasSession, let sid = trimmedSession {
-                return CommandSpec(executableName: providerId, arguments: ["--resume", sid, "-p", prompt])
-            } else {
-                return CommandSpec(executableName: providerId, arguments: ["-p", prompt])
+            var args: [String] = hasSession ? ["--resume", trimmedSession!] : []
+            if hasModel, let m = trimmedModel {
+                args += ["--model", m]
             }
+            args += ["-p", prompt]
+            return CommandSpec(executableName: providerId, arguments: args)
         }
     }
 
@@ -124,12 +140,22 @@ public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var messages: [ChatMessage] = []
     @Published public private(set) var hasLoadedInitialHistory: Bool = false
     @Published public private(set) var sessionId: String?
+    @Published public private(set) var detectedModel: String?
+    @Published public var selectedModelOverride: String?
     @Published public private(set) var deliveryChannel: ChatDeliveryChannel = .resumeFallback
     @Published public private(set) var isSending: Bool = false
     @Published public private(set) var pendingUserPrompt: String?
     @Published public private(set) var streamingReply: String = ""
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var quickActionFeedback: String?
+
+    public var effectiveModel: String? {
+        selectedModelOverride ?? detectedModel
+    }
+
+    public var effectiveModelDisplay: String {
+        AgentModelCatalog.shortDisplayName(for: effectiveModel) ?? "預設"
+    }
 
     public var onTurnActivity: (() -> Void)?
     public var onResumeBusyChanged: ((Int32, Bool) -> Void)?
@@ -143,11 +169,13 @@ public final class AgentChatSessionStore: ObservableObject {
 
     public init(agent: AgentInstance) {
         self.agent = agent
+        self.selectedModelOverride = AgentModelOverrideStore.shared.model(for: agent.id)
         if agent.isDemo {
             let demo = ChatTranscriptReader.loadHistory(for: agent)
             self.demoMessages = demo.messages
             self.messages = demo.messages
             self.sessionId = demo.sessionId
+            self.detectedModel = demo.currentModel
             self.deliveryChannel = .tmux(paneId: "%demo", sessionName: "demo")
             self.hasLoadedInitialHistory = true
         } else {
@@ -221,6 +249,9 @@ public final class AgentChatSessionStore: ObservableObject {
                 if let sid = history.sessionId, !sid.isEmpty, self.sessionId != sid {
                     self.sessionId = sid
                 }
+                if let model = history.currentModel, !model.isEmpty, self.detectedModel != model {
+                    self.detectedModel = model
+                }
                 if self.messages != history.messages {
                     self.messages = history.messages
                 }
@@ -253,6 +284,52 @@ public final class AgentChatSessionStore: ObservableObject {
         isSending = false
         pendingUserPrompt = nil
         streamingReply = ""
+    }
+
+    /// Switches the agent's model: injects `/model <id>` directly when running in a live terminal
+    /// (`tmux` / `iTerm2` / `Terminal.app`), or persists the model override for headless `--resume` turns.
+    public func switchModel(to rawModel: String) {
+        errorMessage = nil
+        let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized: String? = trimmed.isEmpty ? nil : trimmed
+
+        if let normalized {
+            AgentModelCatalog.recordCustomModel(normalized, for: agent.providerId)
+        }
+        AgentModelOverrideStore.shared.setModel(normalized, for: agent.id)
+        selectedModelOverride = normalized
+
+        let display = AgentModelCatalog.shortDisplayName(for: normalized) ?? "預設"
+
+        if agent.isDemo {
+            if let normalized {
+                detectedModel = normalized
+            }
+            showQuickFeedback("（Demo）已切換 Model：\(display)")
+            return
+        }
+
+        if deliveryChannel.isLiveOriginalProcess {
+            let channel = deliveryChannel
+            let cmd = AgentModelCatalog.interactiveSwitchCommand(for: agent.providerId, model: normalized)
+            fastRefreshUntil = Date().addingTimeInterval(15)
+
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let err = TerminalInputInjector.sendText(cmd, via: channel)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if let err {
+                        self.errorMessage = err
+                    } else {
+                        self.showQuickFeedback("已送出 \(cmd)")
+                        self.refreshHistory()
+                        self.onTurnActivity?()
+                    }
+                }
+            }
+        } else {
+            showQuickFeedback(normalized == nil ? "下次續聊使用 CLI 預設" : "下次續聊使用 \(display)")
+        }
     }
 
     /// Sends a quick confirmation/interrupt key (`Enter`, `y`, `n`, `Esc`) directly to the live terminal.
@@ -337,11 +414,13 @@ public final class AgentChatSessionStore: ObservableObject {
         let targetAgentPid = agent.pid
         let providerId = agent.providerId
         let currentSessionId = sessionId
+        let modelOverride = selectedModelOverride
         let cwd = agent.cwd
         let spec = AgentResumeCommandBuilder.build(
             providerId: providerId,
             sessionId: currentSessionId,
-            prompt: prompt
+            prompt: prompt,
+            model: modelOverride
         )
 
         onResumeBusyChanged?(targetAgentPid, true)

@@ -35,19 +35,26 @@ public struct ChatSessionHistory: Equatable, Sendable {
     public let sessionId: String?
     public let transcriptPath: String?
     public let messages: [ChatMessage]
+    public let currentModel: String?
 
-    public init(sessionId: String?, transcriptPath: String?, messages: [ChatMessage]) {
+    public init(
+        sessionId: String?,
+        transcriptPath: String?,
+        messages: [ChatMessage],
+        currentModel: String? = nil
+    ) {
         self.sessionId = sessionId
         self.transcriptPath = transcriptPath
         self.messages = messages
+        self.currentModel = currentModel
     }
 }
 
-/// Read-only parser extracting recent conversation messages and session IDs
+/// Read-only parser extracting recent conversation messages, session IDs, and active models
 /// for Claude Code (`~/.claude/projects/*.jsonl`), OpenAI Codex CLI (`~/.codex/sessions/`),
 /// and Antigravity CLI (`~/.gemini/antigravity-cli/brain/`).
 public enum ChatTranscriptReader {
-    /// Loads recent messages and session ID for the given live (or demo) agent.
+    /// Loads recent messages, session ID, and active model for the given live (or demo) agent.
     public static func loadHistory(for agent: AgentInstance, maxMessages: Int = 120) -> ChatSessionHistory {
         if agent.isDemo {
             return demoHistory(for: agent)
@@ -55,6 +62,7 @@ public enum ChatTranscriptReader {
 
         // Read up to 2 MB so large tool outputs never chop off the first messages of a conversation.
         let maxReadBytes = 2_097_152
+        let launchModel = extractModelFromLaunchArgs(agent.launchArgs)
 
         switch agent.providerId {
         case "claude":
@@ -65,14 +73,15 @@ public enum ChatTranscriptReader {
                 launchArgs: agent.launchArgs
             ),
                   let tail = LogTailReader.readTail(of: logURL, maxBytes: maxReadBytes) else {
-                return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
+                return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [], currentModel: launchModel)
             }
             let fallbackSessionId = logURL.deletingPathExtension().lastPathComponent
             let parsed = parseClaudeTranscript(lines: tail.lines, fallbackSessionId: fallbackSessionId, maxMessages: maxMessages)
             return ChatSessionHistory(
                 sessionId: parsed.sessionId,
                 transcriptPath: logURL.path,
-                messages: parsed.messages
+                messages: parsed.messages,
+                currentModel: parsed.model ?? launchModel
             )
 
         case "codex":
@@ -83,14 +92,15 @@ public enum ChatTranscriptReader {
                 launchArgs: agent.launchArgs
             ),
                   let tail = LogTailReader.readTail(of: logURL, maxBytes: maxReadBytes) else {
-                return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
+                return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [], currentModel: launchModel)
             }
             let fallbackSessionId = extractCodexSessionId(from: logURL)
             let parsed = parseCodexTranscript(lines: tail.lines, fallbackSessionId: fallbackSessionId, maxMessages: maxMessages)
             return ChatSessionHistory(
                 sessionId: parsed.sessionId,
                 transcriptPath: logURL.path,
-                messages: parsed.messages
+                messages: parsed.messages,
+                currentModel: parsed.model ?? launchModel
             )
 
         case "agy":
@@ -101,18 +111,19 @@ public enum ChatTranscriptReader {
                 launchArgs: agent.launchArgs
             ),
                   let tail = LogTailReader.readTail(of: logURL, maxBytes: maxReadBytes) else {
-                return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
+                return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [], currentModel: launchModel)
             }
             let fallbackSessionId = extractAgySessionId(from: logURL)
             let parsed = parseAgyTranscript(lines: tail.lines, fallbackSessionId: fallbackSessionId, maxMessages: maxMessages)
             return ChatSessionHistory(
                 sessionId: parsed.sessionId,
                 transcriptPath: logURL.path,
-                messages: parsed.messages
+                messages: parsed.messages,
+                currentModel: parsed.model ?? launchModel
             )
 
         default:
-            return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
+            return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [], currentModel: launchModel)
         }
     }
 
@@ -122,8 +133,9 @@ public enum ChatTranscriptReader {
         lines: [String],
         fallbackSessionId: String? = nil,
         maxMessages: Int = 120
-    ) -> (sessionId: String?, messages: [ChatMessage]) {
+    ) -> (sessionId: String?, messages: [ChatMessage], model: String?) {
         var sessionId: String? = fallbackSessionId
+        var detectedModel: String?
         var messages: [ChatMessage] = []
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -176,6 +188,11 @@ public enum ChatTranscriptReader {
                 }
             } else if type == "assistant" {
                 guard let message = json["message"] as? [String: Any] else { continue }
+                if let model = message["model"] as? String,
+                   !model.isEmpty,
+                   !model.hasPrefix("<") {
+                    detectedModel = model
+                }
                 let msgId = (message["id"] as? String) ?? entryId
 
                 if let contentStr = message["content"] as? String {
@@ -207,7 +224,7 @@ public enum ChatTranscriptReader {
         if messages.count > maxMessages {
             messages = Array(messages.suffix(maxMessages))
         }
-        return (sessionId, messages)
+        return (sessionId, messages, detectedModel)
     }
 
     // MARK: - OpenAI Codex CLI Transcript Parsing
@@ -216,8 +233,9 @@ public enum ChatTranscriptReader {
         lines: [String],
         fallbackSessionId: String? = nil,
         maxMessages: Int = 120
-    ) -> (sessionId: String?, messages: [ChatMessage]) {
+    ) -> (sessionId: String?, messages: [ChatMessage], model: String?) {
         var sessionId: String? = fallbackSessionId
+        var detectedModel: String?
         var messages: [ChatMessage] = []
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -236,6 +254,16 @@ public enum ChatTranscriptReader {
             if type == "session_meta" {
                 if let sid = payload?["id"] as? String, !sid.isEmpty {
                     sessionId = sid
+                }
+                if let model = payload?["model"] as? String, !model.isEmpty {
+                    detectedModel = model
+                }
+                continue
+            }
+
+            if type == "turn_context" {
+                if let model = payload?["model"] as? String, !model.isEmpty {
+                    detectedModel = model
                 }
                 continue
             }
@@ -313,7 +341,7 @@ public enum ChatTranscriptReader {
         if messages.count > maxMessages {
             messages = Array(messages.suffix(maxMessages))
         }
-        return (sessionId, messages)
+        return (sessionId, messages, detectedModel)
     }
 
     // MARK: - Antigravity (agy) Transcript Parsing
@@ -322,8 +350,9 @@ public enum ChatTranscriptReader {
         lines: [String],
         fallbackSessionId: String? = nil,
         maxMessages: Int = 40
-    ) -> (sessionId: String?, messages: [ChatMessage]) {
+    ) -> (sessionId: String?, messages: [ChatMessage], model: String?) {
         var sessionId: String? = fallbackSessionId
+        var detectedModel: String?
         var messages: [ChatMessage] = []
 
         for (index, line) in lines.enumerated() {
@@ -331,6 +360,9 @@ public enum ChatTranscriptReader {
 
             if let sid = (json["conversation_id"] as? String) ?? (json["session_id"] as? String), !sid.isEmpty {
                 sessionId = sid
+            }
+            if let model = (json["model"] as? String) ?? (json["modelVersion"] as? String), !model.isEmpty {
+                detectedModel = model
             }
 
             let role = ((json["role"] as? String) ?? (json["author"] as? String) ?? (json["type"] as? String) ?? "").lowercased()
@@ -354,7 +386,7 @@ public enum ChatTranscriptReader {
         if messages.count > maxMessages {
             messages = Array(messages.suffix(maxMessages))
         }
-        return (sessionId, messages)
+        return (sessionId, messages, detectedModel)
     }
 
     // MARK: - Helpers
@@ -549,15 +581,40 @@ public enum ChatTranscriptReader {
         return nil
     }
 
+    public static func extractModelFromLaunchArgs(_ args: String) -> String? {
+        let tokens = args.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        for (idx, token) in tokens.enumerated() {
+            if token.hasPrefix("--model=") {
+                let value = String(token.dropFirst("--model=".count))
+                return value.isEmpty ? nil : value
+            }
+            if (token == "--model" || token == "-m"), idx + 1 < tokens.count {
+                let next = tokens[idx + 1]
+                if !next.hasPrefix("-") {
+                    return next
+                }
+            }
+        }
+        return nil
+    }
+
     private static func demoHistory(for agent: AgentInstance) -> ChatSessionHistory {
-        ChatSessionHistory(
+        let demoModel: String
+        switch agent.providerId.lowercased() {
+        case "codex": demoModel = "gpt-5.3-codex"
+        case "agy": demoModel = "pro"
+        default: demoModel = "claude-sonnet-4-6"
+        }
+
+        return ChatSessionHistory(
             sessionId: "demo-\(agent.pid)",
             transcriptPath: nil,
             messages: [
                 ChatMessage(id: "demo-1", role: .user, text: "幫我檢查 \(agent.projectLabel) 的最新狀態"),
                 ChatMessage(id: "demo-2", role: .tool, text: "Read: Package.swift", toolName: "Read"),
-                ChatMessage(id: "demo-3", role: .assistant, text: "目前在 Demo 模式！你可以在下方輸入訊息測試對話框，或點右上角按鈕直接跳轉到 Terminal / Zed。")
-            ]
+                ChatMessage(id: "demo-3", role: .assistant, text: "目前在 Demo 模式！你可以在上方切換 Model、下方輸入訊息測試對話框，或點右上角按鈕跳轉視窗。")
+            ],
+            currentModel: demoModel
         )
     }
 }

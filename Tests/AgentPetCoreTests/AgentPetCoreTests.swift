@@ -639,4 +639,80 @@ final class AgentPetCoreTests: XCTestCase {
             [[1, 2, 3, 4], [5]]
         )
     }
+
+    func testModelSwitchingCatalogAndCommands() {
+        // 1. Launch flags per provider
+        XCTAssertEqual(AgentModelCatalog.launchArguments(for: "claude", model: "opus"), ["--model", "opus"])
+        XCTAssertEqual(AgentModelCatalog.launchArguments(for: "codex", model: "gpt-5.4"), ["-m", "gpt-5.4"])
+        XCTAssertEqual(AgentModelCatalog.launchArguments(for: "agy", model: "pro"), ["--model", "pro"])
+        XCTAssertEqual(AgentModelCatalog.launchArguments(for: "claude", model: ""), [])
+
+        // 2. Interactive `/model` slash commands
+        XCTAssertEqual(AgentModelCatalog.interactiveSwitchCommand(for: "claude", model: "sonnet"), "/model sonnet")
+        XCTAssertEqual(AgentModelCatalog.interactiveSwitchCommand(for: "claude", model: nil), "/model default")
+        XCTAssertEqual(AgentModelCatalog.interactiveSwitchCommand(for: "codex", model: "gpt-5.3-codex"), "/model gpt-5.3-codex")
+        XCTAssertEqual(AgentModelCatalog.interactiveSwitchCommand(for: "codex", model: ""), "/model")
+
+        // 3. Short model display formatting
+        XCTAssertEqual(AgentModelCatalog.shortDisplayName(for: "claude-sonnet-4-6-20260115"), "sonnet-4-6")
+        XCTAssertEqual(AgentModelCatalog.shortDisplayName(for: "gpt-5.3-codex"), "gpt-5.3-codex")
+
+        // 4. Transcript model detection (Claude & Codex & launch args)
+        let claudeModelLines = [
+            #"{"type":"assistant","uuid":"a1","message":{"id":"m1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"Hi"}]}}"#
+        ]
+        XCTAssertEqual(ChatTranscriptReader.parseClaudeTranscript(lines: claudeModelLines).model, "claude-opus-5-5")
+
+        let codexModelLines = [
+            #"{"type":"turn_context","payload":{"model":"gpt-5.4","cwd":"/repo"}}"#,
+            #"{"type":"event_msg","payload":{"type":"agent_message","message":"Done"}}"#
+        ]
+        XCTAssertEqual(ChatTranscriptReader.parseCodexTranscript(lines: codexModelLines).model, "gpt-5.4")
+
+        XCTAssertEqual(ChatTranscriptReader.extractModelFromLaunchArgs("claude --model opus"), "opus")
+        XCTAssertEqual(ChatTranscriptReader.extractModelFromLaunchArgs("codex -m gpt-5.4"), "gpt-5.4")
+        XCTAssertEqual(ChatTranscriptReader.extractModelFromLaunchArgs("agy --model=pro"), "pro")
+
+        // 5. Headless resume command with model override (note Codex `-m` sits between `exec` and `resume`)
+        let claudeResumeWithModel = AgentResumeCommandBuilder.build(
+            providerId: "claude",
+            sessionId: "sess-1",
+            prompt: "Hello",
+            model: "opus"
+        )
+        XCTAssertEqual(claudeResumeWithModel.arguments, ["--resume", "sess-1", "--model", "opus", "-p", "Hello"])
+
+        let codexResumeWithModel = AgentResumeCommandBuilder.build(
+            providerId: "codex",
+            sessionId: "sess-2",
+            prompt: "Hello",
+            model: "gpt-5.4"
+        )
+        XCTAssertEqual(codexResumeWithModel.arguments, ["exec", "-m", "gpt-5.4", "resume", "sess-2", "Hello"])
+
+        let agyResumeWithModel = AgentResumeCommandBuilder.build(
+            providerId: "agy",
+            sessionId: nil,
+            prompt: "Hello",
+            model: "flash"
+        )
+        XCTAssertEqual(agyResumeWithModel.arguments, ["--model", "flash", "-p", "Hello"])
+
+        // 6. Detached tmux launcher places `--` before CLI path when passing `-m` / `--model`
+        let tmuxArgs = AgentLauncher.buildDetachedTmuxArguments(
+            sessionName: "ap-gui-999",
+            directoryPath: "/Users/demo/repo",
+            cliPath: "/opt/homebrew/bin/codex",
+            cliArguments: ["-m", "gpt-5.4"],
+            pathEnv: "/opt/homebrew/bin:/usr/bin"
+        )
+        XCTAssertTrue(tmuxArgs.contains("--"))
+        if let sepIdx = tmuxArgs.firstIndex(of: "--") {
+            XCTAssertEqual(tmuxArgs[sepIdx + 1], "/opt/homebrew/bin/codex")
+            XCTAssertEqual(tmuxArgs[sepIdx + 2], "-m")
+            XCTAssertEqual(tmuxArgs[sepIdx + 3], "gpt-5.4")
+        } else {
+            XCTFail("Expected `--` separator before CLI arguments")
+        }
+    }
 }

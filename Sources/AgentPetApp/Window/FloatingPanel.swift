@@ -128,6 +128,14 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                 self?.monitor.markAsRead(agentId: agent.id)
                 IDEService.pickCustomIDEAndOpen(cwd: agent.cwd)
             },
+            onSwitchModel: { [weak self] agent, modelId in
+                self?.tooltipController.hide(forAgentId: nil)
+                self?.switchModel(for: agent, to: modelId)
+            },
+            onPromptCustomModel: { [weak self] agent in
+                self?.tooltipController.hide(forAgentId: nil)
+                self?.promptCustomModel(for: agent)
+            },
             onMarkAsRead: { [weak self] agent in
                 self?.monitor.markAsRead(agentId: agent.id)
             },
@@ -185,6 +193,61 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                 }
             }
             .store(in: &cancellables)
+    }
+
+    func switchModel(for agent: AgentInstance, to rawModel: String) {
+        if chatController.switchModel(for: agent.id, to: rawModel) {
+            return
+        }
+
+        let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized: String? = trimmed.isEmpty ? nil : trimmed
+        if let normalized {
+            AgentModelCatalog.recordCustomModel(normalized, for: agent.providerId)
+        }
+        AgentModelOverrideStore.shared.setModel(normalized, for: agent.id)
+
+        guard !agent.isDemo else { return }
+
+        let pid = agent.pid
+        let providerId = agent.providerId
+        let cmd = AgentModelCatalog.interactiveSwitchCommand(for: providerId, model: normalized)
+        Task.detached(priority: .userInitiated) { [weak monitor] in
+            let channel = TerminalInputInjector.detectChannel(for: pid)
+            if channel.isLiveOriginalProcess {
+                _ = TerminalInputInjector.sendText(cmd, via: channel)
+                await MainActor.run {
+                    monitor?.scanOnce()
+                }
+            }
+        }
+    }
+
+    func promptCustomModel(for agent: AgentInstance) {
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "切換 \(agent.cliDisplayName) 模型"
+        alert.informativeText = "輸入要切換的 Model 名稱或別名（例如 opus、sonnet、gpt-5.4、pro）："
+        alert.addButton(withTitle: "切換")
+        alert.addButton(withTitle: "取消")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 250, height: 24))
+        input.placeholderString = "例如 opus / gpt-5.4"
+        input.stringValue = AgentModelOverrideStore.shared.model(for: agent.id) ?? ""
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            let chosen = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !chosen.isEmpty {
+                switchModel(for: agent, to: chosen)
+            }
+        }
     }
 
     func toggleNewAgentPanel(anchorRect: NSRect? = nil) {

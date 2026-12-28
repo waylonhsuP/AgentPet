@@ -13,6 +13,8 @@ struct AgentDockView: View {
     let onOpenInIDE: (AgentInstance) -> Void
     let onOpenInSpecificIDE: (AgentInstance, IDEAppInfo) -> Void
     let onPickCustomIDE: (AgentInstance) -> Void
+    let onSwitchModel: (AgentInstance, String) -> Void
+    let onPromptCustomModel: (AgentInstance) -> Void
     let onMarkAsRead: (AgentInstance) -> Void
     let onRerollAgent: (AgentInstance) -> Void
     let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
@@ -92,6 +94,8 @@ struct AgentDockView: View {
             onOpenInIDE: onOpenInIDE,
             onOpenInSpecificIDE: onOpenInSpecificIDE,
             onPickCustomIDE: onPickCustomIDE,
+            onSwitchModel: onSwitchModel,
+            onPromptCustomModel: onPromptCustomModel,
             onMarkAsRead: onMarkAsRead,
             onRerollAvatar: onRerollAgent,
             onSelectAvatar: onSelectAvatar,

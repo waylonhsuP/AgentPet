@@ -18,11 +18,19 @@ public struct AgentLaunchRequest: Equatable, Sendable {
     public let providerId: String
     public let directoryPath: String
     public let mode: AgentLaunchMode
+    public let model: String?
 
-    public init(providerId: String, directoryPath: String, mode: AgentLaunchMode = .backgroundTmux) {
+    public init(
+        providerId: String,
+        directoryPath: String,
+        mode: AgentLaunchMode = .backgroundTmux,
+        model: String? = nil
+    ) {
         self.providerId = providerId
         self.directoryPath = directoryPath
         self.mode = mode
+        let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.model = (trimmed?.isEmpty == false) ? trimmed : nil
     }
 }
 
@@ -39,10 +47,10 @@ public struct AgentLaunchResult: Equatable, Sendable {
     }
 }
 
-/// Launches new `claude` or `agy` agent sessions directly in a chosen folder without requiring
+/// Launches new `claude`, `codex`, or `agy` agent sessions directly in a chosen folder without requiring
 /// the user to open a terminal or type commands.
 public enum AgentLauncher {
-    /// Checks whether a CLI command (e.g. `claude`, `agy`, `tmux`) is available on this Mac.
+    /// Checks whether a CLI command (e.g. `claude`, `codex`, `agy`, `tmux`) is available on this Mac.
     public static func isCommandAvailable(_ command: String) -> Bool {
         AgentResumeCommandBuilder.resolveExecutableURL(named: command) != nil
     }
@@ -65,11 +73,16 @@ public enum AgentLauncher {
             )
         }
 
+        let cliArgs = AgentModelCatalog.launchArguments(for: commandName, model: request.model)
+        if let model = request.model {
+            AgentModelCatalog.recordCustomModel(model, for: commandName)
+        }
+
         switch request.mode {
         case .backgroundTmux:
-            return launchInDetachedTmux(cliURL: cliURL, directoryPath: request.directoryPath)
+            return launchInDetachedTmux(cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
         case .terminalWindow:
-            return launchInTerminalWindow(cliURL: cliURL, directoryPath: request.directoryPath)
+            return launchInTerminalWindow(cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
         }
     }
 
@@ -78,19 +91,30 @@ public enum AgentLauncher {
         sessionName: String,
         directoryPath: String,
         cliPath: String,
+        cliArguments: [String] = [],
         pathEnv: String
     ) -> [String] {
-        [
+        var args: [String] = [
             "new-session", "-d",
             "-s", sessionName,
             "-c", directoryPath,
-            "-e", "PATH=\(pathEnv)",
-            cliPath,
+            "-e", "PATH=\(pathEnv)"
+        ]
+        if cliArguments.isEmpty {
+            args.append(cliPath)
+        } else {
+            // `--` prevents tmux from interpreting CLI flags like `-m` or `--model` as tmux options.
+            args.append("--")
+            args.append(cliPath)
+            args.append(contentsOf: cliArguments)
+        }
+        args.append(contentsOf: [
             ";",
             "set-option", "-t", sessionName, "status", "off",
             ";",
             "set-option", "-t", sessionName, "mouse", "on"
-        ]
+        ])
+        return args
     }
 
     /// Escapes a path safely for single-quoted POSIX shell usage.
@@ -100,7 +124,11 @@ public enum AgentLauncher {
 
     // MARK: - Launch Implementations
 
-    private static func launchInDetachedTmux(cliURL: URL, directoryPath: String) -> AgentLaunchResult {
+    private static func launchInDetachedTmux(
+        cliURL: URL,
+        cliArguments: [String],
+        directoryPath: String
+    ) -> AgentLaunchResult {
         guard let tmuxURL = AgentResumeCommandBuilder.resolveExecutableURL(named: "tmux") else {
             return AgentLaunchResult(
                 success: false,
@@ -114,6 +142,7 @@ public enum AgentLauncher {
             sessionName: sessionName,
             directoryPath: directoryPath,
             cliPath: cliURL.path,
+            cliArguments: cliArguments,
             pathEnv: fullPath
         )
 
@@ -145,8 +174,13 @@ public enum AgentLauncher {
         }
     }
 
-    private static func launchInTerminalWindow(cliURL: URL, directoryPath: String) -> AgentLaunchResult {
-        let shellCmd = "cd \(shellSingleQuoted(directoryPath)) && \(shellSingleQuoted(cliURL.path))"
+    private static func launchInTerminalWindow(
+        cliURL: URL,
+        cliArguments: [String],
+        directoryPath: String
+    ) -> AgentLaunchResult {
+        let fullCommand = ([cliURL.path] + cliArguments).map(shellSingleQuoted).joined(separator: " ")
+        let shellCmd = "cd \(shellSingleQuoted(directoryPath)) && \(fullCommand)"
         let script = """
         on run argv
             set cmdText to item 1 of argv
