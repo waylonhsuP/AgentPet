@@ -133,6 +133,20 @@ struct AgentBuddyCard: View {
         menu.addItem(ActionMenuItem(title: "隨機換一張 Minecraft 臉") {
             onRerollAvatar(agent)
         })
+        menu.addItem(.separator())
+
+        let closeItem = ActionMenuItem(title: "關閉此進程 (PID \(agent.pid))") {
+            onTerminateAgent(agent, false)
+        }
+        closeItem.isEnabled = !agent.isDemo
+        menu.addItem(closeItem)
+
+        let forceKillItem = ActionMenuItem(title: "強制結束進程 (SIGKILL)") {
+            onTerminateAgent(agent, true)
+        }
+        forceKillItem.isEnabled = !agent.isDemo
+        menu.addItem(forceKillItem)
+
         NSMenu.popUpContextMenu(menu, with: event, for: view)
     }
 }

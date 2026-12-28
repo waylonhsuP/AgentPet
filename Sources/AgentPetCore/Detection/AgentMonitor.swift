@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Darwin
 
 /// Coordinates periodic 2-second polling of live AI CLI agents and merges real-time Hook overrides.
 @MainActor
