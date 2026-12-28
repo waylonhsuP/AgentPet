@@ -818,25 +818,82 @@ final class AgentPetCoreTests: XCTestCase {
     }
 
     func testSmartApprovalKeystrokesForFolderTrust() {
-        // 1. Claude Code v2.1.330+ defaults cursor to `No, exit` -> must send Down + C-m!
-        let newClaudeTrust = """
+        // 1. Claude Code v2.1.330+ unnumbered trust dialog defaulting to `❯ No, exit` -> must send Down + C-m!
+        let unnumberedClaudeTrust = """
+        Accessing workspace:
+        /Users/demo/new-repo
+        Quick safety check: Is this a project you created or one you
+        trust? (Like your own code, a well-known open source
+        project, or work from your team). If not, take a moment to
+        review what's in this folder first.
+        Claude Code'll be able to read, edit, and execute files here.
+        Learn more
+        ❯ No, exit
+          Yes, I trust this folder
+        enter to confirm · esc to cancel
+        """
+        XCTAssertTrue(TerminalInputInjector.parsePaneActivity(paneTail: unnumberedClaudeTrust).isWaitingApproval)
+        let unnumberedAnalysis = TerminalInputInjector.analyzeApprovalMenu(paneTail: unnumberedClaudeTrust)
+        XCTAssertTrue(unnumberedAnalysis.hasMenu)
+        XCTAssertTrue(unnumberedAnalysis.selectedIsNegative)
+        XCTAssertFalse(unnumberedAnalysis.selectedIsPositive)
+        XCTAssertEqual(unnumberedAnalysis.moveKeys, ["Down"])
+        XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: unnumberedClaudeTrust), ["Down", "C-m"])
+
+        // 2. Box-bordered Claude Code trust dialog (`│ ... │`) -> borders stripped, still detects Down + C-m!
+        let boxedClaudeTrust = """
+        ╭──────────────────────────────────────────────────────────────╮
+        │ Accessing workspace: /Users/demo/brand-new-folder            │
+        │ Quick safety check: Is this a project you created or one you │
+        │ trust?                                                       │
+        │                                                              │
+        │ ❯ No, exit                                                   │
+        │   Yes, I trust this folder                                   │
+        │                                                              │
+        │ enter to confirm · esc to cancel                             │
+        ╰──────────────────────────────────────────────────────────────╯
+        """
+        XCTAssertTrue(TerminalInputInjector.parsePaneActivity(paneTail: boxedClaudeTrust).isWaitingApproval)
+        XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: boxedClaudeTrust), ["Down", "C-m"])
+
+        // 3. Numbered Claude Code trust dialog defaulting to `❯ 1. No, exit` -> Down + C-m!
+        let numberedClaudeTrust = """
         Accessing workspace: /Users/demo/new-repo
         Quick safety check: Is this a project you created or one you trust?
         ❯ 1. No, exit
           2. Yes, I trust this folder
         """
-        XCTAssertTrue(TerminalInputInjector.parsePaneActivity(paneTail: newClaudeTrust).isWaitingApproval)
-        XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: newClaudeTrust), ["Down", "C-m"])
+        XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: numberedClaudeTrust), ["Down", "C-m"])
 
-        // 2. Cursor sitting on option 2 (`No, exit`) below option 1 (`Yes, I trust this folder`) -> Up + C-m!
+        // 4. Cursor already moved onto `❯ Yes, I trust this folder` -> C-m only!
+        let afterDownMoved = """
+          No, exit
+        ❯ Yes, I trust this folder
+        enter to confirm · esc to cancel
+        """
+        let movedAnalysis = TerminalInputInjector.analyzeApprovalMenu(paneTail: afterDownMoved)
+        XCTAssertTrue(movedAnalysis.selectedIsPositive)
+        XCTAssertFalse(movedAnalysis.selectedIsNegative)
+        XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: afterDownMoved), ["C-m"])
+
+        // 5. Cursor sitting on option 2 (`No, exit`) below option 1 (`Yes, I trust this folder`) -> Up + C-m!
         let reversedTrust = """
         Do you trust the files in this folder?
-          1. Yes, I trust this folder
-        ❯ 2. No, exit
+          Yes, I trust this folder
+        ❯ No, exit
         """
         XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: reversedTrust), ["Up", "C-m"])
 
-        // 3. Legacy Claude Code / tool permission where `Yes` is already focused -> C-m only!
+        // 6. Codex CLI trust dialog (`› 1. Trust and continue / 2. Quit`) -> C-m only!
+        let codexTrust = """
+        Do you trust the contents of this directory?
+        › 1. Trust and continue
+          2. Quit
+        """
+        XCTAssertTrue(TerminalInputInjector.parsePaneActivity(paneTail: codexTrust).isWaitingApproval)
+        XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: codexTrust), ["C-m"])
+
+        // 7. Legacy Claude Code / tool permission where `Yes` is already focused -> C-m only!
         let yesAlreadySelected = """
         Do you want to proceed?
         ❯ 1. Yes, allow once
@@ -844,5 +901,12 @@ final class AgentPetCoreTests: XCTestCase {
           3. No, exit
         """
         XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: yesAlreadySelected), ["C-m"])
+
+        // 8. Safety fallback: even if only `❯ No, exit` is parsed, NEVER return bare `["C-m"]`!
+        let negativeOnly = """
+        Quick safety check
+        ❯ No, exit
+        """
+        XCTAssertEqual(TerminalInputInjector.planApprovalKeystrokes(paneTail: negativeOnly), ["Down", "C-m"])
     }
 }
