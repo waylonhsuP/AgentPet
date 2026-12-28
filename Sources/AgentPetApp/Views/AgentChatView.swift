@@ -36,6 +36,10 @@ struct AgentChatView: View {
             headerBar
             Divider().background(Color.white.opacity(0.08))
             modelSwitcherBar
+            if store.needsLoginSetup && store.deliveryChannel.isLiveOriginalProcess {
+                Divider().background(Color.white.opacity(0.10))
+                loginSetupBanner
+            }
             if showLiveTerminalPeek && store.deliveryChannel.isLiveOriginalProcess {
                 Divider().background(Color.white.opacity(0.10))
                 liveTerminalPeekPanel
@@ -53,9 +57,15 @@ struct AgentChatView: View {
             ChatResizeGrip(onResizeFinished: onResizeFinished, onResetSize: onResetSize).padding(3)
         }
         .onAppear {
+            if store.needsLoginSetup { showLiveTerminalPeek = true }
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 80_000_000)
                 isInputFocused = true
+            }
+        }
+        .onChange(of: store.needsLoginSetup) { needsLogin in
+            if needsLogin {
+                withAnimation(.easeOut(duration: 0.16)) { showLiveTerminalPeek = true }
             }
         }
     }
