@@ -103,10 +103,13 @@ impl ControlTokenStore {
             // Restrict ACL to the current user only (best-effort; %USERPROFILE% is already user-scoped).
             if let Ok(user) = std::env::var("USERNAME") {
                 if !user.trim().is_empty() {
+                    use std::os::windows::process::CommandExt;
+                    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
                     let grant = format!("{}:(R,W)", user.trim());
                     let _ = std::process::Command::new("icacls")
                         .arg(path)
                         .args(["/inheritance:r", "/grant:r", &grant])
+                        .creation_flags(CREATE_NO_WINDOW)
                         .output();
                 }
             }

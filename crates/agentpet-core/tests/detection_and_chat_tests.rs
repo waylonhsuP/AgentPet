@@ -146,6 +146,68 @@ fn cwd_resolver_and_subcommand_position_provider_exclusions() {
 }
 
 #[test]
+fn windows_backslash_path_provider_matching() {
+    let win_claude_node = ProcessEntry {
+        pid: 10,
+        comm: "node.exe".into(),
+        args: r"C:\Program Files\nodejs\node.exe C:\Users\dev\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js".into(),
+        started_at: None,
+    };
+    let win_claude_bin_dir = ProcessEntry {
+        pid: 11,
+        comm: "node.exe".into(),
+        args: r"node.exe C:\Users\dev\AppData\Roaming\npm\claude".into(),
+        started_at: None,
+    };
+    let win_claude_managed = ProcessEntry {
+        pid: 12,
+        comm: "node.exe".into(),
+        args: r"node.exe C:\Users\dev\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js -p --output-format stream-json".into(),
+        started_at: None,
+    };
+    assert!(ClaudeAgentProvider::matches(&win_claude_node));
+    assert!(ClaudeAgentProvider::matches(&win_claude_bin_dir));
+    assert!(!ClaudeAgentProvider::matches(&win_claude_managed));
+
+    let win_codex_node = ProcessEntry {
+        pid: 13,
+        comm: "node.exe".into(),
+        args: r"node.exe C:\Users\dev\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js".into(),
+        started_at: None,
+    };
+    let win_codex_bin = ProcessEntry {
+        pid: 14,
+        comm: "node.exe".into(),
+        args: r"node.exe C:\Users\dev\AppData\Roaming\npm\codex".into(),
+        started_at: None,
+    };
+    let win_codex_app_server = ProcessEntry {
+        pid: 15,
+        comm: "codex.exe".into(),
+        args: r"C:\Users\dev\AppData\Roaming\npm\codex.exe app-server".into(),
+        started_at: None,
+    };
+    assert!(CodexAgentProvider::matches(&win_codex_node));
+    assert!(CodexAgentProvider::matches(&win_codex_bin));
+    assert!(!CodexAgentProvider::matches(&win_codex_app_server));
+
+    let win_agy_node = ProcessEntry {
+        pid: 16,
+        comm: "node.exe".into(),
+        args: r"node.exe C:\Users\dev\AppData\Roaming\npm\agy\cli.js".into(),
+        started_at: None,
+    };
+    let win_agy_acp = ProcessEntry {
+        pid: 17,
+        comm: "agy.exe".into(),
+        args: r"C:\Users\dev\AppData\Roaming\npm\agy.exe acp".into(),
+        started_at: None,
+    };
+    assert!(AgyAgentProvider::matches(&win_agy_node));
+    assert!(!AgyAgentProvider::matches(&win_agy_acp));
+}
+
+#[test]
 fn claude_same_repo_session_isolation_by_session_id() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = "/Users/demo/Workspace/AgentPet";

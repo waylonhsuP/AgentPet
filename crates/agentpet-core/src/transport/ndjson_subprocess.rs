@@ -386,12 +386,18 @@ impl Drop for NdjsonSubprocess {
         }
         #[cfg(unix)]
         {
-            if let Some(pid) = self.state.lock().unwrap().pid {
-                if pid > 1 {
-                    // SAFETY: Signal process group created with setsid() on drop if still alive.
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
+            let active_pid = {
+                let s = self.state.lock().unwrap();
+                if !s.stopped {
+                    s.pid.filter(|&p| p > 1)
+                } else {
+                    None
+                }
+            };
+            if let Some(pid) = active_pid {
+                // SAFETY: Signal process group created with setsid() on drop only while still running.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
                 }
             }
         }
