@@ -1,8 +1,8 @@
-# AgentPet-Orchestrator
+# AgentPet
 
-以 [AgentPet](https://github.com/waylonhsuP/AgentPet) 為基礎打造的 **macOS 多 Agent 協作控制面（Control Plane）與桌面監控工具**（Swift + SwiftUI + Swift Package Manager）。
+**macOS 桌面 AI Agent 監控小夥伴與多 Agent 協作控制面（Control Plane）**（Swift + SwiftUI + Swift Package Manager）。
 
-除了原本的桌面像素小夥伴與即時對話視窗外，本專案內建 **本機控制 API（`AgentControlService`）** 與 **零依賴純 Swift MCP Server（`AgentPetMCP`）**，讓任一「主管 Agent（Manager）」可以動態啟動、派工、監控與回收多隻背景 Worker Agent（支援 `claude` / `codex` / `agy` 混編），並在遇到權限確認或提問時交由使用者從桌面小人 UI 親自審核。
+除了無邊框置頂的桌面像素小夥伴與即時迷你對話視窗外，內建 **本機控制 API（`AgentControlService`）** 與 **零依賴純 Swift MCP Server（`AgentPetMCP`）**，讓任一「主管 Agent（Manager）」可以動態啟動、派工、監控與回收多隻背景 Worker Agent（支援 `claude` / `codex` / `agy` 混編），並在遇到權限確認或提問時交由使用者從桌面小人 UI 親自審核。
 
 ---
 
@@ -20,7 +20,7 @@ Manager Agent (Claude Code / Codex CLI / agy)
   AgentPet (LocalHookServer + AgentControlService)
     ├── 內建背景 PTY (ManagedPTYManager) ──▶ Worker 1..6 (claude / codex / agy)
     ├── 唯讀狀態監控 (AgentMonitor + 本機 JSONL transcript)
-    └── 桌面浮動小人 UI ──▶ Human-in-the-Loop 權限確認 / 即時對話 / 跳轉 IDE
+    └── 桌面浮動小人 UI ──▶ Human-in-the-Loop 權限確認 / 即時對話 / 原生歷史接續 / 跳轉 IDE
 ```
 
 ---
@@ -34,10 +34,11 @@ Manager Agent (Claude Code / Codex CLI / agy)
 - **Human-in-the-Loop 安全原則**：Worker 遇到資料夾信任（`folderTrust`）、指令權限確認、互動提問或首次登入畫面時，主管 Agent 不得自動核准；`spawn_agent` / `wait_for_agents` 會立即回報 `waiting_approval`，`send_to_agent` 亦會回傳 `409 Conflict` 阻止繞過，統一由使用者從桌面小人 UI 親自確認。
 - **本機權杖保護**：AgentPet 啟動時自動產生隨機 32-byte hex Bearer Token 並以 `0600` 權限寫入 `~/.config/agentpet/control.token`，結束時自動清理。
 
-### 桌面小夥伴與即時互動（承襲 AgentPet）
+### 桌面小夥伴與即時互動
 - **無邊框置頂浮動視窗**：`nonactivatingPanel` 不搶焦點、跨所有 macOS Desktop Space 與全螢幕顯示；支援九宮格 3 欄 / 網格 4 欄 / 單排橫列排列與拖曳記憶位置。
 - **50 種 Minecraft 隨機臉孔 ＋ 15 位動漫角色**：含五條悟、魯夫、炭治郎、禰豆子、鳴人、初音未來、芙莉蓮、安妮亞、孫悟空、皮卡丘、喬巴、波奇塔、吉伊卡哇、小八貓、烏薩奇，並支援自訂 Sprite / GIF。
 - **免 `tmux` 內建 PTY ＋ 多通道浮動迷你對話框**：依序自動偵測 **內建 `ManagedPTY`** → **`tmux`** → **iTerm2** → **Apple Terminal** → **`--resume` 續聊**；支援即時對話紀錄、PTY 即時畫面預覽、互動選單／快捷確認鍵、隨時切換 Model（含自訂 Model ID）、未讀提醒與通用 IDE 開啟。
+- **原生歷史對話接續（Session Resume）**：支援由迷你對話視窗頂部「歷史」面板、輸入 `/resume`（或 `/resume <id>`）、以及「+ 新增 Agent」面板直接搜尋與接續本機 `claude` / `codex` / `agy` 歷史對話，安全重啟背景會話而不誤觸終端全螢幕 TUI。
 - **唯讀本機 Log 狀態推斷**：每 2 秒掃描運作中的 `claude` / `codex` / `agy`（不修改任何 CLI 設定），自動判斷 `working` / `waiting` / `idle`。
 
 ---
@@ -47,8 +48,8 @@ Manager Agent (Claude Code / Codex CLI / agy)
 需求：macOS 13 (Ventura) 以上 ＋ Xcode Command Line Tools（`xcode-select --install`）。
 
 ```bash
-git clone https://github.com/waylonhsuP/AgentPet-Orchestrator.git
-cd AgentPet-Orchestrator
+git clone https://github.com/waylonhsuP/AgentPet.git
+cd AgentPet
 
 # 編譯 AgentPet 與 AgentPetMCP（Debug）
 swift build
@@ -79,13 +80,13 @@ swift test
 
 - **Claude Code**：
   ```bash
-  claude mcp add agentpet -- /path/to/AgentPet-Orchestrator/.build/release/AgentPetMCP
+  claude mcp add agentpet -- /path/to/AgentPet/.build/release/AgentPetMCP
   ```
 
 - **Codex CLI**（`~/.codex/config.toml`）：
   ```toml
   [mcp_servers.agentpet]
-  command = "/path/to/AgentPet-Orchestrator/.build/release/AgentPetMCP"
+  command = "/path/to/AgentPet/.build/release/AgentPetMCP"
   ```
 
 - **選用環境變數**：
