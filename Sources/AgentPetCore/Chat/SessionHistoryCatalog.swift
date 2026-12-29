@@ -70,12 +70,18 @@ public enum SessionHistoryCatalog {
         public static let `default` = Roots()
     }
 
-    /// Collects the set of CLI session IDs currently bound to running managed PTY sessions (optionally excluding `excludingPid`).
+    /// Collects the set of CLI session IDs currently bound to running managed PTY or structured worker sessions (optionally excluding `excludingPid`).
     public static func activeManagedSessionIds(excludingPid: Int32? = nil) -> Set<String> {
         var ids = Set<String>()
         for session in ManagedPTYManager.shared.activeSessions() {
             if let excludingPid, session.pid == excludingPid { continue }
             if let sid = session.cliSessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                ids.insert(sid)
+            }
+        }
+        for snap in StructuredWorkerRegistry.shared.activeSnapshots() {
+            if let excludingPid, snap.pid == excludingPid { continue }
+            if let sid = snap.cliSessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
                 ids.insert(sid)
             }
         }

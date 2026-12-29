@@ -396,6 +396,10 @@ public enum TerminalInputInjector {
             || (bottomLower.contains("no, exit") && bottomLower.contains("enter to confirm"))
         let hasPermissionPhrase = permissionPhrases.contains(where: { bottomLower.contains($0) })
 
+        let permanentStatusBarMarkers = [
+            "shift+tab", "accept edits on", "bypass permissions on",
+            "plan mode on", "auto-accept", "for shortcuts"
+        ]
         let modalOverlayFooterKeywords = [
             "esc to close", "esc to exit", "press esc", "tab to cycle", "tab to switch", "←/→ to switch"
         ]
@@ -417,6 +421,9 @@ public enum TerminalInputInjector {
         for pair in nonEmptyPairs.suffix(6).reversed() {
             if dividerIndices.contains(pair.offset) { continue }
             let lower = pair.element.lowercased()
+            // Never treat Claude Code's permanent idle status bar (e.g. `⏵⏵ accept edits on (shift+tab to cycle)`)
+            // as a modal overlay footer.
+            if permanentStatusBarMarkers.contains(where: { lower.contains($0) }) { continue }
             if footerKeywords.contains(where: { lower.contains($0) }) {
                 footerIdx = pair.offset
                 footerHint = pair.element
@@ -424,13 +431,38 @@ public enum TerminalInputInjector {
             }
         }
 
-        let nonFrameTail = nonEmptyPairs.filter { !dividerIndices.contains($0.offset) }.suffix(4).map(\.element)
-        let hasBareIdleComposer = nonFrameTail.contains { $0 == "❯" || $0 == "›" || $0 == ">" }
-        let hasShortcutBar = nonFrameTail.contains { $0.lowercased().contains("for shortcuts") }
+        let nonFrameTailPairs = Array(nonEmptyPairs.filter { !dividerIndices.contains($0.offset) }.suffix(4))
+        let nonFrameTail = nonFrameTailPairs.map(\.element)
+        let hasIdleStatusBar = nonFrameTail.contains { line in
+            let lower = line.lowercased()
+            return permanentStatusBarMarkers.contains(where: { lower.contains($0) })
+        }
+        let hasIdleComposer = nonFrameTailPairs.contains { pair in
+            let line = pair.element
+            if line == "❯" || line == "›" || line == ">" { return true }
+            guard line.hasPrefix("❯ ") || line.hasPrefix("› ") else { return false }
+            let afterPrompt = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            guard !afterPrompt.isEmpty else { return true }
+            // Do not confuse an active menu cursor row (`❯ 1. Yes`, `❯ [x] ...`, `❯ No, exit`) with an idle composer.
+            if parseNumberPrefix(afterPrompt) != nil || parseCheckboxPrefix(afterPrompt) != nil { return false }
+            let lowerAfter = afterPrompt.lowercased()
+            let approvalStarters = [
+                "yes", "no", "trust", "exit", "quit", "allow", "deny", "proceed", "cancel",
+                "submit", "next", "back", "skip", "other", "type something", "chat about this",
+                "confirm", "decline", "reject", "approve", "continue", "keep", "discard"
+            ]
+            if approvalStarters.contains(where: { kw in
+                lowerAfter == kw || lowerAfter.hasPrefix(kw + " ") || lowerAfter.hasPrefix(kw + ",") || lowerAfter.hasPrefix(kw + ".")
+            }) {
+                return false
+            }
+            let borderedByDivider = dividerIndices.contains(pair.offset - 1) || dividerIndices.contains(pair.offset + 1)
+            return borderedByDivider || hasIdleStatusBar
+        }
 
-        // If the bottom of the screen is actively working (`esc to interrupt`) or back at the idle composer
-        // without a live modal footer, any older prompt scrolled up higher is already completed.
-        if (hasInterruptHint || hasBareIdleComposer || hasShortcutBar) && footerHint == nil {
+        // If the bottom of the screen is actively working (`esc to interrupt`) or back at the idle composer / status bar
+        // without a genuine live modal footer, any older prompt or numbered assistant reply above is NOT an active menu.
+        if (hasInterruptHint || hasIdleComposer || hasIdleStatusBar) && footerHint == nil {
             return nil
         }
 
@@ -451,11 +483,12 @@ public enum TerminalInputInjector {
             let hasSequentialNumbers = parsedOptions.options.first?.number == 1
                 && parsedOptions.options.allSatisfy { $0.number != nil }
             let hasCheckboxes = parsedOptions.options.contains { $0.isChecked != nil }
-            let hasShortcutHint = veryBottomLower.contains("for shortcuts")
 
-            if hasTrustPhrase || hasPermissionPhrase || footerHint != nil {
+            if hasTrustPhrase || hasPermissionPhrase {
                 hasStructuredMenu = true
-            } else if hasCursor && (hasSequentialNumbers || hasCheckboxes) && !hasShortcutHint && !hasInterruptHint {
+            } else if footerHint != nil && (hasCursor || hasCheckboxes) {
+                hasStructuredMenu = true
+            } else if hasCursor && (hasSequentialNumbers || hasCheckboxes) && !hasIdleStatusBar && !hasInterruptHint {
                 hasStructuredMenu = true
             } else {
                 hasStructuredMenu = false
@@ -468,7 +501,7 @@ public enum TerminalInputInjector {
             let lower = hint.lowercased()
             return modalOverlayFooterKeywords.contains { lower.contains($0) }
         } ?? false
-        let hasModalOverlay = hasModalOverlayFooter && !hasInterruptHint && !hasBareIdleComposer && !hasShortcutBar
+        let hasModalOverlay = hasModalOverlayFooter && !hasInterruptHint && !hasIdleComposer && !hasIdleStatusBar
 
         guard hasStructuredMenu || hasTrustPhrase || hasPermissionPhrase || hasModalOverlay else { return nil }
 

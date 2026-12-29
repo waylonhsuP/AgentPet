@@ -107,7 +107,17 @@ public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var isLoadingSessions: Bool = false
     @Published public private(set) var isSwitchingSession: Bool = false
     @Published public var showSessionPicker: Bool = false
+    @Published public private(set) var isStructuredWorker: Bool = false
+    @Published public private(set) var isOrchestratorWorker: Bool = false
+    @Published public private(set) var permissionMode: AgentPermissionMode = .ask
+    @Published public private(set) var isUpdatingPermissionMode: Bool = false
+    @Published public private(set) var pendingApproval: ApprovalRequest? = nil
+    @Published public private(set) var pendingApprovalCount: Int = 0
+    @Published public private(set) var isSubmittingApproval: Bool = false
 
+    public var canChangePermissionMode: Bool {
+        isStructuredWorker && !isOrchestratorWorker && !agent.isDemo
+    }
     public var effectiveModel: String? { selectedModelOverride ?? detectedModel }
     public var effectiveModelDisplay: String { AgentModelCatalog.shortDisplayName(for: effectiveModel) ?? "預設" }
     public var activeInteractivePrompt: InteractivePromptSnapshot? { livePaneActivity.interactivePrompt }
@@ -115,6 +125,7 @@ public final class AgentChatSessionStore: ObservableObject {
     public var needsLoginSetup: Bool { livePaneActivity.needsLogin }
 
     public var isBackgroundManaged: Bool {
+        if isStructuredWorker { return true }
         switch deliveryChannel {
         case .managedPTY: return true
         case .tmux(_, let name): return name.hasPrefix("ap-gui-")
@@ -125,11 +136,15 @@ public final class AgentChatSessionStore: ObservableObject {
     public var isBackgroundManagedTmux: Bool { isBackgroundManaged }
 
     public var isWaitingApproval: Bool {
-        livePaneActivity.isWaitingApproval
+        pendingApproval != nil
+            || livePaneActivity.isWaitingApproval
             || (agent.state == .waiting && (agent.statusDetail.contains("等待確認") || agent.statusDetail.contains("等待使用者回答")))
     }
 
     public var replyingStatusText: String {
+        if isStructuredWorker {
+            return streamingReply.isEmpty ? (agent.statusDetail.isEmpty ? "結構化 Worker 執行中..." : agent.statusDetail) : "串流接收回覆中..."
+        }
         if isSending { return streamingReply.isEmpty ? "透過 --resume 思考回覆中..." : "串流接收回覆中..." }
         if let detail = livePaneActivity.detailText, livePaneActivity.isBusy { return detail }
         if agent.state == .working && !agent.statusDetail.isEmpty { return agent.statusDetail }
@@ -137,6 +152,7 @@ public final class AgentChatSessionStore: ObservableObject {
     }
 
     public var waitingApprovalText: String {
+        if let pendingApproval { return "\(pendingApproval.title)：\(pendingApproval.detail)" }
         if let detail = livePaneActivity.detailText, livePaneActivity.isWaitingApproval { return detail }
         return agent.statusDetail.isEmpty ? "等待確認指令（可點下方「✓ 同意」或跳轉終端）" : agent.statusDetail
     }
@@ -145,6 +161,13 @@ public final class AgentChatSessionStore: ObservableObject {
     public var onResumeBusyChanged: ((Int32, Bool) -> Void)?
     /// Parameters: (cwd, providerId, model, expectedNewPid)
     public var onBackgroundRelaunched: ((String, String, String?, Int32?) -> Void)?
+
+    private final class ObserverTokenBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var token: UUID?
+        func set(_ t: UUID?) { lock.lock(); token = t; lock.unlock() }
+        func take() -> UUID? { lock.lock(); defer { lock.unlock() }; let t = token; token = nil; return t }
+    }
 
     private var refreshTimer: Timer?
     private var fastRefreshUntil: Date = .distantPast
@@ -156,6 +179,8 @@ public final class AgentChatSessionStore: ObservableObject {
     private var demoMessages: [ChatMessage] = []
     private var baselineUserIdsByPendingId: [String: Set<String>] = [:]
     private var pinnedResumeSessionId: String?
+    private let structuredObserverBox = ObserverTokenBox()
+    private let streamingObserverBox = ObserverTokenBox()
 
     public init(agent: AgentInstance) {
         self.agent = agent
@@ -168,6 +193,23 @@ public final class AgentChatSessionStore: ObservableObject {
             self.detectedModel = demo.currentModel
             self.deliveryChannel = .managedPTY(pid: agent.pid, sessionId: "demo")
             self.hasLoadedInitialHistory = true
+        } else if StructuredWorkerRegistry.shared.isStructuredWorker(pid: agent.pid) {
+            self.isStructuredWorker = true
+            let watchedPid = agent.pid
+            let token = StructuredWorkerRegistry.shared.addChangeObserver { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.syncFromStructuredWorker()
+                }
+            }
+            self.structuredObserverBox.set(token)
+            let streamToken = StructuredWorkerRegistry.shared.addStreamingObserver { [weak self] pid in
+                guard pid == watchedPid else { return }
+                Task { @MainActor [weak self] in
+                    self?.syncStreamingDeltaFromStructuredWorker()
+                }
+            }
+            self.streamingObserverBox.set(streamToken)
+            syncFromStructuredWorker()
         } else {
             detectDeliveryChannel()
             refreshHistory()
@@ -176,13 +218,149 @@ public final class AgentChatSessionStore: ObservableObject {
         startAutoRefresh()
     }
 
+    deinit {
+        if let token = structuredObserverBox.take() {
+            StructuredWorkerRegistry.shared.removeChangeObserver(token)
+        }
+        if let token = streamingObserverBox.take() {
+            StructuredWorkerRegistry.shared.removeStreamingObserver(token)
+        }
+    }
+
     public func updateAgent(_ updated: AgentInstance) {
-        if self.agent != updated { self.agent = updated; syncReplyingState() }
+        if self.agent != updated {
+            self.agent = updated
+            if isStructuredWorker {
+                syncFromStructuredWorker()
+            } else {
+                syncReplyingState()
+            }
+        }
     }
 
     public func stop() {
         refreshTimer?.invalidate(); refreshTimer = nil
+        if let token = structuredObserverBox.take() {
+            StructuredWorkerRegistry.shared.removeChangeObserver(token)
+        }
+        if let token = streamingObserverBox.take() {
+            StructuredWorkerRegistry.shared.removeStreamingObserver(token)
+        }
         cancelSending()
+    }
+
+    private func syncStreamingDeltaFromStructuredWorker() {
+        guard isStructuredWorker else { return }
+        let latestText = StructuredWorkerRegistry.shared.streamingText(for: agent.pid)
+        if self.streamingReply != latestText {
+            self.streamingReply = latestText
+        }
+        if !latestText.isEmpty && pendingApproval == nil && !isAgentReplying {
+            isAgentReplying = true
+            replyStartedAt = Date()
+        }
+    }
+
+    private func syncFromStructuredWorker() {
+        guard isStructuredWorker else { return }
+        guard let snap = StructuredWorkerRegistry.shared.snapshot(for: agent.pid) else {
+            pendingApproval = nil
+            pendingApprovalCount = 0
+            streamingReply = ""
+            isAgentReplying = false
+            return
+        }
+        if let sid = snap.cliSessionId ?? Optional(snap.sessionId), self.sessionId != sid {
+            self.sessionId = sid
+        }
+        if let model = snap.model, !model.isEmpty, self.detectedModel != model {
+            self.detectedModel = model
+        }
+        let ownedByOrchestrator = (snap.ownerPid != nil)
+        if self.isOrchestratorWorker != ownedByOrchestrator {
+            self.isOrchestratorWorker = ownedByOrchestrator
+        }
+        if self.permissionMode != snap.permissionMode {
+            self.permissionMode = snap.permissionMode
+        }
+        if self.messages != snap.messages {
+            self.messages = snap.messages
+        }
+        if self.streamingReply != snap.streamingText {
+            self.streamingReply = snap.streamingText
+        }
+        if self.pendingApproval != snap.pendingApproval {
+            self.pendingApproval = snap.pendingApproval
+        }
+        if self.pendingApprovalCount != snap.pendingApprovalCount {
+            self.pendingApprovalCount = snap.pendingApprovalCount
+        }
+        if !self.hasLoadedInitialHistory {
+            self.hasLoadedInitialHistory = true
+        }
+        let busy = !snap.exited && !snap.isWaitingApproval && (snap.state == .working || !snap.streamingText.isEmpty)
+        if busy != isAgentReplying {
+            isAgentReplying = busy
+            replyStartedAt = busy ? Date() : nil
+        }
+    }
+
+    /// Updates the tool approval policy for a GUI-launched structured worker in real time.
+    /// Orchestrator-spawned workers (`ownerPid != nil`) remain strictly Human-in-the-Loop.
+    public func setPermissionMode(_ mode: AgentPermissionMode) {
+        guard canChangePermissionMode, !isUpdatingPermissionMode, permissionMode != mode else { return }
+        errorMessage = nil
+        isUpdatingPermissionMode = true
+        let targetPid = agent.pid
+
+        Task { [weak self] in
+            do {
+                try await StructuredWorkerRegistry.shared.setPermissionMode(pid: targetPid, mode: mode)
+                guard let self else { return }
+                self.isUpdatingPermissionMode = false
+                self.permissionMode = mode
+                self.showQuickFeedback("權限模式已切換：\(mode.shortLabel)")
+                self.syncFromStructuredWorker()
+                self.onTurnActivity?()
+            } catch {
+                guard let self else { return }
+                self.isUpdatingPermissionMode = false
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Responds directly to a structured worker's pending `ApprovalRequest` with Allow or Deny.
+    public func respondApproval(allow: Bool) {
+        guard isStructuredWorker, let req = pendingApproval, !isSubmittingApproval else { return }
+        errorMessage = nil
+        isSubmittingApproval = true
+        let targetPid = agent.pid
+        let requestId = req.id
+        let isInteractive = req.isInteractive
+
+        Task { [weak self] in
+            do {
+                try await StructuredWorkerRegistry.shared.respondApproval(
+                    pid: targetPid,
+                    requestId: requestId,
+                    allow: allow
+                )
+                guard let self else { return }
+                self.isSubmittingApproval = false
+                if !isInteractive {
+                    self.showQuickFeedback("已關閉權限受阻提示")
+                } else {
+                    self.showQuickFeedback(allow ? "已允許該操作，Worker 繼續執行中" : "已拒絕該操作，等待 Agent 收尾")
+                }
+                self.syncFromStructuredWorker()
+                self.onTurnActivity?()
+            } catch {
+                guard let self else { return }
+                self.isSubmittingApproval = false
+                self.errorMessage = error.localizedDescription
+            }
+        }
     }
 
     private func detectDeliveryChannel() {
@@ -202,6 +380,10 @@ public final class AgentChatSessionStore: ObservableObject {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if self.isStructuredWorker {
+                    self.syncFromStructuredWorker()
+                    return
+                }
                 let now = Date()
                 let needsFastPoll = now < self.fastRefreshUntil || self.isAgentReplying || self.isWaitingApproval
                     || self.agent.state == .working || !self.pendingMessages.isEmpty
@@ -213,6 +395,10 @@ public final class AgentChatSessionStore: ObservableObject {
     }
 
     private func syncReplyingState(now: Date = Date()) {
+        if isStructuredWorker {
+            syncFromStructuredWorker()
+            return
+        }
         let hasActiveOutgoing = pendingMessages.contains {
             if case .sending = $0.state { return true }
             if case .queued = $0.state { return true }
@@ -244,6 +430,10 @@ public final class AgentChatSessionStore: ObservableObject {
     }
 
     public func refreshHistory() {
+        if isStructuredWorker {
+            syncFromStructuredWorker()
+            return
+        }
         if agent.isDemo {
             if sessionId != "demo-\(agent.pid)" { sessionId = "demo-\(agent.pid)" }
             if messages != demoMessages { messages = demoMessages }
@@ -805,6 +995,30 @@ public final class AgentChatSessionStore: ObservableObject {
                 : "「\(cmd)」屬於終端互動面板指令，送入背景進程容易導致無反應或卡住；請點右上角「跳轉」至終端機操作。"
             return
         case .allow: break
+        }
+
+        if isStructuredWorker {
+            if let pending = pendingApproval {
+                errorMessage = pending.isInteractive
+                    ? "Worker 正在等待權限確認，請先點擊上方「允許」或「拒絕」。"
+                    : "請先關閉上方的權限受阻提示，再送出新訊息。"
+                return
+            }
+            let targetPid = agent.pid
+            Task { [weak self] in
+                do {
+                    try await StructuredWorkerRegistry.shared.send(pid: targetPid, prompt: prompt)
+                    guard let self else { return }
+                    self.showQuickFeedback("已透過結構化協定送出")
+                    self.syncFromStructuredWorker()
+                    self.onTurnActivity?()
+                } catch {
+                    guard let self else { return }
+                    self.errorMessage = error.localizedDescription
+                    self.syncFromStructuredWorker()
+                }
+            }
+            return
         }
 
         pendingMessages.append(PendingOutgoingMessage(text: prompt, state: .queued))

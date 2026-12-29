@@ -56,9 +56,9 @@ public enum ChatTranscriptReader {
         }
         let logURL: URL?
         switch agent.providerId {
-        case "claude": logURL = ClaudeAgentProvider().locateLatestProjectLog(for: agent.cwd, startedAt: agent.startedAt, launchArgs: effectiveLaunchArgs)
+        case "claude": logURL = ClaudeAgentProvider().locateLatestProjectLog(for: agent.cwd, startedAt: agent.startedAt, launchArgs: effectiveLaunchArgs, pid: agent.pid)
         case "codex": logURL = CodexAgentProvider().locateLatestSessionLog(for: agent.cwd, startedAt: agent.startedAt, launchArgs: effectiveLaunchArgs)
-        case "agy": logURL = AgyAgentProvider().locateLatestTranscript(for: agent.cwd, startedAt: agent.startedAt, launchArgs: effectiveLaunchArgs)
+        case "agy": logURL = AgyAgentProvider().locateLatestTranscript(for: agent.cwd, startedAt: agent.startedAt, launchArgs: effectiveLaunchArgs, pid: agent.pid)
         default: logURL = nil
         }
 

@@ -7,11 +7,13 @@ public struct ClaudeAgentProvider: AgentProvider {
     public let theme = AgentTheme.claude
 
     private let projectsRootURL: URL
+    private let hookRegistry: HookSessionRegistry
     private static let scriptRuntimes: Set<String> = ["node", "bun", "deno"]
 
-    public init(projectsRootURL: URL? = nil) {
+    public init(projectsRootURL: URL? = nil, hookRegistry: HookSessionRegistry = .shared) {
         self.projectsRootURL = projectsRootURL ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/projects", isDirectory: true)
+        self.hookRegistry = hookRegistry
     }
 
     public func matches(process: ProcessEntry) -> Bool {
@@ -40,7 +42,7 @@ public struct ClaudeAgentProvider: AgentProvider {
 
     public func inspectStatus(process: ProcessEntry, cwd: String?, now: Date = Date()) -> AgentStatusSnapshot {
         LogTailReader.inspectLogStatus(
-            latestLog: locateLatestProjectLog(for: cwd, startedAt: process.startedAt, launchArgs: process.args),
+            latestLog: locateLatestProjectLog(for: cwd, startedAt: process.startedAt, launchArgs: process.args, pid: process.pid),
             process: process,
             isResumed: Self.isResumedLaunch(args: process.args),
             missingDetail: "找不到專案紀錄（~/.claude/projects）",
@@ -103,15 +105,35 @@ public struct ClaudeAgentProvider: AgentProvider {
         explicitBoundSessionId(args: args) ?? explicitResumeSessionId(args: args)
     }
 
-    public func locateLatestProjectLog(for cwd: String?, startedAt: Date? = nil, launchArgs: String = "") -> URL? {
+    public func locateLatestProjectLog(
+        for cwd: String?,
+        startedAt: Date? = nil,
+        launchArgs: String = "",
+        pid: Int32? = nil
+    ) -> URL? {
         let fm = FileManager.default
+        let boundSessionId = Self.explicitBoundSessionId(args: launchArgs)
+        let explicitResumeId = Self.explicitResumeSessionId(args: launchArgs)
+
+        // 0. Prefer exact transcript_path reported atomically by Claude Code lifecycle hooks.
+        //    When `--session-id` is explicitly bound, disallow CWD-level fallback to prevent cross-agent mixups.
+        if let hookURL = hookRegistry.resolveTranscriptURL(
+            providerId: "claude",
+            pid: pid,
+            explicitSessionId: boundSessionId ?? explicitResumeId,
+            cwd: cwd,
+            allowCwdFallback: boundSessionId == nil && explicitResumeId == nil
+        ) {
+            return hookURL
+        }
+
         guard fm.fileExists(atPath: projectsRootURL.path), let cwd, !cwd.isEmpty else { return nil }
 
         let projectDirs = candidateProjectDirectories(for: cwd)
 
         // Strict exact binding when launched with `--session-id`: never fall back to another
         // session's transcript (e.g. a manager agent running concurrently in the same directory).
-        if let boundSessionId = Self.explicitBoundSessionId(args: launchArgs) {
+        if let boundSessionId {
             for dir in projectDirs {
                 let exactURL = dir.appendingPathComponent("\(boundSessionId).jsonl")
                 if fm.fileExists(atPath: exactURL.path) { return exactURL }
@@ -119,7 +141,7 @@ public struct ClaudeAgentProvider: AgentProvider {
             return nil
         }
 
-        if let explicitResumeId = Self.explicitResumeSessionId(args: launchArgs) {
+        if let explicitResumeId {
             for dir in projectDirs {
                 let exactURL = dir.appendingPathComponent("\(explicitResumeId).jsonl")
                 if fm.fileExists(atPath: exactURL.path) { return exactURL }

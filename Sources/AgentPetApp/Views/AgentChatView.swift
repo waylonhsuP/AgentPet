@@ -289,9 +289,23 @@ struct AgentChatView: View {
 
                 Spacer(minLength: 4)
 
-                Text(store.isBackgroundManaged ? "安全重啟切換" : (store.deliveryChannel.isLiveOriginalProcess ? "外部終端執行中" : "續聊指定模型"))
-                    .font(.system(size: 9.5, design: .rounded)).foregroundColor(.white.opacity(0.45))
-                    .lineLimit(1)
+                if store.canChangePermissionMode {
+                    permissionModeMenu
+                } else if store.isOrchestratorWorker {
+                    HStack(spacing: 3) {
+                        Image(systemName: "lock.shield.fill").font(.system(size: 8.5)).foregroundColor(Color(hex: 0xFFD066))
+                        Text("MCP · 人工確認").font(.system(size: 9, weight: .semibold, design: .rounded)).foregroundColor(Color(hex: 0xFFE39E))
+                    }
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .glassPill(fill: Color(hex: 0x453210, opacity: 0.45), stroke: Color(hex: 0xFFC738, opacity: 0.45), lineWidth: 0.8)
+                    .help("由 MCP 主管派出的 Worker 固定維持人工確認安全原則")
+                } else {
+                    Text(store.isStructuredWorker
+                         ? "結構化協定連線中"
+                         : (store.isBackgroundManaged ? "安全重啟切換" : (store.deliveryChannel.isLiveOriginalProcess ? "外部終端執行中" : "續聊指定模型")))
+                        .font(.system(size: 9.5, design: .rounded)).foregroundColor(.white.opacity(0.45))
+                        .lineLimit(1)
+                }
             }
 
             if isEditingCustomModel {
@@ -316,6 +330,49 @@ struct AgentChatView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 5)
         .background(Color.white.opacity(0.02))
+    }
+
+    private var permissionModeMenu: some View {
+        let mode = store.permissionMode
+        let tint: Color = {
+            switch mode {
+            case .ask: return Color(hex: 0x73D9FF)
+            case .acceptEdits: return Color(hex: 0x59E099)
+            case .bypassAll: return Color(hex: 0xFFB84D)
+            }
+        }()
+        let icon: String = {
+            switch mode {
+            case .ask: return "hand.raised.fill"
+            case .acceptEdits: return "pencil.and.outline"
+            case .bypassAll: return "bolt.shield.fill"
+            }
+        }()
+        return Menu {
+            ForEach(AgentPermissionMode.allCases, id: \.self) { option in
+                Button(action: { store.setPermissionMode(option) }) {
+                    Text((option == mode ? "✓ " : "") + "\(option.shortLabel) — \(option.detailLabel)")
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if store.isUpdatingPermissionMode {
+                    ProgressView().controlSize(.mini).scaleEffect(0.55)
+                } else {
+                    Image(systemName: icon).font(.system(size: 8.5, weight: .semibold)).foregroundColor(tint)
+                }
+                Text(mode.shortLabel)
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold)).foregroundColor(.white.opacity(0.55))
+            }
+            .padding(.horizontal, 7.5).padding(.vertical, 3)
+            .glassPill(fill: tint.opacity(0.16), stroke: tint.opacity(0.48), lineWidth: 0.85)
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        .disabled(store.isUpdatingPermissionMode)
+        .help("即時切換權限模式（僅影響手動啟動的 Agent；MCP Worker 固定維持人工確認）")
     }
 
     private var sessionPickerPanel: some View {
@@ -530,7 +587,16 @@ struct AgentChatView: View {
                         .id("pending-\(pending.id)")
                     }
 
-                    if store.isAgentReplying {
+                    if let approval = store.pendingApproval {
+                        StructuredApprovalCard(
+                            request: approval,
+                            pendingCount: store.pendingApprovalCount,
+                            isSubmitting: store.isSubmittingApproval,
+                            onAllow: { store.respondApproval(allow: true) },
+                            onDeny: { store.respondApproval(allow: false) }
+                        )
+                        .id("agent-structured-approval-bubble")
+                    } else if store.isAgentReplying {
                         AgentReplyingBubble(statusText: store.replyingStatusText, streamingText: store.streamingReply, startedAt: store.replyStartedAt)
                             .id("agent-replying-bubble")
                     } else if store.isWaitingApproval {
@@ -566,6 +632,7 @@ struct AgentChatView: View {
             .onChange(of: store.pendingMessages.count) { _ in scrollToBottom(proxy: proxy, animated: true) }
             .onChange(of: store.isAgentReplying) { active in if active { scrollToBottom(proxy: proxy, animated: true) } }
             .onChange(of: store.isWaitingApproval) { active in if active { scrollToBottom(proxy: proxy, animated: true) } }
+            .onChange(of: store.pendingApproval?.id) { id in if id != nil { scrollToBottom(proxy: proxy, animated: true) } }
             .onChange(of: store.activeInteractivePrompt) { prompt in if prompt != nil { scrollToBottom(proxy: proxy, animated: true) } }
             .onChange(of: store.streamingReply.count) { count in if count > 0 { scrollToBottom(proxy: proxy, animated: false) } }
         }
@@ -616,9 +683,11 @@ struct AgentChatView: View {
         VStack(spacing: 5) {
             HStack(alignment: .bottom, spacing: 8) {
                 TextField(
-                    store.deliveryChannel.isManagedPTY
-                        ? "輸入訊息（Enter 直接送出）..."
-                        : (store.deliveryChannel.isLiveOriginalProcess ? "輸入訊息（Enter 直接送進原視窗）..." : "輸入訊息（Enter 透過 --resume 送出）..."),
+                    store.isStructuredWorker
+                        ? "輸入訊息（Enter 透過結構化協定送出）..."
+                        : (store.deliveryChannel.isManagedPTY
+                            ? "輸入訊息（Enter 直接送出）..."
+                            : (store.deliveryChannel.isLiveOriginalProcess ? "輸入訊息（Enter 直接送進原視窗）..." : "輸入訊息（Enter 透過 --resume 送出）...")),
                     text: $draftText, axis: .vertical
                 )
                 .textFieldStyle(.plain).font(.system(size: 12)).foregroundColor(.white).lineLimit(1...4)
@@ -640,7 +709,10 @@ struct AgentChatView: View {
             }
 
             HStack(spacing: 5) {
-                if store.deliveryChannel.isLiveOriginalProcess {
+                if store.isStructuredWorker {
+                    Circle().fill(Color(hex: 0x5CE1E6)).frame(width: 5.5, height: 5.5)
+                    Text("Structured · \(store.agent.providerId)").foregroundColor(Color(hex: 0x8EF2F7))
+                } else if store.deliveryChannel.isLiveOriginalProcess {
                     Circle().fill(Color(hex: 0x47E08A)).frame(width: 5.5, height: 5.5)
                     Text(store.deliveryChannel.badgeLabel).foregroundColor(Color(hex: 0x8FF0B8))
                 } else {
@@ -727,25 +799,176 @@ private struct ChatBubbleRow: View {
                 Spacer(minLength: 28)
             }
         case .tool:
-            let isQuestionTool = (message.toolName?.lowercased().contains("question") == true)
-                || (message.toolName?.lowercased().contains("user_input") == true)
-            HStack(alignment: .top, spacing: 5) {
-                Image(systemName: isQuestionTool ? "questionmark.bubble.fill" : "wrench.and.screwdriver.fill")
-                    .font(.system(size: 9))
-                    .foregroundColor(isQuestionTool ? Color(hex: 0x7FE3FF).opacity(0.85) : .white.opacity(0.55))
-                    .padding(.top, 2)
-                Text(message.text)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.72))
-                    .lineLimit(isQuestionTool ? 3 : 1)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: isQuestionTool ? 8 : 10, style: .continuous).fill(Color.white.opacity(0.06)))
+            CollapsibleToolActivityRow(message: message)
         case .system:
             Text(message.text).font(.system(size: 10)).foregroundColor(.white.opacity(0.50)).frame(maxWidth: .infinity, alignment: .center)
         }
+    }
+}
+
+private struct CollapsibleToolActivityRow: View {
+    let message: ChatMessage
+    @State private var isExpanded = false
+
+    private var isQuestionTool: Bool {
+        (message.toolName?.lowercased().contains("question") == true)
+            || (message.toolName?.lowercased().contains("user_input") == true)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button(action: { withAnimation(.easeOut(duration: 0.14)) { isExpanded.toggle() } }) {
+                HStack(alignment: .center, spacing: 5) {
+                    Image(systemName: isQuestionTool ? "questionmark.bubble.fill" : "wrench.and.screwdriver.fill")
+                        .font(.system(size: 9))
+                        .foregroundColor(isQuestionTool ? Color(hex: 0x7FE3FF).opacity(0.88) : .white.opacity(0.58))
+                    if let toolName = message.toolName, !toolName.isEmpty {
+                        Text(toolName)
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(Color(hex: 0x9EE7FF))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(Color.white.opacity(0.09)))
+                    }
+                    Text(message.text)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.74))
+                        .lineLimit(isExpanded ? nil : (isQuestionTool ? 3 : 1))
+                        .truncationMode(.tail)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundColor(.white.opacity(0.42))
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Text(message.text)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.86))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.black.opacity(0.32)))
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .glassBox(radius: 9, fill: Color.white.opacity(0.06), stroke: Color.white.opacity(0.10), lineWidth: 0.7)
+    }
+}
+
+private struct StructuredApprovalCard: View {
+    let request: ApprovalRequest
+    let pendingCount: Int
+    let isSubmitting: Bool
+    let onAllow: () -> Void
+    let onDeny: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: request.isInteractive ? "hand.raised.fill" : "exclamationmark.shield.fill")
+                    .font(.system(size: 11))
+                    .foregroundColor(request.isInteractive ? Color(hex: 0xFFD066) : Color(hex: 0xFF9F66))
+                Text(request.title)
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundColor(request.isInteractive ? Color(hex: 0xFFE6A8) : Color(hex: 0xFFD6B8))
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if pendingCount > 1 {
+                    Text("還有 \(pendingCount - 1) 項")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .foregroundColor(Color(hex: 0xFFE6A8))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Color(hex: 0xFFC738, opacity: 0.24)))
+                }
+                if let tool = request.toolName, !tool.isEmpty {
+                    Text(tool)
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.86))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Capsule().fill(Color.white.opacity(0.12)))
+                }
+            }
+
+            Text(request.detail)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundColor(.white.opacity(0.90))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(7)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.black.opacity(0.35)))
+
+            if request.isInteractive {
+                HStack(spacing: 8) {
+                    Button(action: onAllow) {
+                        HStack(spacing: 4) {
+                            if isSubmitting {
+                                ProgressView().controlSize(.mini).scaleEffect(0.65)
+                            } else {
+                                Image(systemName: "checkmark.circle.fill").font(.system(size: 10.5))
+                            }
+                            Text("允許 (Allow)").font(.system(size: 10.5, weight: .bold))
+                        }
+                        .foregroundColor(.black.opacity(0.90))
+                        .padding(.horizontal, 12).padding(.vertical, 5.5)
+                        .background(Capsule().fill(Color(hex: 0x59E099)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSubmitting)
+
+                    Button(action: onDeny) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 10.5))
+                            Text("拒絕 (Deny)").font(.system(size: 10.5, weight: .bold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 5.5)
+                        .background(Capsule().fill(Color(hex: 0xB83B3B, opacity: 0.85)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSubmitting)
+
+                    Spacer(minLength: 0)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("此回合已因權限不足結束，無法透過對話補同意；請關閉提示並調整上方權限模式後重試。")
+                        .font(.system(size: 9.5, design: .rounded))
+                        .foregroundColor(.white.opacity(0.76))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        Button(action: onDeny) {
+                            HStack(spacing: 4) {
+                                if isSubmitting {
+                                    ProgressView().controlSize(.mini).scaleEffect(0.65)
+                                } else {
+                                    Image(systemName: "checkmark.circle").font(.system(size: 10.5))
+                                }
+                                Text("我知道了（關閉提示）").font(.system(size: 10.5, weight: .bold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 5.5)
+                            .background(Capsule().fill(Color.white.opacity(0.16)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isSubmitting)
+
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .glassBox(
+            radius: 11,
+            fill: request.isInteractive ? Color(hex: 0x453210, opacity: 0.55) : Color(hex: 0x472315, opacity: 0.58),
+            stroke: request.isInteractive ? Color(hex: 0xFFC738, opacity: 0.65) : Color(hex: 0xFF8C52, opacity: 0.68),
+            lineWidth: 1.0
+        )
     }
 }
 
