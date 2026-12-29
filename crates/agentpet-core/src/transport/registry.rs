@@ -160,12 +160,22 @@ impl Entry {
     }
 }
 
+/// Real-time change notifications broadcast by `StructuredWorkerRegistry`.
+#[derive(Debug, Clone)]
+pub enum RegistryNotification {
+    /// Structural state/message/approval/lifecycle change for `pid`.
+    Changed { pid: i32 },
+    /// Live assistant streaming text update for `pid`.
+    StreamDelta { pid: i32, streaming_text: String },
+}
+
 /// Manages active structured `AgentWorkerTransport` instances with in-memory transcripts,
 /// streaming delta buffers, FIFO parallel approval queues, send failure rollback, and
 /// per-manager `owner_pid` tracking.
 pub struct StructuredWorkerRegistry {
     entries: Arc<Mutex<HashMap<i32, Entry>>>,
     transport_factory: TransportFactory,
+    notifier: tokio::sync::broadcast::Sender<RegistryNotification>,
 }
 
 impl Default for StructuredWorkerRegistry {
@@ -178,10 +188,16 @@ impl StructuredWorkerRegistry {
     pub fn new(transport_factory: Option<TransportFactory>) -> Self {
         let factory = transport_factory
             .unwrap_or_else(|| Arc::new(Self::default_transport_factory));
+        let (notifier, _) = tokio::sync::broadcast::channel(256);
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
             transport_factory: factory,
+            notifier,
         }
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<RegistryNotification> {
+        self.notifier.subscribe()
     }
 
     pub fn default_transport_factory(
@@ -291,29 +307,50 @@ impl StructuredWorkerRegistry {
 
         if let Some(mut rx) = transport.take_event_receiver() {
             let entries_ref = Arc::clone(&self.entries);
+            let tx_notify = self.notifier.clone();
             let task = tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
+                    let is_delta = matches!(event, WorkerEvent::AssistantDelta(_));
+                    let maybe_stream_text = {
+                        let mut map = entries_ref.lock().unwrap();
+                        if let Some(ent) = map.get_mut(&pid) {
+                            apply_event(ent, event);
+                            if is_delta {
+                                Some(ent.streaming_text.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            break;
+                        }
+                    };
+                    if let Some(streaming_text) = maybe_stream_text {
+                        let _ = tx_notify.send(RegistryNotification::StreamDelta {
+                            pid,
+                            streaming_text,
+                        });
+                    } else {
+                        let _ = tx_notify.send(RegistryNotification::Changed { pid });
+                    }
+                }
+                {
                     let mut map = entries_ref.lock().unwrap();
                     if let Some(ent) = map.get_mut(&pid) {
-                        apply_event(ent, event);
-                    } else {
-                        break;
+                        if !ent.exited {
+                            ent.exited = true;
+                            ent.state = AgentState::Idle;
+                            ent.status_detail = "會話已結束".to_string();
+                            ent.pending_approvals.clear();
+                        }
                     }
                 }
-                let mut map = entries_ref.lock().unwrap();
-                if let Some(ent) = map.get_mut(&pid) {
-                    if !ent.exited {
-                        ent.exited = true;
-                        ent.state = AgentState::Idle;
-                        ent.status_detail = "會話已結束".to_string();
-                        ent.pending_approvals.clear();
-                    }
-                }
+                let _ = tx_notify.send(RegistryNotification::Changed { pid });
             });
             entry.event_task = Some(task);
         }
 
         self.entries.lock().unwrap().insert(pid, entry);
+        let _ = self.notifier.send(RegistryNotification::Changed { pid });
         Ok(initial_snapshot)
     }
 
@@ -348,27 +385,31 @@ impl StructuredWorkerRegistry {
             entry.last_activity = now;
             prev
         };
+        let _ = self.notifier.send(RegistryNotification::Changed { pid });
 
         if let Err(err) = transport.send(trimmed).await {
-            let mut map = self.entries.lock().unwrap();
-            if let Some(entry) = map.get_mut(&pid) {
-                if let Some(idx) = entry.messages.iter().rposition(|m| m.id == user_msg_id) {
-                    entry.messages.remove(idx);
-                }
-                if !entry.exited {
-                    if let Some(first) = entry.pending_approvals.first() {
-                        entry.state = AgentState::Waiting;
-                        entry.status_detail = format!("等待確認：{}", first.title);
-                    } else {
-                        entry.state = prev_state;
-                        entry.status_detail = prev_detail;
+            {
+                let mut map = self.entries.lock().unwrap();
+                if let Some(entry) = map.get_mut(&pid) {
+                    if let Some(idx) = entry.messages.iter().rposition(|m| m.id == user_msg_id) {
+                        entry.messages.remove(idx);
                     }
-                    if entry.streaming_text.is_empty() {
-                        entry.streaming_text = prev_streaming;
+                    if !entry.exited {
+                        if let Some(first) = entry.pending_approvals.first() {
+                            entry.state = AgentState::Waiting;
+                            entry.status_detail = format!("等待確認：{}", first.title);
+                        } else {
+                            entry.state = prev_state;
+                            entry.status_detail = prev_detail;
+                        }
+                        if entry.streaming_text.is_empty() {
+                            entry.streaming_text = prev_streaming;
+                        }
+                        entry.last_activity = prev_activity;
                     }
-                    entry.last_activity = prev_activity;
                 }
             }
+            let _ = self.notifier.send(RegistryNotification::Changed { pid });
             return Err(err);
         }
         Ok(())
@@ -397,26 +438,29 @@ impl StructuredWorkerRegistry {
 
         transport.respond_approval(request_id, allow).await?;
 
-        let mut map = self.entries.lock().unwrap();
-        if let Some(entry) = map.get_mut(&pid) {
-            entry.pending_approvals.retain(|r| r.id != request_id);
-            if let Some(next_pending) = entry.pending_approvals.first() {
-                entry.state = AgentState::Waiting;
-                entry.status_detail = format!("等待確認：{}", next_pending.title);
-            } else if !is_interactive {
-                entry.state = AgentState::Idle;
-                entry.status_detail = "已關閉權限受阻提示".to_string();
-            } else {
-                // Keep Working even on deny so callers wait for the real turn completion event.
-                entry.state = AgentState::Working;
-                entry.status_detail = if allow {
-                    "已允許，繼續執行中".to_string()
+        {
+            let mut map = self.entries.lock().unwrap();
+            if let Some(entry) = map.get_mut(&pid) {
+                entry.pending_approvals.retain(|r| r.id != request_id);
+                if let Some(next_pending) = entry.pending_approvals.first() {
+                    entry.state = AgentState::Waiting;
+                    entry.status_detail = format!("等待確認：{}", next_pending.title);
+                } else if !is_interactive {
+                    entry.state = AgentState::Idle;
+                    entry.status_detail = "已關閉權限受阻提示".to_string();
                 } else {
-                    "已拒絕，等待 Agent 收尾".to_string()
-                };
+                    // Keep Working even on deny so callers wait for the real turn completion event.
+                    entry.state = AgentState::Working;
+                    entry.status_detail = if allow {
+                        "已允許，繼續執行中".to_string()
+                    } else {
+                        "已拒絕，等待 Agent 收尾".to_string()
+                    };
+                }
+                entry.last_activity = Utc::now();
             }
-            entry.last_activity = Utc::now();
         }
+        let _ = self.notifier.send(RegistryNotification::Changed { pid });
         Ok(())
     }
 
@@ -441,39 +485,42 @@ impl StructuredWorkerRegistry {
 
         transport.set_permission_mode(mode).await?;
 
-        let mut map = self.entries.lock().unwrap();
-        if let Some(entry) = map.get_mut(&pid) {
-            entry.permission_mode = mode;
-            if mode != AgentPermissionMode::Ask {
-                entry.pending_approvals.retain(|pending| {
-                    if !pending.is_interactive {
-                        return true;
-                    }
-                    let tool_lower = pending.tool_name.as_deref().unwrap_or("").to_lowercase();
-                    let is_question =
-                        tool_lower == "askuserquestion" || tool_lower.contains("question");
-                    if is_question {
-                        return true;
-                    }
-                    let should_clear = match mode {
-                        AgentPermissionMode::Ask => false,
-                        AgentPermissionMode::BypassAll => true,
-                        AgentPermissionMode::AcceptEdits => {
-                            AgentPermissionMode::is_edit_only_tool(pending.tool_name.as_deref())
+        {
+            let mut map = self.entries.lock().unwrap();
+            if let Some(entry) = map.get_mut(&pid) {
+                entry.permission_mode = mode;
+                if mode != AgentPermissionMode::Ask {
+                    entry.pending_approvals.retain(|pending| {
+                        if !pending.is_interactive {
+                            return true;
                         }
-                    };
-                    !should_clear
-                });
-                if let Some(next_pending) = entry.pending_approvals.first() {
-                    entry.state = AgentState::Waiting;
-                    entry.status_detail = format!("等待確認：{}", next_pending.title);
-                } else if entry.state == AgentState::Waiting {
-                    entry.state = AgentState::Working;
-                    entry.status_detail = "已依權限模式自動同意，繼續執行中".to_string();
+                        let tool_lower = pending.tool_name.as_deref().unwrap_or("").to_lowercase();
+                        let is_question =
+                            tool_lower == "askuserquestion" || tool_lower.contains("question");
+                        if is_question {
+                            return true;
+                        }
+                        let should_clear = match mode {
+                            AgentPermissionMode::Ask => false,
+                            AgentPermissionMode::BypassAll => true,
+                            AgentPermissionMode::AcceptEdits => {
+                                AgentPermissionMode::is_edit_only_tool(pending.tool_name.as_deref())
+                            }
+                        };
+                        !should_clear
+                    });
+                    if let Some(next_pending) = entry.pending_approvals.first() {
+                        entry.state = AgentState::Waiting;
+                        entry.status_detail = format!("等待確認：{}", next_pending.title);
+                    } else if entry.state == AgentState::Waiting {
+                        entry.state = AgentState::Working;
+                        entry.status_detail = "已依權限模式自動同意，繼續執行中".to_string();
+                    }
                 }
+                entry.last_activity = Utc::now();
             }
-            entry.last_activity = Utc::now();
         }
+        let _ = self.notifier.send(RegistryNotification::Changed { pid });
         Ok(())
     }
 
@@ -489,6 +536,7 @@ impl StructuredWorkerRegistry {
             task.abort();
         }
         let _ = entry.transport.stop(force).await;
+        let _ = self.notifier.send(RegistryNotification::Changed { pid });
         true
     }
 

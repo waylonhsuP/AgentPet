@@ -1,0 +1,477 @@
+use crate::focus;
+use crate::state::{AgentDetailDto, AgentSummaryDto, AppState, UiPreferences};
+use crate::tray::update_tray_summary;
+use crate::window::{
+    open_or_focus_chat_window, open_or_focus_new_agent_window, resize_dock, sync_dock_auto_hide,
+};
+use agentpet_core::chat::{SessionCatalogRoots, SessionHistoryCatalog};
+use agentpet_core::launch::{AgentLaunchRequest, AgentLauncher};
+use agentpet_core::models::{
+    AgentModelCatalog, AgentModelOption, AgentPermissionMode, ResumableSessionSummary,
+    SlashCommandDecision, SlashCommandGuard,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+
+fn broadcast_agents(app: &AppHandle, state: &AppState) -> Vec<AgentSummaryDto> {
+    let agents = state.build_agent_summaries();
+    let _ = app.emit("agents-updated", &agents);
+    update_tray_summary(app, &agents);
+    sync_dock_auto_hide(app, state, agents.len());
+    agents
+}
+
+#[tauri::command]
+pub fn get_agents(state: State<'_, Arc<AppState>>) -> Vec<AgentSummaryDto> {
+    state.build_agent_summaries()
+}
+
+#[tauri::command]
+pub fn get_agent_detail(
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+    max_messages: Option<usize>,
+) -> Result<AgentDetailDto, String> {
+    let limit = max_messages.unwrap_or(120).clamp(1, 200);
+    state
+        .build_agent_detail(pid, limit)
+        .ok_or_else(|| format!("找不到 PID {pid} 對應的 Agent。"))
+}
+
+#[tauri::command]
+pub fn get_ui_preferences(state: State<'_, Arc<AppState>>) -> UiPreferences {
+    state.ui_preferences()
+}
+
+#[tauri::command]
+pub fn set_active_chat_pid(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pid: Option<i32>,
+) {
+    state.set_active_chat_pid(pid);
+    broadcast_agents(&app, &state);
+}
+
+#[tauri::command]
+pub fn mark_agent_read(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    agent_id: String,
+) {
+    state.mark_agent_read(&agent_id);
+    broadcast_agents(&app, &state);
+}
+
+#[tauri::command]
+pub fn mark_all_read(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    state.mark_all_read();
+    broadcast_agents(&app, &state);
+}
+
+#[tauri::command]
+pub fn get_model_presets(provider_id: String) -> Vec<AgentModelOption> {
+    AgentModelCatalog::presets(&provider_id)
+}
+
+#[tauri::command]
+pub fn get_provider_availability() -> HashMap<String, bool> {
+    let mut map = HashMap::new();
+    for provider in ["claude", "codex", "agy"] {
+        map.insert(
+            provider.to_string(),
+            AgentLauncher::is_command_available(provider),
+        );
+    }
+    map
+}
+
+#[tauri::command]
+pub fn get_recent_folders(state: State<'_, Arc<AppState>>) -> Vec<String> {
+    state.recent_folders()
+}
+
+#[tauri::command]
+pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_folder(move |picked| {
+        let path = picked.and_then(|fp| fp.into_path().ok()).map(|p| p.to_string_lossy().into_owned());
+        let _ = tx.send(path);
+    });
+    rx.await.map_err(|_| "資料夾選擇已取消".to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_structured_worker(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    directory_path: String,
+    model: Option<String>,
+    initial_prompt: Option<String>,
+    resume_session_id: Option<String>,
+    permission_mode: AgentPermissionMode,
+) -> Result<AgentSummaryDto, String> {
+    let trimmed_dir = directory_path.trim().to_string();
+    if trimmed_dir.is_empty() || !std::path::Path::new(&trimmed_dir).is_dir() {
+        return Err("所選專案資料夾不存在或無法存取。".to_string());
+    }
+    let snap = state
+        .worker_registry
+        .spawn(
+            &provider_id,
+            &trimmed_dir,
+            model.as_deref(),
+            initial_prompt.as_deref(),
+            None, // GUI user-launched worker (unlimited quota)
+            resume_session_id.as_deref(),
+            permission_mode,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    state.record_recent_folder(&trimmed_dir);
+    let agents = broadcast_agents(&app, &state);
+    agents
+        .into_iter()
+        .find(|a| a.pid == snap.pid)
+        .ok_or_else(|| "Worker 已啟動，但無法建立狀態摘要。".to_string())
+}
+
+#[tauri::command]
+pub fn launch_external_terminal(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    directory_path: String,
+    model: Option<String>,
+    resume_session_id: Option<String>,
+    permission_mode: AgentPermissionMode,
+) -> Result<(), String> {
+    let req = AgentLaunchRequest::new(
+        provider_id,
+        directory_path.clone(),
+        model,
+        resume_session_id,
+        permission_mode,
+    );
+    let res = AgentLauncher::launch(&req);
+    if res.success {
+        state.record_recent_folder(&directory_path);
+        Ok(())
+    } else {
+        Err(res
+            .error_message
+            .unwrap_or_else(|| "啟動外部終端失敗。".to_string()))
+    }
+}
+
+#[tauri::command]
+pub async fn send_worker_message(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+    text: String,
+) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok("ok".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case("/clear") || trimmed.eq_ignore_ascii_case("/new") {
+        return Ok("__START_FRESH__".to_string());
+    }
+
+    match SlashCommandGuard::evaluate(trimmed) {
+        SlashCommandDecision::Allow => {
+            state
+                .worker_registry
+                .send(pid, trimmed)
+                .await
+                .map_err(|e| e.to_string())?;
+            broadcast_agents(&app, &state);
+            Ok("ok".to_string())
+        }
+        SlashCommandDecision::RouteToModelSwitch { model: Some(m) } => {
+            Ok(format!("__SWITCH_MODEL__:{m}"))
+        }
+        SlashCommandDecision::RouteToModelSwitch { model: None } => Err(
+            "請使用上方 Model 選單切換模型，或輸入 `/model <模型名稱>`。".to_string(),
+        ),
+        SlashCommandDecision::RouteToSessionResume { session_id: Some(sid) } => {
+            let _ = resume_worker_session_inner(&app, &state, pid, &sid).await?;
+            Ok("ok".to_string())
+        }
+        SlashCommandDecision::RouteToSessionResume { session_id: None } => {
+            Ok("__OPEN_HISTORY__".to_string())
+        }
+        SlashCommandDecision::BlockInteractiveTui { command } => Err(format!(
+            "`{command}` 需要原生終端互動選單，無法在結構化對話框中執行；請改用「新增 Agent → 外部終端」操作。"
+        )),
+    }
+}
+
+#[tauri::command]
+pub async fn respond_worker_approval(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+    request_id: String,
+    allow: bool,
+) -> Result<(), String> {
+    state
+        .worker_registry
+        .respond_approval(pid, &request_id, allow)
+        .await
+        .map_err(|e| e.to_string())?;
+    broadcast_agents(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_worker_permission_mode(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+    mode: AgentPermissionMode,
+) -> Result<(), String> {
+    state
+        .worker_registry
+        .set_permission_mode(pid, mode)
+        .await
+        .map_err(|e| e.to_string())?;
+    broadcast_agents(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn switch_worker_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+    model: String,
+) -> Result<AgentSummaryDto, String> {
+    let snap = state
+        .worker_registry
+        .snapshot(pid)
+        .filter(|s| !s.exited)
+        .ok_or_else(|| "僅結構化 Worker 支援於對話框切換模型；外部終端請跳轉回原終端操作。".to_string())?;
+
+    if snap.cwd.trim().is_empty() {
+        return Err("無法取得 Worker 工作目錄，無法切換模型。".to_string());
+    }
+
+    let normalized_model = model.trim();
+    let model_opt = (!normalized_model.is_empty()).then_some(normalized_model);
+    let new_snap = state
+        .worker_registry
+        .spawn(
+            &snap.provider_id,
+            &snap.cwd,
+            model_opt,
+            None,
+            snap.owner_pid,
+            snap.cli_session_id.as_deref(),
+            snap.permission_mode,
+        )
+        .await
+        .map_err(|e| format!("切換模型失敗：{e}"))?;
+
+    let _ = state.worker_registry.stop(pid, false).await;
+    let agents = broadcast_agents(&app, &state);
+    agents
+        .into_iter()
+        .find(|a| a.pid == new_snap.pid)
+        .ok_or_else(|| "模型已切換，但找不到新 Worker 狀態。".to_string())
+}
+
+#[tauri::command]
+pub fn list_resumable_sessions(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    cwd: String,
+    current_session_id: Option<String>,
+    excluding_pid: Option<i32>,
+) -> Vec<ResumableSessionSummary> {
+    let active_ids: HashSet<String> = state
+        .worker_registry
+        .active_snapshots()
+        .into_iter()
+        .filter(|s| Some(s.pid) != excluding_pid)
+        .filter_map(|s| s.cli_session_id)
+        .collect();
+    SessionHistoryCatalog::list_sessions(
+        &provider_id,
+        &cwd,
+        25,
+        current_session_id.as_deref(),
+        &active_ids,
+        &SessionCatalogRoots::default(),
+    )
+}
+
+async fn resume_worker_session_inner(
+    app: &AppHandle,
+    state: &AppState,
+    pid: i32,
+    session_id: &str,
+) -> Result<AgentSummaryDto, String> {
+    let snap = state
+        .worker_registry
+        .snapshot(pid)
+        .filter(|s| !s.exited)
+        .ok_or_else(|| "找不到可接續歷史對話的結構化 Worker。".to_string())?;
+    let new_snap = state
+        .worker_registry
+        .spawn(
+            &snap.provider_id,
+            &snap.cwd,
+            snap.model.as_deref(),
+            None,
+            snap.owner_pid,
+            Some(session_id),
+            snap.permission_mode,
+        )
+        .await
+        .map_err(|e| format!("接續歷史對話失敗：{e}"))?;
+
+    let _ = state.worker_registry.stop(pid, false).await;
+    let agents = broadcast_agents(app, state);
+    agents
+        .into_iter()
+        .find(|a| a.pid == new_snap.pid)
+        .ok_or_else(|| "歷史對話已接續，但找不到新 Worker 狀態。".to_string())
+}
+
+#[tauri::command]
+pub async fn resume_worker_session(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+    session_id: String,
+) -> Result<AgentSummaryDto, String> {
+    resume_worker_session_inner(&app, &state, pid, &session_id).await
+}
+
+#[tauri::command]
+pub async fn start_fresh_worker_session(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+) -> Result<AgentSummaryDto, String> {
+    let snap = state
+        .worker_registry
+        .snapshot(pid)
+        .filter(|s| !s.exited)
+        .ok_or_else(|| "找不到結構化 Worker。".to_string())?;
+    let new_snap = state
+        .worker_registry
+        .spawn(
+            &snap.provider_id,
+            &snap.cwd,
+            snap.model.as_deref(),
+            None,
+            snap.owner_pid,
+            None,
+            snap.permission_mode,
+        )
+        .await
+        .map_err(|e| format!("開啟新對話失敗：{e}"))?;
+
+    let _ = state.worker_registry.stop(pid, false).await;
+    let agents = broadcast_agents(&app, &state);
+    agents
+        .into_iter()
+        .find(|a| a.pid == new_snap.pid)
+        .ok_or_else(|| "新對話已開啟，但找不到新 Worker 狀態。".to_string())
+}
+
+#[tauri::command]
+pub async fn terminate_agent(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+    force: bool,
+) -> Result<bool, String> {
+    if state.worker_registry.is_structured_worker(pid) {
+        let stopped = state.worker_registry.stop(pid, force).await;
+        broadcast_agents(&app, &state);
+        return Ok(stopped);
+    }
+
+    let ok = terminate_external_pid(pid, force);
+    state.remove_external_agent(pid);
+    broadcast_agents(&app, &state);
+    Ok(ok)
+}
+
+#[tauri::command]
+pub fn focus_agent_window(state: State<'_, Arc<AppState>>, pid: i32) -> Result<(), String> {
+    let Some((agent, is_structured)) = state.find_agent_instance(pid) else {
+        return Err(format!("找不到 PID {pid} 對應的 Agent。"));
+    };
+    focus::focus_agent(&agent, is_structured)
+}
+
+#[tauri::command]
+pub fn open_project_in_ide(cwd: String) -> Result<(), String> {
+    focus::open_project_in_ide(&cwd)
+}
+
+#[tauri::command]
+pub fn open_chat_window(app: AppHandle, pid: i32) -> Result<(), String> {
+    open_or_focus_chat_window(&app, pid)
+}
+
+#[tauri::command]
+pub fn open_new_agent_window(app: AppHandle) -> Result<(), String> {
+    open_or_focus_new_agent_window(&app)
+}
+
+#[tauri::command]
+pub fn close_current_window(window: WebviewWindow) -> Result<(), String> {
+    window
+        .close()
+        .map_err(|e| format!("關閉視窗失敗：{e}"))
+}
+
+#[tauri::command]
+pub fn start_dock_drag(window: WebviewWindow) -> Result<(), String> {
+    window
+        .start_dragging()
+        .map_err(|e| format!("拖曳視窗失敗：{e}"))
+}
+
+#[tauri::command]
+pub fn resize_dock_window(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
+    resize_dock(&app, width, height)
+}
+
+fn terminate_external_pid(pid: i32, force: bool) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        unsafe { libc::kill(pid, sig) == 0 }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+        let _ = force;
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid as u32);
+            if handle.is_null() {
+                return false;
+            }
+            let ok = TerminateProcess(handle, 1) != 0;
+            CloseHandle(handle);
+            ok
+        }
+    }
+}

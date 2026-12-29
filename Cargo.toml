@@ -2,6 +2,7 @@
 members = [
     "crates/agentpet-core",
     "crates/agentpet-mcp",
+    "src-tauri",
 ]
 resolver = "2"
 

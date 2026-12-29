@@ -15,7 +15,9 @@ pub use claude::ClaudeStreamJsonTransport;
 pub use codex::CodexAppServerTransport;
 pub use jsonrpc::{JsonRpcId, StdioJsonRpcClient};
 pub use ndjson_subprocess::NdjsonSubprocess;
-pub use registry::{StructuredWorkerRegistry, StructuredWorkerSnapshot, TransportFactory};
+pub use registry::{
+    RegistryNotification, StructuredWorkerRegistry, StructuredWorkerSnapshot, TransportFactory,
+};
 
 /// Unified abstraction over structured CLI worker transports:
 /// - `claude -p --input-format stream-json --output-format stream-json`
