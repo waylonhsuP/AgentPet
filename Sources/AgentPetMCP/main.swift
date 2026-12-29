@@ -419,7 +419,7 @@ private final class AgentPetMCPServer {
     private static let toolDefinitions: [[String: Any]] = [
         [
             "name": "list_agents",
-            "description": "List all live AI CLI agents detected by AgentPet (claude, codex, agy), including PID, provider, working directory, state (working/waiting/idle), statusDetail, isManagedPTY, isWaitingApproval, ownerPid (present for manager-spawned workers), and lastActivity.",
+            "description": "List all live AI CLI agents detected by AgentPet (claude, codex, agy), including PID, provider, working directory, state (working/waiting/waiting_approval/idle), statusDetail, isManagedPTY, isWaitingApproval, ownerPid (present for manager-spawned workers), and lastActivity.",
             "inputSchema": [
                 "type": "object",
                 "properties": [:] as [String: Any],

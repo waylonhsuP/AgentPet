@@ -66,6 +66,31 @@ public enum ProcessTreeResolver {
         return chain
     }
 
+    /// Returns all descendant process nodes of `rootPid` in bottom-up (deepest leaves first) order,
+    /// safely handling any cycles in the OS process table snapshot.
+    public static func descendants(of rootPid: Int32, in table: [Int32: ProcessTreeNode]) -> [ProcessTreeNode] {
+        guard rootPid > 1 else { return [] }
+        var childrenByParent: [Int32: [ProcessTreeNode]] = [:]
+        for node in table.values where node.pid > 1 && node.ppid > 1 {
+            childrenByParent[node.ppid, default: []].append(node)
+        }
+        var visited: Set<Int32> = [rootPid]
+        var queue: [Int32] = [rootPid]
+        var bfsOrder: [ProcessTreeNode] = []
+        var head = 0
+        while head < queue.count {
+            let parentPid = queue[head]
+            head += 1
+            for child in childrenByParent[parentPid] ?? [] {
+                if visited.insert(child.pid).inserted {
+                    bfsOrder.append(child)
+                    queue.append(child.pid)
+                }
+            }
+        }
+        return bfsOrder.reversed()
+    }
+
     public static func findHostAppPid(
         for agentPid: Int32,
         guiAppPids: Set<Int32>,

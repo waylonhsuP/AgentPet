@@ -2335,4 +2335,148 @@ final class AgentPetCoreTests: XCTestCase {
         let modalActivity = TerminalInputInjector.parsePaneActivity(paneTail: usageModalScreen)
         XCTAssertTrue(modalActivity.isWaitingApproval)
     }
+
+    func testProcessTreeDescendantsBottomUpAndCycleSafe() {
+        let sample = """
+          PID  PPID COMM       ARGS
+          100     1 claude     claude
+          200   100 zsh        zsh -c sleep 117
+          300   200 sleep      sleep 117
+          201   100 node       node helper.js
+          999     1 other      other
+        """
+        let table = ProcessTreeResolver.parse(output: sample)
+        let desc = ProcessTreeResolver.descendants(of: 100, in: table).map(\.pid)
+        XCTAssertEqual(Set(desc), Set([200, 201, 300]))
+        XCTAssertFalse(desc.contains(100))
+        XCTAssertFalse(desc.contains(999))
+        // Deepest leaf (300) must appear BEFORE its parent (200) in bottom-up order.
+        XCTAssertLessThan(desc.firstIndex(of: 300) ?? Int.max, desc.firstIndex(of: 200) ?? -1)
+
+        // Cycle safety: A -> B -> A must terminate without looping infinitely.
+        let cyclic: [Int32: ProcessTreeNode] = [
+            10: ProcessTreeNode(pid: 10, ppid: 20, comm: "a", args: "a"),
+            20: ProcessTreeNode(pid: 20, ppid: 10, comm: "b", args: "b")
+        ]
+        XCTAssertEqual(ProcessTreeResolver.descendants(of: 10, in: cyclic).map(\.pid), [20])
+    }
+
+    func testManagedPTYTerminateReapsZombieAndKillsSeparateProcessGroupDescendants() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-pty-kill-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        func verifyTermination(force: Bool, trapTerm: Bool) throws {
+            let pidFile = tempDir.appendingPathComponent("grandchild-\(force ? "force" : "term").pid")
+            let trapPrefix = trapTerm ? "trap '' TERM; " : ""
+            // `zsh -m` enables job control so background `sleep 30` runs in its own separate process group.
+            let script = "\(trapPrefix)/bin/sleep 30 & echo $! > '\(pidFile.path)'; wait"
+            let spawned = ManagedPTYManager.shared.spawn(
+                providerId: "test",
+                executableURL: URL(fileURLWithPath: "/bin/zsh"),
+                arguments: ["-m", "-c", script],
+                directoryPath: tempDir.path
+            )
+            XCTAssertNil(spawned.errorMessage)
+            let session = try XCTUnwrap(spawned.session)
+
+            // Wait up to 2s for the grandchild PID file to appear.
+            var grandchildPid: Int32 = 0
+            let waitPidDeadline = Date().addingTimeInterval(2.0)
+            while Date() < waitPidDeadline {
+                if let raw = try? String(contentsOf: pidFile, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   let parsed = Int32(raw), parsed > 1 {
+                    grandchildPid = parsed
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.03)
+            }
+            XCTAssertGreaterThan(grandchildPid, 1, "Expected grandchild sleep process to start")
+            XCTAssertEqual(Darwin.kill(grandchildPid, 0), 0, "Grandchild should be alive before terminate")
+
+            let ok = ManagedPTYManager.shared.terminate(
+                pid: session.pid,
+                force: force,
+                waitForExitTimeout: force ? 2.0 : 3.0
+            )
+            XCTAssertTrue(ok)
+
+            // Leader PID must already be exited AND reaped (kill(pid, 0) returns -1/ESRCH; zombies return 0).
+            let leaderAlive = Darwin.kill(session.pid, 0) == 0
+            XCTAssertFalse(leaderAlive, "Leader PID \(session.pid) must be reaped with zero zombie (force=\(force))")
+
+            // Grandchild in separate process group must also be gone (allow brief kernel teardown up to 0.6s).
+            let gcDeadline = Date().addingTimeInterval(0.6)
+            while Date() < gcDeadline && Darwin.kill(grandchildPid, 0) == 0 {
+                Thread.sleep(forTimeInterval: 0.03)
+            }
+            let grandchildAlive = Darwin.kill(grandchildPid, 0) == 0
+            if grandchildAlive {
+                _ = Darwin.kill(grandchildPid, SIGKILL)
+            }
+            XCTAssertFalse(grandchildAlive, "Grandchild PID \(grandchildPid) must not remain as an orphan (force=\(force))")
+        }
+
+        try verifyTermination(force: true, trapTerm: false)
+        try verifyTermination(force: false, trapTerm: true)
+    }
+
+    func testControlServerWaitingApprovalStateConsistentAcrossAllEndpoints() throws {
+        let workerPid: Int32 = 78001
+        let approvalScreen = """
+        Bash command
+        rm -rf /tmp/demo
+        Do you want to proceed?
+        ❯ 1. Yes, allow once
+          2. No, cancel
+        Enter to confirm · Esc to cancel
+        """
+        let agent = AgentInstance(
+            pid: workerPid,
+            providerId: "claude",
+            cliDisplayName: "Claude Code",
+            theme: .claude,
+            cwd: "/Users/demo/repo",
+            projectLabel: "repo",
+            state: .waiting,
+            statusDetail: "等待確認",
+            statusSource: "claude-log",
+            lastActivity: Date()
+        )
+        let control = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [agent] },
+                isManagedPTY: { $0 == workerPid },
+                captureVisibleScreen: { $0 == workerPid ? approvalScreen : nil },
+                isProcessAlive: { $0 == workerPid }
+            )
+        )
+
+        let listRes = control.handle(request: .init(method: "GET", path: "/agents", body: Data()))
+        XCTAssertEqual(listRes.statusCode, 200)
+        let listJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: listRes.body) as? [String: Any])
+        let listed = try XCTUnwrap(listJSON["agents"] as? [[String: Any]])
+        XCTAssertEqual(listed.first?["state"] as? String, "waiting_approval")
+        XCTAssertEqual(listed.first?["isWaitingApproval"] as? Bool, true)
+
+        let outRes = control.handle(request: .init(method: "GET", path: "/agents/\(workerPid)/output", body: Data()))
+        XCTAssertEqual(outRes.statusCode, 200)
+        let outJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: outRes.body) as? [String: Any])
+        XCTAssertEqual(outJSON["state"] as? String, "waiting_approval")
+
+        let waitRes = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/wait",
+                body: try JSONSerialization.data(withJSONObject: ["pids": [Int(workerPid)], "timeoutSeconds": 5] as [String: Any])
+            )
+        )
+        XCTAssertEqual(waitRes.statusCode, 200)
+        let waitJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: waitRes.body) as? [String: Any])
+        let waitResults = try XCTUnwrap(waitJSON["results"] as? [[String: Any]])
+        XCTAssertEqual(waitResults.first?["state"] as? String, "waiting_approval")
+        XCTAssertEqual(waitResults.first?["reason"] as? String, "waiting_approval")
+    }
 }

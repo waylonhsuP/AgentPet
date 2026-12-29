@@ -270,7 +270,11 @@ public final class AgentControlService: @unchecked Sendable {
                     AgentLauncher.launch(request)
                 },
                 terminateManagedPTY: { pid, force in
-                    ManagedPTYManager.shared.terminate(pid: pid, force: force)
+                    ManagedPTYManager.shared.terminate(
+                        pid: pid,
+                        force: force,
+                        waitForExitTimeout: force ? 2.0 : 3.0
+                    )
                 },
                 loadHistory: { agent, limit in
                     ChatTranscriptReader.loadHistory(for: agent, maxMessages: limit)
@@ -365,7 +369,7 @@ public final class AgentControlService: @unchecked Sendable {
             var effectiveState = agent.state.rawValue
             var effectiveDetail = agent.statusDetail
             if waitingApproval {
-                effectiveState = AgentState.waiting.rawValue
+                effectiveState = "waiting_approval"
                 if let d = liveActivity?.detailText, !d.isEmpty {
                     effectiveDetail = d
                 }
@@ -377,7 +381,7 @@ public final class AgentControlService: @unchecked Sendable {
                 case .idlePrompt:
                     effectiveState = AgentState.idle.rawValue
                 case .waitingApproval(let d):
-                    effectiveState = AgentState.waiting.rawValue
+                    effectiveState = "waiting_approval"
                     if !d.isEmpty { effectiveDetail = d }
                 case .unknown:
                     break
@@ -709,7 +713,7 @@ public final class AgentControlService: @unchecked Sendable {
 
         var effectiveState = agent.state.rawValue
         if waitingApproval {
-            effectiveState = AgentState.waiting.rawValue
+            effectiveState = "waiting_approval"
         } else if let liveActivity {
             switch liveActivity.kind {
             case .working:
@@ -717,7 +721,7 @@ public final class AgentControlService: @unchecked Sendable {
             case .idlePrompt:
                 effectiveState = AgentState.idle.rawValue
             case .waitingApproval:
-                effectiveState = AgentState.waiting.rawValue
+                effectiveState = "waiting_approval"
             case .unknown:
                 break
             }

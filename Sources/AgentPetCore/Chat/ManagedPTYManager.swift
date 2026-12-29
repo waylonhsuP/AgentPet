@@ -29,6 +29,8 @@ public final class ManagedPTYSession: @unchecked Sendable {
     private var inFlightWrites: Int = 0
     private var pendingCloseFD: Int32 = -1
     private var reaped: Bool = false
+    private var reapScheduled: Bool = false
+    private var shutdownDescendants: [ProcessTreeNode] = []
     private let onExit: ((Int32) -> Void)?
 
     init(
@@ -143,41 +145,199 @@ public final class ManagedPTYSession: @unchecked Sendable {
         return writeRawBytes(bytes)
     }
 
-    /// Terminates the entire child process group (`-pid`) and closes the PTY master descriptor.
-    public func terminate(force: Bool = false) {
-        signalProcessGroupIfAlive(force ? SIGKILL : SIGTERM)
+    /// Terminates the entire child process tree (including descendants in separate process groups),
+    /// closes the PTY master descriptor, and guarantees the child PID is reaped (zero zombies/orphans).
+    /// When `waitForExitTimeout > 0` (recommended on background threads such as the HTTP control API),
+    /// waits synchronously until the child exits and is reaped (escalating SIGTERM -> SIGKILL after 1.2s).
+    public func terminate(force: Bool = false, waitForExitTimeout: TimeInterval = 0) {
+        let initialDescendants = captureDescendants()
+        let sig: Int32 = force ? SIGKILL : SIGTERM
+
+        // Signal descendants BEFORE signaling `pid` while parent-child links are still intact,
+        // preventing sub-process-group tools (e.g. Bash `zsh` + `sleep`) from escaping as orphans.
+        signalDescendants(initialDescendants, signal: sig)
+        signalProcessGroupIfAlive(sig)
+        if force {
+            signalTrackedStragglers(initialDescendants, signal: SIGKILL)
+        }
         markExitedAndClose()
 
-        if !force && pid > 1 {
-            // One-shot 1.2s follow-up keeps `self` alive briefly so `reaped` guards against PID reuse
-            // while ensuring a child that traps SIGTERM still gets SIGKILLed.
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) {
-                self.forceKillIfAliveSync()
+        guard pid > 1 else { return }
+
+        if force {
+            if waitForExitTimeout > 0 {
+                _ = reapUntilExited(timeout: waitForExitTimeout)
+                signalTrackedStragglers(initialDescendants, signal: SIGKILL)
+            } else {
+                _ = checkAndReapIfExited()
+            }
+            if !checkAndReapIfExited() {
+                scheduleGuaranteedReap()
+            }
+            return
+        }
+
+        // Graceful SIGTERM path: allow brief grace window, then escalate to SIGKILL on any survivors
+        // (both the leader and any descendant that outlived it or moved into its own process group).
+        if waitForExitTimeout > 0 {
+            let graceWindow = min(1.2, waitForExitTimeout)
+            let deadline = Date().addingTimeInterval(waitForExitTimeout)
+            let exitedGracefully = reapUntilExited(timeout: graceWindow)
+            if !exitedGracefully {
+                forceKillTreeSync(trackedDescendants: initialDescendants)
+                let remaining = max(0.05, deadline.timeIntervalSinceNow)
+                _ = reapUntilExited(timeout: remaining)
+            } else if !initialDescendants.isEmpty {
+                // Give cooperative descendants a tiny window to finish exiting after leader exited,
+                // then SIGKILL any orphaned stragglers that ignored SIGTERM.
+                Thread.sleep(forTimeInterval: 0.08)
+                signalTrackedStragglers(initialDescendants, signal: SIGKILL)
+            }
+            if !checkAndReapIfExited() {
+                scheduleGuaranteedReap()
             }
         } else {
-            _ = checkAndReapIfExited()
+            scheduleGuaranteedReap()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) {
+                self.forceKillTreeSync(trackedDescendants: initialDescendants)
+                self.scheduleGuaranteedReap()
+            }
         }
     }
 
     /// Synchronous shutdown helper used during app termination so zero background processes remain.
     func terminateSyncForShutdown() {
+        let descendants = captureDescendants()
+        lifecycleLock.lock()
+        shutdownDescendants = descendants
+        lifecycleLock.unlock()
+        signalDescendants(descendants, signal: SIGTERM)
         signalProcessGroupIfAlive(SIGTERM)
         markExitedAndClose()
     }
 
     func forceKillIfAliveSync() {
         lifecycleLock.lock()
-        defer { lifecycleLock.unlock() }
-        guard pid > 1, !reaped else { return }
-        if reapLocked() { return }
-        if Darwin.kill(pid, 0) == 0 || errno == EPERM {
-            _ = Darwin.kill(-pid, SIGKILL)
-            _ = Darwin.kill(pid, SIGKILL)
-            _ = reapLocked()
+        let tracked = shutdownDescendants
+        shutdownDescendants = []
+        lifecycleLock.unlock()
+        forceKillTreeSync(trackedDescendants: tracked)
+        _ = reapUntilExited(timeout: 0.25)
+    }
+
+    // MARK: - Private Lifecycle & Process-Tree Helpers
+
+    private func captureDescendants() -> [ProcessTreeNode] {
+        lifecycleLock.lock()
+        let alreadyReaped = reaped || pid <= 1
+        lifecycleLock.unlock()
+        guard !alreadyReaped else { return [] }
+        let table = ProcessTreeResolver.captureTable()
+        return ProcessTreeResolver.descendants(of: pid, in: table)
+    }
+
+    private func signalDescendants(_ nodes: [ProcessTreeNode], signal sig: Int32) {
+        guard !nodes.isEmpty else { return }
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let selfPgid = Darwin.getpgrp()
+        var signaledGroups = Set<Int32>()
+
+        for node in nodes {
+            let targetPid = node.pid
+            guard targetPid > 1, targetPid != pid, targetPid != selfPid else { continue }
+            let pgid = Darwin.getpgid(targetPid)
+            if pgid == targetPid, pgid > 1, pgid != selfPgid, pgid != pid, signaledGroups.insert(pgid).inserted {
+                _ = Darwin.kill(-pgid, sig)
+            }
+            _ = Darwin.kill(targetPid, sig)
         }
     }
 
-    // MARK: - Private Lifecycle Helpers
+    private func signalTrackedStragglers(_ tracked: [ProcessTreeNode], signal sig: Int32) {
+        let freshTable = ProcessTreeResolver.captureTable()
+        var targetsByPid: [Int32: ProcessTreeNode] = [:]
+
+        // 1. Any current descendants still attached under `pid`.
+        if !checkAndReapIfExited() {
+            for node in ProcessTreeResolver.descendants(of: pid, in: freshTable) {
+                targetsByPid[node.pid] = node
+            }
+        }
+        // 2. Any previously snapshotted descendant still alive with matching `comm` (even if reparented to PID 1).
+        for prev in tracked {
+            if let current = freshTable[prev.pid], current.comm == prev.comm {
+                targetsByPid[current.pid] = current
+            }
+        }
+
+        guard !targetsByPid.isEmpty else { return }
+        // Preserve bottom-up ordering from `tracked`, plus any newly discovered descendants.
+        var ordered: [ProcessTreeNode] = []
+        var seen = Set<Int32>()
+        for prev in tracked {
+            if let live = targetsByPid[prev.pid], seen.insert(live.pid).inserted {
+                ordered.append(live)
+            }
+        }
+        for node in targetsByPid.values where seen.insert(node.pid).inserted {
+            ordered.append(node)
+        }
+        signalDescendants(ordered, signal: sig)
+    }
+
+    private func forceKillTreeSync(trackedDescendants: [ProcessTreeNode]) {
+        signalTrackedStragglers(trackedDescendants, signal: SIGKILL)
+
+        lifecycleLock.lock()
+        let shouldKillLeader = pid > 1 && !reaped && !reapLocked()
+        if shouldKillLeader {
+            if Darwin.kill(pid, 0) == 0 || errno == EPERM {
+                _ = Darwin.kill(-pid, SIGKILL)
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+            _ = reapLocked()
+        }
+        lifecycleLock.unlock()
+
+        signalTrackedStragglers(trackedDescendants, signal: SIGKILL)
+    }
+
+    @discardableResult
+    private func reapUntilExited(timeout: TimeInterval) -> Bool {
+        if checkAndReapIfExited() { return true }
+        let deadline = Date().addingTimeInterval(max(0, timeout))
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+            if checkAndReapIfExited() { return true }
+        }
+        return checkAndReapIfExited()
+    }
+
+    private func scheduleGuaranteedReap() {
+        lifecycleLock.lock()
+        if reaped || reapScheduled || pid <= 1 {
+            lifecycleLock.unlock()
+            return
+        }
+        if reapLocked() {
+            lifecycleLock.unlock()
+            return
+        }
+        reapScheduled = true
+        lifecycleLock.unlock()
+
+        pollReapAsync(attempt: 0)
+    }
+
+    private func pollReapAsync(attempt: Int) {
+        let delay: TimeInterval = attempt < 25 ? 0.02 : (attempt < 65 ? 0.1 : 0.5)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+            if self.checkAndReapIfExited() { return }
+            if attempt < 180 {
+                self.pollReapAsync(attempt: attempt + 1)
+            }
+        }
+    }
 
     private func reapLocked() -> Bool {
         if reaped { return true }
@@ -336,7 +496,9 @@ public final class ManagedPTYSession: @unchecked Sendable {
             closeOrDeferMasterFD(fd)
         }
 
-        _ = checkAndReapIfExited()
+        if !checkAndReapIfExited() {
+            scheduleGuaranteedReap()
+        }
 
         if !alreadyExited {
             onExit?(pid)
@@ -482,13 +644,13 @@ public final class ManagedPTYManager: @unchecked Sendable {
     }
 
     @discardableResult
-    public func terminate(pid: Int32, force: Bool = false) -> Bool {
+    public func terminate(pid: Int32, force: Bool = false, waitForExitTimeout: TimeInterval = 0) -> Bool {
         lock.lock()
         let direct = sessionsByPid.removeValue(forKey: pid)
         lock.unlock()
 
         if let direct {
-            direct.terminate(force: force)
+            direct.terminate(force: force, waitForExitTimeout: waitForExitTimeout)
             return true
         }
 
@@ -506,7 +668,7 @@ public final class ManagedPTYManager: @unchecked Sendable {
         lock.unlock()
 
         if let matched {
-            matched.terminate(force: force)
+            matched.terminate(force: force, waitForExitTimeout: waitForExitTimeout)
             return true
         }
         return false
