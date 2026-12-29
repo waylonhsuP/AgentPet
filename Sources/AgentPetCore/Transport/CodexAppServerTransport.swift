@@ -117,9 +117,9 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
             threadId = id
         }
 
-        lock.lock()
-        _sessionId = threadId
-        lock.unlock()
+        lock.withLock {
+            _sessionId = threadId
+        }
 
         continuation.yield(.sessionReady(sessionId: threadId, transcriptPath: nil))
 
@@ -153,12 +153,12 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
     }
 
     public func respondApproval(requestId: String, allow: Bool) async throws {
-        lock.lock()
-        guard let rpcId = pendingApprovals.removeValue(forKey: requestId) else {
-            lock.unlock()
-            throw WorkerTransportError.approvalNotPending(requestId)
+        let rpcId: JSONValueBox = try lock.withLock {
+            guard let id = pendingApprovals.removeValue(forKey: requestId) else {
+                throw WorkerTransportError.approvalNotPending(requestId)
+            }
+            return id
         }
-        lock.unlock()
 
         try client.sendResultResponse(
             id: rpcId,
@@ -168,10 +168,10 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
     }
 
     public func stop(force: Bool) async throws {
-        lock.lock()
-        _stopped = true
-        pendingApprovals.removeAll()
-        lock.unlock()
+        lock.withLock {
+            _stopped = true
+            pendingApprovals.removeAll()
+        }
 
         await client.stop(force: force)
         continuation.finish()

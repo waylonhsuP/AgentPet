@@ -66,11 +66,11 @@ public final class LegacyPTYTransport: AgentWorkerTransport, @unchecked Sendable
             throw WorkerTransportError.protocolError(result.errorMessage ?? "內建 PTY 啟動失敗")
         }
 
-        lock.lock()
-        _pid = launchedPid
-        _sessionId = result.cliSessionId ?? result.sessionName
-        _stopped = false
-        lock.unlock()
+        lock.withLock {
+            _pid = launchedPid
+            _sessionId = result.cliSessionId ?? result.sessionName
+            _stopped = false
+        }
 
         if let sid = result.cliSessionId ?? result.sessionName {
             continuation.yield(.sessionReady(sessionId: sid, transcriptPath: nil))
@@ -102,10 +102,11 @@ public final class LegacyPTYTransport: AgentWorkerTransport, @unchecked Sendable
     }
 
     public func stop(force: Bool) async throws {
-        lock.lock()
-        let targetPid = _pid
-        _stopped = true
-        lock.unlock()
+        let targetPid: Int32? = lock.withLock {
+            let p = _pid
+            _stopped = true
+            return p
+        }
 
         if let targetPid {
             _ = ManagedPTYManager.shared.terminate(

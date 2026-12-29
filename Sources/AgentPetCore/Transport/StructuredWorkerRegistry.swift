@@ -153,7 +153,9 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
     private let transportFactory: TransportFactory
 
     public init(transportFactory: TransportFactory? = nil) {
-        self.transportFactory = transportFactory ?? Self.defaultTransportFactory
+        self.transportFactory = transportFactory ?? { providerId, resumeId in
+            try Self.defaultTransportFactory(providerId: providerId, resumeSessionId: resumeId)
+        }
     }
 
     /// Default factory creating the provider-appropriate structured transport.
@@ -174,22 +176,20 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
     @discardableResult
     public func addChangeObserver(_ observer: @escaping @Sendable () -> Void) -> UUID {
         let token = UUID()
-        lock.lock()
-        onChangeObservers[token] = observer
-        lock.unlock()
+        lock.withLock {
+            onChangeObservers[token] = observer
+        }
         return token
     }
 
     public func removeChangeObserver(_ token: UUID) {
-        lock.lock()
-        onChangeObservers.removeValue(forKey: token)
-        lock.unlock()
+        lock.withLock {
+            _ = onChangeObservers.removeValue(forKey: token)
+        }
     }
 
     private func notifyObservers() {
-        lock.lock()
-        let observers = Array(onChangeObservers.values)
-        lock.unlock()
+        let observers = lock.withLock { Array(onChangeObservers.values) }
         for observer in observers {
             observer()
         }
@@ -230,10 +230,10 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
             entry.messages.append(ChatMessage(role: .user, text: prompt, timestamp: now))
         }
 
-        lock.lock()
-        entriesByPid[pid] = entry
-        let initialSnapshot = entry.snapshot()
-        lock.unlock()
+        let initialSnapshot: StructuredWorkerSnapshot = lock.withLock {
+            entriesByPid[pid] = entry
+            return entry.snapshot()
+        }
 
         entry.eventTask = Task.detached(priority: .utility) { [weak self, weak entry] in
             for await event in transport.events {
@@ -253,32 +253,29 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        lock.lock()
-        guard let entry = entriesByPid[pid], !entry.exited else {
-            lock.unlock()
-            throw WorkerTransportError.alreadyStopped
+        let transport: any AgentWorkerTransport = try lock.withLock {
+            guard let entry = entriesByPid[pid], !entry.exited else {
+                throw WorkerTransportError.alreadyStopped
+            }
+            entry.messages.append(ChatMessage(role: .user, text: trimmed, timestamp: Date()))
+            entry.streamingText = ""
+            entry.state = .working
+            entry.statusDetail = "思考回覆中"
+            entry.lastActivity = Date()
+            return entry.transport
         }
-        let transport = entry.transport
-        entry.messages.append(ChatMessage(role: .user, text: trimmed, timestamp: Date()))
-        entry.streamingText = ""
-        entry.state = .working
-        entry.statusDetail = "思考回覆中"
-        entry.lastActivity = Date()
-        lock.unlock()
 
         notifyObservers()
         try await transport.send(prompt: trimmed)
     }
 
     public func respondApproval(pid: Int32, requestId: String, allow: Bool) async throws {
-        lock.lock()
-        guard let entry = entriesByPid[pid], !entry.exited else {
-            lock.unlock()
-            throw WorkerTransportError.alreadyStopped
+        let (entry, transport, currentPending): (Entry, any AgentWorkerTransport, ApprovalRequest?) = try lock.withLock {
+            guard let entry = entriesByPid[pid], !entry.exited else {
+                throw WorkerTransportError.alreadyStopped
+            }
+            return (entry, entry.transport, entry.pendingApproval)
         }
-        let transport = entry.transport
-        let currentPending = entry.pendingApproval
-        lock.unlock()
 
         if let currentPending, currentPending.id != requestId {
             throw WorkerTransportError.approvalNotPending(requestId)
@@ -286,34 +283,34 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
 
         try await transport.respondApproval(requestId: requestId, allow: allow)
 
-        lock.lock()
-        if entry.pendingApproval?.id == requestId {
-            entry.pendingApproval = nil
+        lock.withLock {
+            if entry.pendingApproval?.id == requestId {
+                entry.pendingApproval = nil
+            }
+            entry.state = allow ? .working : .idle
+            entry.statusDetail = allow ? "使用者已核准，繼續執行中" : "使用者已拒絕此操作"
+            entry.lastActivity = Date()
         }
-        entry.state = allow ? .working : .idle
-        entry.statusDetail = allow ? "使用者已核准，繼續執行中" : "使用者已拒絕此操作"
-        entry.lastActivity = Date()
-        lock.unlock()
 
         notifyObservers()
     }
 
     @discardableResult
     public func stop(pid: Int32, force: Bool = false) async -> Bool {
-        lock.lock()
-        guard let entry = entriesByPid.removeValue(forKey: pid) else {
-            lock.unlock()
-            return false
+        let removed: (transport: any AgentWorkerTransport, task: Task<Void, Never>?)? = lock.withLock {
+            guard let entry = entriesByPid.removeValue(forKey: pid) else {
+                return nil
+            }
+            entry.exited = true
+            entry.pendingApproval = nil
+            let task = entry.eventTask
+            entry.eventTask = nil
+            return (entry.transport, task)
         }
-        entry.exited = true
-        entry.pendingApproval = nil
-        let transport = entry.transport
-        let task = entry.eventTask
-        entry.eventTask = nil
-        lock.unlock()
+        guard let removed else { return false }
 
-        try? await transport.stop(force: force)
-        task?.cancel()
+        try? await removed.transport.stop(force: force)
+        removed.task?.cancel()
         notifyObservers()
         return true
     }
@@ -525,11 +522,13 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         }
     }
 
+    private final class BlockingResultBox<T>: @unchecked Sendable {
+        var value: Result<T, Error>?
+        init() {}
+    }
+
     private func runBlocking<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) -> Result<T, Error> {
-        final class Box: @unchecked Sendable {
-            var value: Result<T, Error>?
-        }
-        let box = Box()
+        let box = BlockingResultBox<T>()
         let sem = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
             do {

@@ -155,15 +155,14 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
         params: [String: Any],
         timeout: TimeInterval = 30.0
     ) async throws -> JSONValueBox {
-        lock.lock()
-        guard !_stopped, process?.isRunning == true else {
-            lock.unlock()
-            throw WorkerTransportError.alreadyStopped
+        let (reqId, key): (Int, String) = try lock.withLock {
+            guard !_stopped, process?.isRunning == true else {
+                throw WorkerTransportError.alreadyStopped
+            }
+            let id = nextId
+            nextId += 1
+            return (id, JSONValueBox(id).idKey)
         }
-        let reqId = nextId
-        nextId += 1
-        let key = JSONValueBox(reqId).idKey
-        lock.unlock()
 
         let envelope: [String: Any] = [
             "jsonrpc": "2.0",
@@ -173,21 +172,20 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
         ]
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<JSONValueBox, Error>) in
-            lock.lock()
-            if _stopped {
-                lock.unlock()
+            let wasStopped: Bool = lock.withLock {
+                if _stopped { return true }
+                pendingRequests[key] = cont
+                return false
+            }
+            if wasStopped {
                 cont.resume(throwing: WorkerTransportError.alreadyStopped)
                 return
             }
-            pendingRequests[key] = cont
-            lock.unlock()
 
             do {
                 try writeJSONLine(envelope)
             } catch {
-                lock.lock()
-                let removed = pendingRequests.removeValue(forKey: key)
-                lock.unlock()
+                let removed = lock.withLock { pendingRequests.removeValue(forKey: key) }
                 removed?.resume(throwing: error)
                 return
             }
@@ -195,9 +193,7 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
             if timeout > 0 {
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
                     guard let self else { return }
-                    self.lock.lock()
-                    let timedOut = self.pendingRequests.removeValue(forKey: key)
-                    self.lock.unlock()
+                    let timedOut = self.lock.withLock { self.pendingRequests.removeValue(forKey: key) }
                     timedOut?.resume(throwing: WorkerTransportError.timeout("\(method) 逾時（\(Int(timeout))s）"))
                 }
             }
@@ -235,17 +231,18 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
     }
 
     public func stop(force: Bool) async {
-        lock.lock()
-        let proc = process
-        let inPipe = stdinPipe
-        _stopped = true
-        lock.unlock()
+        let (proc, inPipe): (Process?, Pipe?) = lock.withLock {
+            let p = process
+            let pipe = stdinPipe
+            _stopped = true
+            return (p, pipe)
+        }
 
         failAllPending(with: WorkerTransportError.alreadyStopped)
 
-        writeLock.lock()
-        try? inPipe?.fileHandleForWriting.close()
-        writeLock.unlock()
+        writeLock.withLock {
+            try? inPipe?.fileHandleForWriting.close()
+        }
 
         if let proc {
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in

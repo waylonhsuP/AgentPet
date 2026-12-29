@@ -127,21 +127,20 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        lock.lock()
-        if _started {
-            lock.unlock()
-            return
+        let alreadyStarted: Bool = lock.withLock {
+            if _started { return true }
+            _started = true
+            _stopped = false
+            if let effectiveSid, _sessionId == nil {
+                _sessionId = effectiveSid
+            }
+            self.process = proc
+            self.stdinPipe = inPipe
+            self.stdoutPipe = outPipe
+            self.stderrPipe = errPipe
+            return false
         }
-        _started = true
-        _stopped = false
-        if let effectiveSid, _sessionId == nil {
-            _sessionId = effectiveSid
-        }
-        self.process = proc
-        self.stdinPipe = inPipe
-        self.stdoutPipe = outPipe
-        self.stderrPipe = errPipe
-        lock.unlock()
+        if alreadyStarted { return }
 
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
@@ -166,36 +165,31 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             guard let self else { return }
             self.flushStdoutRemainder()
             let code = finishedProc.terminationStatus
-            self.lock.lock()
-            let alreadyStopped = self._stopped
-            self._stopped = true
-            self.stdoutPipe?.fileHandleForReading.readabilityHandler = nil
-            self.stderrPipe?.fileHandleForReading.readabilityHandler = nil
-            self.lock.unlock()
-            if !alreadyStopped || code != 0 {
-                self.continuation.yield(.exited(exitCode: code))
-            } else {
-                self.continuation.yield(.exited(exitCode: code))
+            self.lock.withLock {
+                self._stopped = true
+                self.stdoutPipe?.fileHandleForReading.readabilityHandler = nil
+                self.stderrPipe?.fileHandleForReading.readabilityHandler = nil
             }
+            self.continuation.yield(.exited(exitCode: code))
             self.continuation.finish()
         }
 
         do {
             try proc.run()
         } catch {
-            lock.lock()
-            _started = false
-            _stopped = true
-            self.process = nil
-            lock.unlock()
+            lock.withLock {
+                _started = false
+                _stopped = true
+                self.process = nil
+            }
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
             throw WorkerTransportError.protocolError("無法啟動 claude stream-json：\(error.localizedDescription)")
         }
 
-        lock.lock()
-        _pid = proc.processIdentifier
-        lock.unlock()
+        lock.withLock {
+            _pid = proc.processIdentifier
+        }
 
         if let initialPrompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !initialPrompt.isEmpty {
             try await send(prompt: initialPrompt)
@@ -220,9 +214,9 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     }
 
     public func respondApproval(requestId: String, allow: Bool) async throws {
-        lock.lock()
-        let pendingInput = pendingControlRequests.removeValue(forKey: requestId)
-        lock.unlock()
+        let pendingInput: [String: Any]? = lock.withLock {
+            pendingControlRequests.removeValue(forKey: requestId)
+        }
 
         if let pendingInput {
             let decisionBody: [String: Any]
@@ -257,17 +251,18 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     }
 
     public func stop(force: Bool) async throws {
-        lock.lock()
-        let proc = process
-        let inPipe = stdinPipe
-        _stopped = true
-        pendingControlRequests.removeAll()
-        lock.unlock()
+        let (proc, inPipe): (Process?, Pipe?) = lock.withLock {
+            let p = process
+            let pipe = stdinPipe
+            _stopped = true
+            pendingControlRequests.removeAll()
+            return (p, pipe)
+        }
 
         // Close stdin first to signal clean EOF before sending signals.
-        writeLock.lock()
-        try? inPipe?.fileHandleForWriting.close()
-        writeLock.unlock()
+        writeLock.withLock {
+            try? inPipe?.fileHandleForWriting.close()
+        }
 
         if let proc {
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in

@@ -137,9 +137,9 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
             resolvedSessionId = sid
         }
 
-        lock.lock()
-        _sessionId = resolvedSessionId
-        lock.unlock()
+        lock.withLock {
+            _sessionId = resolvedSessionId
+        }
 
         if let model = model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
             _ = try? await client.sendRequest(
@@ -184,18 +184,11 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
                     ] as [String: Any],
                     timeout: 0 // Turn duration is unbounded (can wait for human approval)
                 )
-                let stopReason = (resultBox.dictionary?["stopReason"] as? String) ?? ""
                 let directText = (resultBox.dictionary?["result"] as? String) ?? ""
                 self.continuation.yield(.turnCompleted(result: directText))
-                if stopReason != "cancelled" {
-                    self.continuation.yield(.stateChanged(.idle))
-                } else {
-                    self.continuation.yield(.stateChanged(.idle))
-                }
+                self.continuation.yield(.stateChanged(.idle))
             } catch {
-                self.lock.lock()
-                let stopped = self._stopped
-                self.lock.unlock()
+                let stopped = self.lock.withLock { self._stopped }
                 if !stopped {
                     self.continuation.yield(.turnCompleted(result: "（ACP 錯誤：\(error.localizedDescription)）"))
                     self.continuation.yield(.stateChanged(.idle))
@@ -203,18 +196,18 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
             }
         }
 
-        lock.lock()
-        activePromptTask = task
-        lock.unlock()
+        lock.withLock {
+            activePromptTask = task
+        }
     }
 
     public func respondApproval(requestId: String, allow: Bool) async throws {
-        lock.lock()
-        guard let pending = pendingPermissions.removeValue(forKey: requestId) else {
-            lock.unlock()
-            throw WorkerTransportError.approvalNotPending(requestId)
+        let pending: PendingPermission = try lock.withLock {
+            guard let item = pendingPermissions.removeValue(forKey: requestId) else {
+                throw WorkerTransportError.approvalNotPending(requestId)
+            }
+            return item
         }
-        lock.unlock()
 
         let outcome: [String: Any]
         if allow, let allowId = pending.allowOptionId {
@@ -238,12 +231,13 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
     }
 
     public func stop(force: Bool) async throws {
-        lock.lock()
-        _stopped = true
-        let task = activePromptTask
-        activePromptTask = nil
-        pendingPermissions.removeAll()
-        lock.unlock()
+        let task: Task<Void, Never>? = lock.withLock {
+            _stopped = true
+            let current = activePromptTask
+            activePromptTask = nil
+            pendingPermissions.removeAll()
+            return current
+        }
 
         task?.cancel()
         await client.stop(force: force)
