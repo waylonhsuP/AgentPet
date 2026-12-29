@@ -108,19 +108,22 @@ public struct ManagedSessionSummary: Equatable, Sendable {
     public let providerId: String
     public let directoryPath: String
     public let ownerPid: Int32?
+    public let cliSessionId: String?
 
     public init(
         pid: Int32,
         sessionId: String,
         providerId: String,
         directoryPath: String,
-        ownerPid: Int32? = nil
+        ownerPid: Int32? = nil,
+        cliSessionId: String? = nil
     ) {
         self.pid = pid
         self.sessionId = sessionId
         self.providerId = providerId
         self.directoryPath = directoryPath
         self.ownerPid = ownerPid
+        self.cliSessionId = cliSessionId
     }
 }
 
@@ -166,6 +169,7 @@ public final class AgentControlService: @unchecked Sendable {
     public struct Dependencies: Sendable {
         public var listMonitorAgents: @Sendable () -> [AgentInstance]
         public var triggerScan: @Sendable () -> Void
+        public var onAgentTerminated: @Sendable (Int32) -> Void
         public var activeManagedSessions: @Sendable () -> [ManagedSessionSummary]
         public var isManagedPTY: @Sendable (Int32) -> Bool
         public var captureVisibleScreen: @Sendable (Int32) -> String?
@@ -181,6 +185,7 @@ public final class AgentControlService: @unchecked Sendable {
         public init(
             listMonitorAgents: @escaping @Sendable () -> [AgentInstance],
             triggerScan: @escaping @Sendable () -> Void = {},
+            onAgentTerminated: @escaping @Sendable (Int32) -> Void = { _ in },
             activeManagedSessions: @escaping @Sendable () -> [ManagedSessionSummary] = { [] },
             isManagedPTY: @escaping @Sendable (Int32) -> Bool = { _ in false },
             captureVisibleScreen: @escaping @Sendable (Int32) -> String? = { _ in nil },
@@ -207,6 +212,7 @@ public final class AgentControlService: @unchecked Sendable {
         ) {
             self.listMonitorAgents = listMonitorAgents
             self.triggerScan = triggerScan
+            self.onAgentTerminated = onAgentTerminated
             self.activeManagedSessions = activeManagedSessions
             self.isManagedPTY = isManagedPTY
             self.captureVisibleScreen = captureVisibleScreen
@@ -230,6 +236,12 @@ public final class AgentControlService: @unchecked Sendable {
                         monitor?.scanOnce()
                     }
                 },
+                onAgentTerminated: { [weak monitor] pid in
+                    Task { @MainActor in
+                        monitor?.removeAgent(pid: pid)
+                        monitor?.scanOnce()
+                    }
+                },
                 activeManagedSessions: {
                     ManagedPTYManager.shared.activeSessions().map {
                         ManagedSessionSummary(
@@ -237,7 +249,8 @@ public final class AgentControlService: @unchecked Sendable {
                             sessionId: $0.sessionId,
                             providerId: $0.providerId,
                             directoryPath: $0.directoryPath,
-                            ownerPid: $0.ownerPid
+                            ownerPid: $0.ownerPid,
+                            cliSessionId: $0.cliSessionId
                         )
                     }
                 },
@@ -268,6 +281,9 @@ public final class AgentControlService: @unchecked Sendable {
 
     public let configuration: Configuration
     private let deps: Dependencies
+    private let terminatedLock = NSLock()
+    private var recentlyTerminatedPids: [Int32: Date] = [:]
+    private static let terminatedRetentionSeconds: TimeInterval = 5.0
 
     public init(dependencies: Dependencies, configuration: Configuration = Configuration()) {
         self.deps = dependencies
@@ -358,12 +374,12 @@ public final class AgentControlService: @unchecked Sendable {
                 case .working(let d):
                     effectiveState = AgentState.working.rawValue
                     if !d.isEmpty { effectiveDetail = d }
-                case .idlePrompt where agent.state != .working:
+                case .idlePrompt:
                     effectiveState = AgentState.idle.rawValue
                 case .waitingApproval(let d):
                     effectiveState = AgentState.waiting.rawValue
                     if !d.isEmpty { effectiveDetail = d }
-                case .unknown, .idlePrompt:
+                case .unknown:
                     break
                 }
             }
@@ -441,6 +457,8 @@ public final class AgentControlService: @unchecked Sendable {
         }
 
         let sessionId = launchResult.sessionName ?? "ap-pty-\(pid)"
+        let cliSessionId = launchResult.cliSessionId
+        clearTerminated(pid: pid)
         deps.triggerScan()
 
         let trimmedPrompt = body.initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -464,6 +482,7 @@ public final class AgentControlService: @unchecked Sendable {
                 ok: true,
                 pid: pid,
                 sessionId: sessionId,
+                cliSessionId: cliSessionId,
                 ownerPid: managerPid,
                 state: initialState,
                 promptSent: false,
@@ -486,6 +505,7 @@ public final class AgentControlService: @unchecked Sendable {
                     ok: true,
                     pid: pid,
                     sessionId: sessionId,
+                    cliSessionId: cliSessionId,
                     ownerPid: managerPid,
                     state: "exited",
                     promptSent: false,
@@ -505,6 +525,7 @@ public final class AgentControlService: @unchecked Sendable {
                             ok: true,
                             pid: pid,
                             sessionId: sessionId,
+                            cliSessionId: cliSessionId,
                             ownerPid: managerPid,
                             state: "waiting_approval",
                             promptSent: false,
@@ -531,6 +552,7 @@ public final class AgentControlService: @unchecked Sendable {
                 ok: true,
                 pid: pid,
                 sessionId: sessionId,
+                cliSessionId: cliSessionId,
                 ownerPid: managerPid,
                 state: "exited",
                 promptSent: false,
@@ -549,6 +571,7 @@ public final class AgentControlService: @unchecked Sendable {
                     ok: true,
                     pid: pid,
                     sessionId: sessionId,
+                    cliSessionId: cliSessionId,
                     ownerPid: managerPid,
                     state: "waiting_approval",
                     promptSent: false,
@@ -575,6 +598,7 @@ public final class AgentControlService: @unchecked Sendable {
             ok: true,
             pid: pid,
             sessionId: sessionId,
+            cliSessionId: cliSessionId,
             ownerPid: managerPid,
             state: "working",
             promptSent: true,
@@ -669,12 +693,32 @@ public final class AgentControlService: @unchecked Sendable {
             )
         }
 
-        let screen: String? = includeScreen ? deps.captureVisibleScreen(pid) : nil
+        let isManaged = deps.isManagedPTY(pid)
+        let liveScreen: String? = isManaged ? deps.captureVisibleScreen(pid) : nil
+        let liveActivity = liveScreen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
+        let waitingApproval = isWaitingApproval(agent: agent, liveActivity: liveActivity)
+
+        var effectiveState = agent.state.rawValue
+        if waitingApproval {
+            effectiveState = AgentState.waiting.rawValue
+        } else if let liveActivity {
+            switch liveActivity.kind {
+            case .working:
+                effectiveState = AgentState.working.rawValue
+            case .idlePrompt:
+                effectiveState = AgentState.idle.rawValue
+            case .waitingApproval:
+                effectiveState = AgentState.waiting.rawValue
+            case .unknown:
+                break
+            }
+        }
+
+        let returnedScreen: String? = includeScreen ? liveScreen : nil
         let promptDTO: InteractivePromptDTO?
         let liveActivityDTO: LiveActivityDTO?
-        if let screen {
-            let activity = TerminalInputInjector.parsePaneActivity(paneTail: screen)
-            promptDTO = (activity.interactivePrompt ?? TerminalInputInjector.parseInteractivePrompt(paneTail: screen))
+        if let returnedScreen, let activity = liveActivity {
+            promptDTO = (activity.interactivePrompt ?? TerminalInputInjector.parseInteractivePrompt(paneTail: returnedScreen))
                 .map(InteractivePromptDTO.init)
             liveActivityDTO = LiveActivityDTO(
                 kind: Self.activityKindLabel(activity.kind),
@@ -688,15 +732,16 @@ public final class AgentControlService: @unchecked Sendable {
             liveActivityDTO = nil
         }
 
+        let managedSession = deps.activeManagedSessions().first(where: { $0.pid == pid })
         let response = AgentOutputResponse(
             ok: true,
             pid: agent.pid,
             providerId: agent.providerId,
-            state: agent.state.rawValue,
-            sessionId: history.sessionId,
+            state: effectiveState,
+            sessionId: history.sessionId ?? managedSession?.cliSessionId,
             currentModel: history.currentModel,
             messages: messages,
-            screen: screen,
+            screen: returnedScreen,
             interactivePrompt: promptDTO,
             liveActivity: liveActivityDTO
         )
@@ -837,6 +882,10 @@ public final class AgentControlService: @unchecked Sendable {
 
         let force = Self.parseBoolQuery(request.queryItems["force"], defaultValue: false)
         let terminated = deps.terminateManagedPTY(pid, force)
+        if terminated {
+            markTerminated(pid: pid)
+            deps.onAgentTerminated(pid)
+        }
         deps.triggerScan()
 
         let response = DeleteAgentResponse(ok: true, pid: pid, terminated: terminated)
@@ -844,6 +893,26 @@ public final class AgentControlService: @unchecked Sendable {
     }
 
     // MARK: - Internal Helpers
+
+    private func markTerminated(pid: Int32, now: Date = Date()) {
+        terminatedLock.lock()
+        recentlyTerminatedPids[pid] = now
+        terminatedLock.unlock()
+    }
+
+    private func clearTerminated(pid: Int32) {
+        terminatedLock.lock()
+        recentlyTerminatedPids.removeValue(forKey: pid)
+        terminatedLock.unlock()
+    }
+
+    private func activeTerminatedPids(now: Date = Date()) -> Set<Int32> {
+        terminatedLock.lock()
+        defer { terminatedLock.unlock() }
+        let cutoff = now.addingTimeInterval(-Self.terminatedRetentionSeconds)
+        recentlyTerminatedPids = recentlyTerminatedPids.filter { $0.value >= cutoff }
+        return Set(recentlyTerminatedPids.keys)
+    }
 
     private struct WaitEvaluation {
         let pid: Int32
@@ -917,10 +986,44 @@ public final class AgentControlService: @unchecked Sendable {
     }
 
     private func resolvedAgents() -> [AgentInstance] {
-        var list = deps.listMonitorAgents()
+        let terminatedPids = activeTerminatedPids()
+        let managedSessions = deps.activeManagedSessions().filter { !terminatedPids.contains($0.pid) }
+        let managedByPid = Dictionary(uniqueKeysWithValues: managedSessions.map { ($0.pid, $0) })
+
+        var list: [AgentInstance] = deps.listMonitorAgents()
+            .filter { !terminatedPids.contains($0.pid) }
+            .map { agent in
+                guard let session = managedByPid[agent.pid],
+                      let cliSid = session.cliSessionId,
+                      !cliSid.isEmpty,
+                      agent.providerId.lowercased() == "claude",
+                      ClaudeAgentProvider.explicitSessionId(args: agent.launchArgs) == nil else {
+                    return agent
+                }
+                let enrichedArgs = agent.launchArgs.isEmpty
+                    ? "--session-id \(cliSid)"
+                    : "\(agent.launchArgs) --session-id \(cliSid)"
+                return AgentInstance(
+                    pid: agent.pid,
+                    providerId: agent.providerId,
+                    cliDisplayName: agent.cliDisplayName,
+                    theme: agent.theme,
+                    avatar: agent.avatar,
+                    cwd: agent.cwd,
+                    projectLabel: agent.projectLabel,
+                    state: agent.state,
+                    statusDetail: agent.statusDetail,
+                    statusSource: agent.statusSource,
+                    lastActivity: agent.lastActivity,
+                    startedAt: agent.startedAt,
+                    launchArgs: enrichedArgs,
+                    hasUnread: agent.hasUnread,
+                    isDemo: agent.isDemo
+                )
+            }
         var seenPids = Set(list.map(\.pid))
 
-        for session in deps.activeManagedSessions() where !seenPids.contains(session.pid) {
+        for session in managedSessions where !seenPids.contains(session.pid) {
             seenPids.insert(session.pid)
             let screen = deps.captureVisibleScreen(session.pid)
             let activity = screen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
@@ -945,6 +1048,13 @@ public final class AgentControlService: @unchecked Sendable {
                 detail = "啟動中"
             }
 
+            let syntheticArgs: String
+            if session.providerId.lowercased() == "claude", let cliSid = session.cliSessionId, !cliSid.isEmpty {
+                syntheticArgs = "claude --session-id \(cliSid)"
+            } else {
+                syntheticArgs = ""
+            }
+
             list.append(
                 AgentInstance(
                     pid: session.pid,
@@ -956,7 +1066,8 @@ public final class AgentControlService: @unchecked Sendable {
                     state: state,
                     statusDetail: detail,
                     statusSource: "managed-pty",
-                    lastActivity: Date()
+                    lastActivity: Date(),
+                    launchArgs: syntheticArgs
                 )
             )
         }
@@ -1129,6 +1240,7 @@ public final class AgentControlService: @unchecked Sendable {
         let ok: Bool
         let pid: Int32
         let sessionId: String
+        let cliSessionId: String?
         let ownerPid: Int32?
         let state: String
         let promptSent: Bool

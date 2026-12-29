@@ -62,7 +62,12 @@ public struct AgyAgentProvider: AgentProvider {
 
         if !ClaudeAgentProvider.isResumedLaunch(args: launchArgs), let startedAt {
             let minDate = startedAt.addingTimeInterval(-2.0)
-            candidates = candidates.filter { $0.mtime >= minDate }
+            let minCreationDate = startedAt.addingTimeInterval(-5.0)
+            candidates = candidates.filter { file in
+                guard file.mtime >= minDate else { return false }
+                if let created = file.creationDate, created < minCreationDate { return false }
+                return true
+            }
         }
         guard !candidates.isEmpty else { return nil }
         candidates.sort { $0.mtime > $1.mtime }

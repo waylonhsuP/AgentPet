@@ -189,6 +189,12 @@ public final class AgentMonitor: ObservableObject {
         refreshDisplayList(now: now)
     }
 
+    public func removeAgent(pid: Int32, now: Date = Date()) {
+        liveAgents.removeAll { $0.pid == pid }
+        lastMatchedProcesses.removeAll { $0.process.pid == pid }
+        refreshDisplayList(now: now)
+    }
+
     @discardableResult
     public func terminateAgent(_ agent: AgentInstance, force: Bool = false) -> Bool {
         guard !agent.isDemo, agent.pid > 1, agent.pid != ProcessInfo.processInfo.processIdentifier else { return false }
@@ -196,6 +202,7 @@ public final class AgentMonitor: ObservableObject {
         if !terminatedManaged {
             guard Darwin.kill(agent.pid, force ? SIGKILL : SIGTERM) == 0 else { return false }
         }
+        removeAgent(pid: agent.pid)
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
             self?.scanOnce()

@@ -62,30 +62,36 @@ public enum LogTailReader {
         return "\(clamped / 3600)h 前"
     }
 
-    /// Recursively collects matching files up to `maxDepth` with their modification dates.
+    /// Recursively collects matching files up to `maxDepth` with their modification and creation dates.
     static func collectFiles(
         in directory: URL,
         maxDepth: Int,
         includeHidden: Bool = false,
         matching predicate: (URL) -> Bool
-    ) -> [(url: URL, mtime: Date)] {
-        var results: [(url: URL, mtime: Date)] = []
+    ) -> [(url: URL, mtime: Date, creationDate: Date?)] {
+        var results: [(url: URL, mtime: Date, creationDate: Date?)] = []
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey, .creationDateKey]
+        let keySet = Set(keys)
         func walk(_ dir: URL, depth: Int) {
             guard depth <= maxDepth else { return }
             let options: FileManager.DirectoryEnumerationOptions = includeHidden ? [] : [.skipsHiddenFiles]
             guard let items = try? FileManager.default.contentsOfDirectory(
                 at: dir,
-                includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey],
+                includingPropertiesForKeys: keys,
                 options: options
             ) else { return }
             for url in items {
                 let name = url.lastPathComponent
                 if name == "." || name == ".." { continue }
-                let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey])
+                let vals = try? url.resourceValues(forKeys: keySet)
                 if vals?.isDirectory == true {
                     walk(url, depth: depth + 1)
                 } else if vals?.isRegularFile == true && predicate(url) {
-                    results.append((url: url, mtime: vals?.contentModificationDate ?? .distantPast))
+                    results.append((
+                        url: url,
+                        mtime: vals?.contentModificationDate ?? .distantPast,
+                        creationDate: vals?.creationDate
+                    ))
                 }
             }
         }

@@ -2112,4 +2112,169 @@ final class AgentPetCoreTests: XCTestCase {
         )
         XCTAssertEqual(managerAReplace.statusCode, 200)
     }
+
+    func testClaudeSameRepoSessionIsolationBySessionIdAndCreationDate() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("agentpet-claude-iso-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let cwd = "/Users/demo/Workspace/AgentPet-Orchestrator"
+        let projectDir = tempRoot.appendingPathComponent(ClaudeAgentProvider.encodeProjectPath(cwd), isDirectory: true)
+        try fm.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+        let now = Date()
+        let managerUUID = "11111111-1111-4111-8111-111111111111"
+        let workerUUID = "22222222-2222-4222-8222-222222222222"
+
+        // Verify managed launch arguments include `--session-id <uuid>` for Claude.
+        XCTAssertEqual(
+            AgentLauncher.buildManagedLaunchArguments(providerId: "claude", model: "sonnet", cliSessionId: workerUUID),
+            ["--model", "sonnet", "--session-id", workerUUID]
+        )
+        XCTAssertEqual(
+            ClaudeAgentProvider.explicitBoundSessionId(args: "claude --model sonnet --session-id \(workerUUID)"),
+            workerUUID
+        )
+        XCTAssertEqual(
+            ClaudeAgentProvider.explicitSessionId(args: "claude --session-id=\(workerUUID)"),
+            workerUUID
+        )
+
+        // Create manager transcript: created 10m ago, modified RIGHT NOW (actively conversing in same repo).
+        let managerLogURL = projectDir.appendingPathComponent("\(managerUUID).jsonl")
+        let managerContent = #"{"type":"user","sessionId":"11111111-1111-4111-8111-111111111111","message":{"role":"user","content":"Manager prompt"}}"# + "\n"
+        try managerContent.write(to: managerLogURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([
+            .creationDate: now.addingTimeInterval(-600),
+            .modificationDate: now
+        ], ofItemAtPath: managerLogURL.path)
+
+        let provider = ClaudeAgentProvider(projectsRootURL: tempRoot)
+
+        // 1. Before worker's own JSONL exists on disk, `--session-id` MUST return nil (never steal manager's transcript!).
+        let beforeWorkerLog = provider.locateLatestProjectLog(
+            for: cwd,
+            startedAt: now.addingTimeInterval(-5),
+            launchArgs: "claude --model sonnet --session-id \(workerUUID)"
+        )
+        XCTAssertNil(beforeWorkerLog)
+
+        // 2. Even without `--session-id`, a fresh worker started 5s ago MUST reject manager's older-created JSONL
+        //    despite manager's brand-new mtime.
+        let freshWithoutFlag = provider.locateLatestProjectLog(
+            for: cwd,
+            startedAt: now.addingTimeInterval(-5),
+            launchArgs: "claude"
+        )
+        XCTAssertNil(freshWithoutFlag)
+
+        // 3. Once worker's JSONL exists (even with an older mtime than manager's active log), `--session-id`
+        //    returns the exact worker JSONL and never the manager's.
+        let workerLogURL = projectDir.appendingPathComponent("\(workerUUID).jsonl")
+        let workerContent = #"{"type":"assistant","sessionId":"22222222-2222-4222-8222-222222222222","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"WORKER-ONLY-OK"}]}}"# + "\n"
+        try workerContent.write(to: workerLogURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([
+            .creationDate: now.addingTimeInterval(-4),
+            .modificationDate: now.addingTimeInterval(-2)
+        ], ofItemAtPath: workerLogURL.path)
+
+        let matchedWorkerLog = provider.locateLatestProjectLog(
+            for: cwd,
+            startedAt: now.addingTimeInterval(-5),
+            launchArgs: "claude --model sonnet --session-id \(workerUUID)"
+        )
+        XCTAssertEqual(matchedWorkerLog?.lastPathComponent, "\(workerUUID).jsonl")
+    }
+
+    func testControlServerReadOutputReconcilesLiveStateAndDeleteEvictsImmediately() throws {
+        let managerPid: Int32 = 10001
+        let workerPid: Int32 = 75001
+        let workerUUID = "33333333-3333-4333-8333-333333333333"
+
+        final class CapturedArgsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var launchArgs: String?
+            var removedPids: [Int32] = []
+            func setArgs(_ args: String) { lock.lock(); launchArgs = args; lock.unlock() }
+            func getArgs() -> String? { lock.lock(); defer { lock.unlock() }; return launchArgs }
+            func recordRemoved(_ pid: Int32) { lock.lock(); removedPids.append(pid); lock.unlock() }
+            func getRemoved() -> [Int32] { lock.lock(); defer { lock.unlock() }; return removedPids }
+        }
+
+        let captured = CapturedArgsBox()
+        let staleWorkingAgent = AgentInstance(
+            pid: workerPid,
+            providerId: "claude",
+            cliDisplayName: "Claude Code",
+            theme: .claude,
+            cwd: "/Users/demo/Workspace/AgentPet-Orchestrator",
+            projectLabel: "AgentPet-Orchestrator",
+            state: .working,
+            statusDetail: "Stale working state",
+            statusSource: "claude-log",
+            lastActivity: Date(),
+            launchArgs: "claude"
+        )
+        let sessionSummary = ManagedSessionSummary(
+            pid: workerPid,
+            sessionId: "ap-pty-\(workerPid)",
+            providerId: "claude",
+            directoryPath: "/Users/demo/Workspace/AgentPet-Orchestrator",
+            ownerPid: managerPid,
+            cliSessionId: workerUUID
+        )
+
+        let control = AgentControlService(
+            dependencies: .init(
+                // Intentionally keep returning staleWorkingAgent even after DELETE to verify immediate eviction.
+                listMonitorAgents: { [staleWorkingAgent] },
+                onAgentTerminated: { captured.recordRemoved($0) },
+                activeManagedSessions: { [sessionSummary] },
+                isManagedPTY: { $0 == workerPid },
+                captureVisibleScreen: { $0 == workerPid ? "Done!\n❯ \n" : nil },
+                terminateManagedPTY: { pid, _ in pid == workerPid },
+                loadHistory: { agent, _ in
+                    captured.setArgs(agent.launchArgs)
+                    return ChatSessionHistory(
+                        sessionId: nil,
+                        transcriptPath: nil,
+                        messages: [ChatMessage(role: .assistant, text: "SEND-OK")]
+                    )
+                }
+            )
+        )
+
+        // 1. GET /agents/{pid}/output enriches launchArgs with `--session-id` and reconciles state to "idle" from live screen.
+        let outRes = control.handle(
+            request: .init(
+                method: "GET",
+                path: "/agents/\(workerPid)/output",
+                queryItems: ["limit": "10", "includeScreen": "true"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(outRes.statusCode, 200)
+        XCTAssertTrue((captured.getArgs() ?? "").contains("--session-id \(workerUUID)"))
+        let outJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: outRes.body) as? [String: Any])
+        XCTAssertEqual(outJSON["state"] as? String, "idle")
+        XCTAssertEqual(outJSON["sessionId"] as? String, workerUUID)
+
+        // 2. After DELETE /agents/{pid}, GET /agents immediately excludes the terminated worker even before next monitor scan.
+        let delRes = control.handle(
+            request: .init(
+                method: "DELETE",
+                path: "/agents/\(workerPid)",
+                headers: ["x-agentpet-caller-pid": "\(managerPid)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(delRes.statusCode, 200)
+        XCTAssertEqual(captured.getRemoved(), [workerPid])
+
+        let listAfterDelete = control.handle(request: .init(method: "GET", path: "/agents", body: Data()))
+        XCTAssertEqual(listAfterDelete.statusCode, 200)
+        let listJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: listAfterDelete.body) as? [String: Any])
+        let agentsAfterDelete = try XCTUnwrap(listJSON["agents"] as? [[String: Any]])
+        XCTAssertFalse(agentsAfterDelete.contains { ($0["pid"] as? Int) == Int(workerPid) })
+    }
 }

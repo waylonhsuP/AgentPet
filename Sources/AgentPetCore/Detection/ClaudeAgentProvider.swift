@@ -71,6 +71,20 @@ public struct ClaudeAgentProvider: AgentProvider {
         }
     }
 
+    public static func explicitBoundSessionId(args: String) -> String? {
+        let tokens = args.split(whereSeparator: \.isWhitespace).map(String.init)
+        for (idx, token) in tokens.enumerated() {
+            if token.hasPrefix("--session-id=") {
+                let value = String(token.dropFirst("--session-id=".count))
+                return value.isEmpty ? nil : value
+            }
+            if token == "--session-id", idx + 1 < tokens.count, !tokens[idx + 1].hasPrefix("-") {
+                return tokens[idx + 1]
+            }
+        }
+        return nil
+    }
+
     public static func explicitResumeSessionId(args: String) -> String? {
         let tokens = args.split(whereSeparator: \.isWhitespace).map(String.init)
         for (idx, token) in tokens.enumerated() {
@@ -85,23 +99,47 @@ public struct ClaudeAgentProvider: AgentProvider {
         return nil
     }
 
+    public static func explicitSessionId(args: String) -> String? {
+        explicitBoundSessionId(args: args) ?? explicitResumeSessionId(args: args)
+    }
+
     public func locateLatestProjectLog(for cwd: String?, startedAt: Date? = nil, launchArgs: String = "") -> URL? {
         let fm = FileManager.default
         guard fm.fileExists(atPath: projectsRootURL.path), let cwd, !cwd.isEmpty else { return nil }
 
-        let minModDate: Date? = Self.isResumedLaunch(args: launchArgs) ? nil : startedAt?.addingTimeInterval(-2.0)
         let projectDirs = candidateProjectDirectories(for: cwd)
 
-        if let explicitSessionId = Self.explicitResumeSessionId(args: launchArgs) {
+        // Strict exact binding when launched with `--session-id`: never fall back to another
+        // session's transcript (e.g. a manager agent running concurrently in the same directory).
+        if let boundSessionId = Self.explicitBoundSessionId(args: launchArgs) {
             for dir in projectDirs {
-                let exactURL = dir.appendingPathComponent("\(explicitSessionId).jsonl")
+                let exactURL = dir.appendingPathComponent("\(boundSessionId).jsonl")
                 if fm.fileExists(atPath: exactURL.path) { return exactURL }
+            }
+            return nil
+        }
+
+        if let explicitResumeId = Self.explicitResumeSessionId(args: launchArgs) {
+            for dir in projectDirs {
+                let exactURL = dir.appendingPathComponent("\(explicitResumeId).jsonl")
+                if fm.fileExists(atPath: exactURL.path) { return exactURL }
+            }
+            if UUID(uuidString: explicitResumeId) != nil {
+                return nil
             }
         }
 
+        let isResumed = Self.isResumedLaunch(args: launchArgs)
+        let minModDate: Date? = isResumed ? nil : startedAt?.addingTimeInterval(-2.0)
+        let minCreationDate: Date? = isResumed ? nil : startedAt?.addingTimeInterval(-5.0)
+
         for dir in projectDirs {
             let files = LogTailReader.collectFiles(in: dir, maxDepth: 0) { $0.pathExtension.lowercased() == "jsonl" }
-                .filter { minModDate == nil || $0.mtime >= minModDate! }
+                .filter { file in
+                    if let minModDate, file.mtime < minModDate { return false }
+                    if let minCreationDate, let created = file.creationDate, created < minCreationDate { return false }
+                    return true
+                }
             if let newest = files.max(by: { $0.mtime < $1.mtime }) {
                 return newest.url
             }

@@ -11,6 +11,7 @@ public final class ManagedPTYSession: @unchecked Sendable {
     public let providerId: String
     public let directoryPath: String
     public let ownerPid: Int32?
+    public let cliSessionId: String?
 
     // Strict lock ordering (no nesting inversions):
     // - `writeLock` serializes whole byte sequences written to masterFD (prevents DSR/input interleaving).
@@ -36,6 +37,7 @@ public final class ManagedPTYSession: @unchecked Sendable {
         providerId: String,
         directoryPath: String,
         ownerPid: Int32? = nil,
+        cliSessionId: String? = nil,
         masterFD: Int32,
         cols: Int,
         rows: Int,
@@ -46,6 +48,7 @@ public final class ManagedPTYSession: @unchecked Sendable {
         self.providerId = providerId
         self.directoryPath = directoryPath
         self.ownerPid = ownerPid
+        self.cliSessionId = cliSessionId
         self.readerQueue = DispatchQueue(label: "agentpet.pty.reader.\(pid)", qos: .utility)
         self.masterFD = masterFD
         self.screen = VirtualTerminalScreen(cols: cols, rows: rows)
@@ -383,6 +386,7 @@ public final class ManagedPTYManager: @unchecked Sendable {
         arguments: [String],
         directoryPath: String,
         ownerPid: Int32? = nil,
+        cliSessionId: String? = nil,
         environment: [String: String]? = nil,
         cols: Int = 140,
         rows: Int = 40
@@ -429,6 +433,7 @@ public final class ManagedPTYManager: @unchecked Sendable {
             providerId: providerId,
             directoryPath: directoryPath,
             ownerPid: ownerPid,
+            cliSessionId: cliSessionId,
             masterFD: masterFD,
             cols: cols,
             rows: rows,

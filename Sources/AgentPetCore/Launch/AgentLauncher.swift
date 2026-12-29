@@ -22,13 +22,15 @@ public struct AgentLaunchRequest: Equatable, Sendable {
     public let mode: AgentLaunchMode
     public let model: String?
     public let ownerPid: Int32?
+    public let cliSessionId: String?
 
     public init(
         providerId: String,
         directoryPath: String,
         mode: AgentLaunchMode = .backgroundBuiltIn,
         model: String? = nil,
-        ownerPid: Int32? = nil
+        ownerPid: Int32? = nil,
+        cliSessionId: String? = nil
     ) {
         self.providerId = providerId
         self.directoryPath = directoryPath
@@ -36,6 +38,8 @@ public struct AgentLaunchRequest: Equatable, Sendable {
         let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.model = (trimmed?.isEmpty == false) ? trimmed : nil
         self.ownerPid = ownerPid
+        let trimmedSid = cliSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.cliSessionId = (trimmedSid?.isEmpty == false) ? trimmedSid : nil
     }
 }
 
@@ -43,12 +47,20 @@ public struct AgentLaunchResult: Equatable, Sendable {
     public let success: Bool
     public let sessionName: String?
     public let launchedPid: Int32?
+    public let cliSessionId: String?
     public let errorMessage: String?
 
-    public init(success: Bool, sessionName: String? = nil, launchedPid: Int32? = nil, errorMessage: String? = nil) {
+    public init(
+        success: Bool,
+        sessionName: String? = nil,
+        launchedPid: Int32? = nil,
+        cliSessionId: String? = nil,
+        errorMessage: String? = nil
+    ) {
         self.success = success
         self.sessionName = sessionName
         self.launchedPid = launchedPid
+        self.cliSessionId = cliSessionId
         self.errorMessage = errorMessage
     }
 }
@@ -57,6 +69,22 @@ public struct AgentLaunchResult: Equatable, Sendable {
 public enum AgentLauncher {
     public static func isCommandAvailable(_ command: String) -> Bool {
         ShellRunner.resolveExecutable(named: command) != nil
+    }
+
+    /// Builds CLI arguments for a newly spawned built-in PTY session, binding Claude sessions to a
+    /// deterministic `--session-id <uuid>` so concurrent agents in the same repo never collide on transcripts.
+    public static func buildManagedLaunchArguments(
+        providerId: String,
+        model: String?,
+        cliSessionId: String?
+    ) -> [String] {
+        var args = AgentModelCatalog.launchArguments(for: providerId, model: model)
+        if providerId.lowercased() == "claude",
+           let sid = cliSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sid.isEmpty {
+            args.append(contentsOf: ["--session-id", sid])
+        }
+        return args
     }
 
     public static func launch(_ request: AgentLaunchRequest) -> AgentLaunchResult {
@@ -72,19 +100,28 @@ public enum AgentLauncher {
             return AgentLaunchResult(success: false, errorMessage: "這台電腦尚未安裝 `\(commandName)`，請先安裝後再啟動。")
         }
 
-        let cliArgs = AgentModelCatalog.launchArguments(for: commandName, model: request.model)
         if let model = request.model { AgentModelCatalog.recordCustomModel(model, for: commandName) }
 
         switch request.mode {
         case .backgroundBuiltIn:
+            let boundSessionId: String? = commandName == "claude"
+                ? (request.cliSessionId ?? UUID().uuidString.lowercased())
+                : request.cliSessionId
+            let cliArgs = buildManagedLaunchArguments(
+                providerId: commandName,
+                model: request.model,
+                cliSessionId: boundSessionId
+            )
             return launchInManagedPTY(
                 providerId: commandName,
                 cliURL: cliURL,
                 cliArguments: cliArgs,
                 directoryPath: request.directoryPath,
-                ownerPid: request.ownerPid
+                ownerPid: request.ownerPid,
+                cliSessionId: boundSessionId
             )
         case .terminalWindow:
+            let cliArgs = AgentModelCatalog.launchArguments(for: commandName, model: request.model)
             return launchInTerminalWindow(cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
         }
     }
@@ -122,18 +159,21 @@ public enum AgentLauncher {
             return AgentLaunchResult(success: false, errorMessage: "找不到 `\(commandName)` 指令，無法重啟切換模型。")
         }
 
-        let cliArgs = AgentModelCatalog.interactiveResumeLaunchArguments(for: commandName, sessionId: sessionId, model: model)
+        let oldSession = ManagedPTYManager.shared.session(for: oldPid)
+        let effectiveSessionId = sessionId ?? oldSession?.cliSessionId
+        let cliArgs = AgentModelCatalog.interactiveResumeLaunchArguments(for: commandName, sessionId: effectiveSessionId, model: model)
         if let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             AgentModelCatalog.recordCustomModel(model, for: commandName)
         }
 
-        let preservedOwnerPid = ManagedPTYManager.shared.session(for: oldPid)?.ownerPid
+        let preservedOwnerPid = oldSession?.ownerPid
         let result = launchInManagedPTY(
             providerId: commandName,
             cliURL: cliURL,
             cliArguments: cliArgs,
             directoryPath: directoryPath,
-            ownerPid: preservedOwnerPid
+            ownerPid: preservedOwnerPid,
+            cliSessionId: effectiveSessionId
         )
         if result.success {
             ManagedPTYManager.shared.terminate(pid: oldPid)
@@ -172,19 +212,26 @@ public enum AgentLauncher {
         cliURL: URL,
         cliArguments: [String],
         directoryPath: String,
-        ownerPid: Int32? = nil
+        ownerPid: Int32? = nil,
+        cliSessionId: String? = nil
     ) -> AgentLaunchResult {
         let spawned = ManagedPTYManager.shared.spawn(
             providerId: providerId,
             executableURL: cliURL,
             arguments: cliArguments,
             directoryPath: directoryPath,
-            ownerPid: ownerPid
+            ownerPid: ownerPid,
+            cliSessionId: cliSessionId
         )
         guard let session = spawned.session else {
             return AgentLaunchResult(success: false, errorMessage: spawned.errorMessage ?? "內建終端啟動失敗")
         }
-        return AgentLaunchResult(success: true, sessionName: session.sessionId, launchedPid: session.pid)
+        return AgentLaunchResult(
+            success: true,
+            sessionName: session.sessionId,
+            launchedPid: session.pid,
+            cliSessionId: session.cliSessionId
+        )
     }
 
     private static func launchInDetachedTmux(cliURL: URL, cliArguments: [String], directoryPath: String) -> AgentLaunchResult {
