@@ -338,38 +338,21 @@ public final class AgentChatSessionStore: ObservableObject {
         }
     }
 
-    /// Launches the current CLI in macOS Terminal.app so users can complete browser OAuth `/login` or `/mcp`.
-    public func openInTerminalForLogin() {
-        let providerId = agent.providerId
-        let dir = (agent.cwd?.isEmpty == false) ? agent.cwd! : FileManager.default.homeDirectoryForCurrentUser.path
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let res = AgentLauncher.launch(AgentLaunchRequest(providerId: providerId, directoryPath: dir, mode: .terminalWindow))
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                if res.success {
-                    self.showQuickFeedback("已開啟 Terminal.app，完成登入後即可回來使用")
-                } else if let err = res.errorMessage {
-                    self.errorMessage = err
-                }
-            }
-        }
-    }
-
     // MARK: - Model Switching & Historical Session Resume (Structured Workers)
 
     public func switchModel(to rawModel: String) {
         errorMessage = nil
+        guard isStructuredWorker, let cwd = agent.cwd, !cwd.isEmpty else {
+            errorMessage = "外部終端會話請點右上角「跳轉」回原終端切換模型。"
+            return
+        }
+
         let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized: String? = trimmed.isEmpty ? nil : trimmed
         if let normalized { AgentModelCatalog.recordCustomModel(normalized, for: agent.providerId) }
         AgentModelOverrideStore.shared.setModel(normalized, for: agent.id)
         selectedModelOverride = normalized
         let display = AgentModelCatalog.shortDisplayName(for: normalized) ?? "預設"
-
-        guard isStructuredWorker, let cwd = agent.cwd, !cwd.isEmpty else {
-            errorMessage = "外部終端會話請點右上角「跳轉」回原終端切換模型。"
-            return
-        }
 
         let oldPid = agent.pid
         let providerId = agent.providerId

@@ -635,9 +635,7 @@ struct NewAgentView: View {
             let request = AgentLaunchRequest(
                 providerId: providerId,
                 directoryPath: folder,
-                mode: .terminalWindow,
                 model: model,
-                ownerPid: nil,
                 resumeSessionId: resumeSessionId,
                 permissionMode: permissionMode
             )

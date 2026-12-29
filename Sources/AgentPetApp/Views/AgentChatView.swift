@@ -124,34 +124,45 @@ struct AgentChatView: View {
     private var modelSwitcherBar: some View {
         VStack(spacing: 5) {
             HStack(spacing: 6) {
-                Menu {
-                    ForEach(AgentModelCatalog.allOptions(for: store.agent.providerId)) { option in
-                        Button(action: { isEditingCustomModel = false; store.switchModel(to: option.id) }) {
-                            let suffix = option.detail.isEmpty ? "" : " — \(option.detail)"
-                            Text((isCurrentModelOption(option) ? "✓ " : "") + option.label + suffix)
+                if store.isStructuredWorker {
+                    Menu {
+                        ForEach(AgentModelCatalog.allOptions(for: store.agent.providerId)) { option in
+                            Button(action: { isEditingCustomModel = false; store.switchModel(to: option.id) }) {
+                                let suffix = option.detail.isEmpty ? "" : " — \(option.detail)"
+                                Text((isCurrentModelOption(option) ? "✓ " : "") + option.label + suffix)
+                            }
                         }
-                    }
-                    Divider()
-                    Button("自訂 Model ID...") {
-                        customModelDraft = store.effectiveModel ?? ""
-                        isEditingCustomModel = true
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 50_000_000)
-                            isCustomModelFocused = true
+                        Divider()
+                        Button("自訂 Model ID...") {
+                            customModelDraft = store.effectiveModel ?? ""
+                            isEditingCustomModel = true
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 50_000_000)
+                                isCustomModelFocused = true
+                            }
                         }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cpu").font(.system(size: 9.5, weight: .semibold)).foregroundColor(accentColor)
+                            Text("Model: \(store.effectiveModelDisplay)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced)).foregroundColor(.white.opacity(0.92)).lineLimit(1)
+                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundColor(.white.opacity(0.55))
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 3.5)
+                        .glassPill(stroke: accentColor.opacity(0.38))
                     }
-                } label: {
+                    .menuStyle(.borderlessButton).fixedSize()
+                    .help("切換此 Agent 使用的模型")
+                } else {
                     HStack(spacing: 4) {
-                        Image(systemName: "cpu").font(.system(size: 9.5, weight: .semibold)).foregroundColor(accentColor)
+                        Image(systemName: "cpu").font(.system(size: 9.5, weight: .semibold)).foregroundColor(accentColor.opacity(0.8))
                         Text("Model: \(store.effectiveModelDisplay)")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced)).foregroundColor(.white.opacity(0.92)).lineLimit(1)
-                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundColor(.white.opacity(0.55))
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced)).foregroundColor(.white.opacity(0.75)).lineLimit(1)
                     }
                     .padding(.horizontal, 8).padding(.vertical, 3.5)
-                    .glassPill(stroke: accentColor.opacity(0.38))
+                    .glassPill(fill: Color.white.opacity(0.05), stroke: Color.white.opacity(0.16))
+                    .help("外部終端會話請跳轉回原終端切換模型")
                 }
-                .menuStyle(.borderlessButton).fixedSize()
-                .help("切換此 Agent 使用的模型")
 
                 Button(action: {
                     withAnimation(.easeOut(duration: 0.16)) { store.toggleSessionPicker() }
@@ -200,7 +211,7 @@ struct AgentChatView: View {
                 }
             }
 
-            if isEditingCustomModel {
+            if store.isStructuredWorker && isEditingCustomModel {
                 HStack(spacing: 6) {
                     TextField("輸入 Model ID（如 opus / gpt-5.4）", text: $customModelDraft)
                         .textFieldStyle(.plain).font(.system(size: 11, design: .monospaced)).foregroundColor(.white)

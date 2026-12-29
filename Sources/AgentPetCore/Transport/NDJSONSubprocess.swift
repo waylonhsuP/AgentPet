@@ -23,8 +23,8 @@ internal final class NDJSONSubprocess: @unchecked Sendable {
     private var stdoutBuffer = Data()
     private var stderrTail = ""
 
-    var onLine: (@Sendable (_ line: String) -> Void)?
-    var onExit: (@Sendable (_ exitCode: Int32) -> Void)?
+    private var onLine: (@Sendable (_ line: String) -> Void)?
+    private var onExit: (@Sendable (_ exitCode: Int32) -> Void)?
 
     var pid: Int32? {
         lock.withLock { _pid }
@@ -50,7 +50,9 @@ internal final class NDJSONSubprocess: @unchecked Sendable {
         executableURL: URL,
         arguments: [String],
         cwd: String,
-        label: String = "subprocess"
+        label: String = "subprocess",
+        onLine: (@Sendable (_ line: String) -> Void)? = nil,
+        onExit: (@Sendable (_ exitCode: Int32) -> Void)? = nil
     ) throws {
         var isDir: ObjCBool = false
         guard !cwd.isEmpty, FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir), isDir.boolValue else {
@@ -85,6 +87,8 @@ internal final class NDJSONSubprocess: @unchecked Sendable {
             self.stdinPipe = inPipe
             self.stdoutPipe = outPipe
             self.stderrPipe = errPipe
+            self.onLine = onLine
+            self.onExit = onExit
             return false
         }
         if alreadyStarted { return }
@@ -131,9 +135,11 @@ internal final class NDJSONSubprocess: @unchecked Sendable {
             let (outP, errP, exitCallback): (Pipe?, Pipe?, (@Sendable (Int32) -> Void)?) = self.lock.withLock {
                 let o = self.stdoutPipe
                 let e = self.stderrPipe
+                let cb = self.onExit
                 self.stdoutPipe = nil
                 self.stderrPipe = nil
-                return (o, e, self.onExit)
+                self.onExit = nil
+                return (o, e, cb)
             }
 
             // Synchronously drain any unread bytes still buffered in the OS pipe before closing.
@@ -146,6 +152,7 @@ internal final class NDJSONSubprocess: @unchecked Sendable {
 
             self.lock.withLock {
                 self._stopped = true
+                self.onLine = nil
             }
             exitCallback?(code)
         }
@@ -160,6 +167,8 @@ internal final class NDJSONSubprocess: @unchecked Sendable {
                 self.stdinPipe = nil
                 self.stdoutPipe = nil
                 self.stderrPipe = nil
+                self.onLine = nil
+                self.onExit = nil
             }
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil

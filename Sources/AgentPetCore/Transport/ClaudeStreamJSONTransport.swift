@@ -125,26 +125,25 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             extraArguments: extraArguments
         )
 
-        subprocess.onLine = { [weak self] line in
-            self?.handleNDJSONLine(line)
-        }
-        subprocess.onExit = { [weak self] code in
-            guard let self else { return }
-            self.lock.withLock {
-                self._stopped = true
-                self.pendingControlRequests.removeAll()
-                self.pendingResultDenials.removeAll()
-            }
-            self.continuation.yield(.exited(exitCode: code))
-            self.continuation.finish()
-        }
-
         do {
             try subprocess.start(
                 executableURL: execURL,
                 arguments: args,
                 cwd: cwd,
-                label: "claude stream-json"
+                label: "claude stream-json",
+                onLine: { [weak self] line in
+                    self?.handleNDJSONLine(line)
+                },
+                onExit: { [weak self] code in
+                    guard let self else { return }
+                    self.lock.withLock {
+                        self._stopped = true
+                        self.pendingControlRequests.removeAll()
+                        self.pendingResultDenials.removeAll()
+                    }
+                    self.continuation.yield(.exited(exitCode: code))
+                    self.continuation.finish()
+                }
             )
         } catch {
             lock.withLock {

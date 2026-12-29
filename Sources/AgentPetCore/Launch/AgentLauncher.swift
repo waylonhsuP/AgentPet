@@ -1,65 +1,38 @@
 import Foundation
 
-/// How a newly spawned external terminal session should be hosted.
-public enum AgentLaunchMode: String, CaseIterable, Sendable {
-    case terminalWindow
-
-    public var displayName: String {
-        switch self {
-        case .terminalWindow: return "開啟 Terminal.app 視窗啟動"
-        }
-    }
-}
-
 public struct AgentLaunchRequest: Equatable, Sendable {
     public let providerId: String
     public let directoryPath: String
-    public let mode: AgentLaunchMode
     public let model: String?
-    public let ownerPid: Int32?
     public let resumeSessionId: String?
     public let permissionMode: AgentPermissionMode
 
     public init(
         providerId: String,
         directoryPath: String,
-        mode: AgentLaunchMode = .terminalWindow,
         model: String? = nil,
-        ownerPid: Int32? = nil,
         resumeSessionId: String? = nil,
         permissionMode: AgentPermissionMode = .ask
     ) {
         self.providerId = providerId
         self.directoryPath = directoryPath
-        self.mode = mode
         let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.model = (trimmed?.isEmpty == false) ? trimmed : nil
-        self.ownerPid = ownerPid
         let trimmedResume = resumeSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.resumeSessionId = (trimmedResume?.isEmpty == false) ? trimmedResume : nil
-        // Enforce Human-in-the-Loop for MCP orchestrator workers (`ownerPid != nil`).
-        self.permissionMode = (ownerPid != nil) ? .ask : permissionMode
+        self.permissionMode = permissionMode
     }
 }
 
 public struct AgentLaunchResult: Equatable, Sendable {
     public let success: Bool
-    public let sessionName: String?
-    public let launchedPid: Int32?
-    public let cliSessionId: String?
     public let errorMessage: String?
 
     public init(
         success: Bool,
-        sessionName: String? = nil,
-        launchedPid: Int32? = nil,
-        cliSessionId: String? = nil,
         errorMessage: String? = nil
     ) {
         self.success = success
-        self.sessionName = sessionName
-        self.launchedPid = launchedPid
-        self.cliSessionId = cliSessionId
         self.errorMessage = errorMessage
     }
 }
@@ -126,12 +99,11 @@ public enum AgentLauncher {
         }
 
         if let model = request.model { AgentModelCatalog.recordCustomModel(model, for: commandName) }
-        let effectivePermissionMode: AgentPermissionMode = (request.ownerPid != nil) ? .ask : request.permissionMode
         let cliArgs = buildTerminalLaunchArguments(
             providerId: commandName,
             model: request.model,
             resumeSessionId: request.resumeSessionId,
-            permissionMode: effectivePermissionMode
+            permissionMode: request.permissionMode
         )
         return launchInTerminalWindow(cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
     }

@@ -57,24 +57,23 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
     public func start(executableURL: URL, arguments: [String], cwd: String) throws {
         lock.withLock { _stopped = false }
 
-        subprocess.onLine = { [weak self] line in
-            self?.handleIncomingLine(line)
-        }
-        subprocess.onExit = { [weak self] code in
-            guard let self else { return }
-            let exitCallback = self.lock.withLock { () -> (@Sendable (Int32) -> Void)? in
-                self._stopped = true
-                return self.onExit
-            }
-            self.failAllPending(with: WorkerTransportError.alreadyStopped)
-            exitCallback?(code)
-        }
-
         try subprocess.start(
             executableURL: executableURL,
             arguments: arguments,
             cwd: cwd,
-            label: executableURL.lastPathComponent
+            label: executableURL.lastPathComponent,
+            onLine: { [weak self] line in
+                self?.handleIncomingLine(line)
+            },
+            onExit: { [weak self] code in
+                guard let self else { return }
+                let exitCallback = self.lock.withLock { () -> (@Sendable (Int32) -> Void)? in
+                    self._stopped = true
+                    return self.onExit
+                }
+                self.failAllPending(with: WorkerTransportError.alreadyStopped)
+                exitCallback?(code)
+            }
         )
     }
 

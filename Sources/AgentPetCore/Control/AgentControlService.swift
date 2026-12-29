@@ -13,11 +13,6 @@ public final class AgentControlService: @unchecked Sendable {
         public var defaultWaitTimeoutSeconds: TimeInterval
         public var allowedProviders: Set<String>
 
-        public var maxManagedSessions: Int {
-            get { maxWorkersPerManager }
-            set { maxWorkersPerManager = newValue }
-        }
-
         public init(
             maxWorkersPerManager: Int = 6,
             waitPollIntervalSeconds: TimeInterval = 0.5,

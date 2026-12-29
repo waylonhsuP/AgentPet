@@ -94,8 +94,7 @@ public enum ProcessTreeResolver {
     public static func findHostAppPid(
         for agentPid: Int32,
         guiAppPids: Set<Int32>,
-        in table: [Int32: ProcessTreeNode],
-        preferredTmuxSession: String? = nil
+        in table: [Int32: ProcessTreeNode]
     ) -> Int32? {
         let directAncestors = ancestors(of: agentPid, in: table)
         if let directHost = directAncestors.first(where: { guiAppPids.contains($0.pid) }) {
@@ -106,11 +105,7 @@ public enum ProcessTreeResolver {
         guard directAncestors.contains(where: isMultiplexer) else { return nil }
 
         let candidates = table.values.filter { $0.commBasename == "tmux" || $0.commBasename == "screen" }
-        let ordered = (preferredTmuxSession?.isEmpty == false)
-            ? candidates.filter { $0.args.contains(preferredTmuxSession!) } + candidates
-            : Array(candidates)
-
-        for client in ordered {
+        for client in candidates {
             if let host = ancestors(of: client.pid, in: table).first(where: { guiAppPids.contains($0.pid) }) {
                 return host.pid
             }

@@ -619,11 +619,10 @@ final class TransportTests: XCTestCase {
         let bypassIdx = try XCTUnwrap(bypassArgs.firstIndex(of: "--permission-mode"))
         XCTAssertEqual(bypassArgs[bypassArgs.index(after: bypassIdx)], "bypassPermissions")
 
-        // 2. AgentLaunchRequest enforces `.ask` for MCP workers (`ownerPid != nil`) while preserving mode for GUI (`ownerPid == nil`).
-        let guiReq = AgentLaunchRequest(providerId: "claude", directoryPath: "/tmp", mode: .terminalWindow, ownerPid: nil, permissionMode: .bypassAll)
-        XCTAssertEqual(guiReq.permissionMode, .bypassAll)
-        let mcpReq = AgentLaunchRequest(providerId: "claude", directoryPath: "/tmp", mode: .terminalWindow, ownerPid: 12345, permissionMode: .bypassAll)
-        XCTAssertEqual(mcpReq.permissionMode, .ask)
+        // 2. AgentLaunchRequest preserves requested permissionMode for external Terminal.app launches
+        //    and AgentLauncher maps permission modes to CLI flags accurately.
+        let terminalReq = AgentLaunchRequest(providerId: "claude", directoryPath: "/tmp", permissionMode: .bypassAll)
+        XCTAssertEqual(terminalReq.permissionMode, .bypassAll)
 
         XCTAssertEqual(AgentLauncher.permissionModeArguments(for: "claude", mode: .acceptEdits), ["--permission-mode", "acceptEdits"])
         XCTAssertEqual(AgentLauncher.permissionModeArguments(for: "codex", mode: .bypassAll), ["--dangerously-bypass-approvals-and-sandbox"])
