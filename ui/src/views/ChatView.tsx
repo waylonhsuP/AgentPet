@@ -160,6 +160,26 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastAgentSigRef = useRef<string | null>(null);
+
+  const buildAgentSignature = (a: {
+    state: string;
+    statusDetail: string;
+    lastActivity?: string | null;
+    pendingApprovalCount: number;
+    model?: string | null;
+    hasUnread: boolean;
+    cliSessionId?: string | null;
+  }) =>
+    [
+      a.state,
+      a.statusDetail,
+      a.lastActivity ?? "",
+      String(a.pendingApprovalCount),
+      a.model ?? "",
+      a.hasUnread ? "1" : "0",
+      a.cliSessionId ?? "",
+    ].join("|");
 
   const loadDetail = useCallback(async (targetPid: number) => {
     if (!isTauriRuntime()) return;
@@ -167,18 +187,33 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
       const next = await getAgentDetail(targetPid, 120);
       setDetail(next);
       setStreamingText(next.streamingText || "");
+      lastAgentSigRef.current = buildAgentSignature(next.agent);
       if (next.agent.hasUnread) {
         markAgentRead(next.agent.id).catch(() => {});
-      }
-      if (next.agent.isStructuredWorker) {
-        getModelPresets(next.agent.providerId)
-          .then(setModels)
-          .catch(() => {});
       }
     } catch (err) {
       setError(String(err));
     }
   }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const providerId = detail?.agent.providerId;
+    const isStructured = detail?.agent.isStructuredWorker;
+    if (!providerId || !isStructured) {
+      setModels([]);
+      return;
+    }
+    let cancelled = false;
+    getModelPresets(providerId)
+      .then((list) => {
+        if (!cancelled) setModels(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [detail?.agent.providerId, detail?.agent.isStructuredWorker]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -204,6 +239,7 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
   }, []);
 
   useEffect(() => {
+    lastAgentSigRef.current = null;
     if (pid == null || !isTauriRuntime()) return;
     setActiveChatPid(pid).catch(() => {});
     loadDetail(pid);
@@ -213,9 +249,11 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
 
     onAgentsUpdated((agents) => {
       const found = agents.find((a) => a.pid === pid);
-      if (found) {
-        loadDetail(pid);
-      }
+      if (!found) return;
+      const sig = buildAgentSignature(found);
+      if (sig === lastAgentSigRef.current) return;
+      lastAgentSigRef.current = sig;
+      loadDetail(pid);
     }).then((fn) => {
       unlistenAgents = fn;
     });
@@ -290,6 +328,11 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
         const modelId = outcome.slice("__SWITCH_MODEL__:".length).trim();
         if (modelId) {
           await handleSwitchModel(modelId);
+        }
+      } else if (outcome.startsWith("__RESUME_SESSION__:")) {
+        const sessionId = outcome.slice("__RESUME_SESSION__:".length).trim();
+        if (sessionId) {
+          await handleResumeSession(sessionId);
         }
       } else if (outcome === "__START_FRESH__") {
         await handleStartFresh();
