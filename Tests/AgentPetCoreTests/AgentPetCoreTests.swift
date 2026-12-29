@@ -3459,4 +3459,37 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertFalse(registry.isStructuredWorker(pid: targetPid))
         XCTAssertFalse(ProcessTreeTerminator.isProcessAlive(targetPid))
     }
+
+    func testNumberedAssistantReplyWithShiftTabStatusBarNotMisclassifiedAsPrompt() {
+        // Reproduces real Claude Code TUI screen: numbered assistant markdown reply above idle composer
+        // and permanent `shift+tab to cycle` status bar (must NOT trigger interactive prompt or block sending).
+        let claudeIdleWithNumberedReply = """
+        commit 前請確認兩點：
+        1. 換行位置是我推測的。你貼的文字把換行變成了空格，我在以下位置放了 \\n，請跟 DB 原文對一下：
+           • 選擇頁：「請選擇您要使用的驗證方式」之後、每個欄位之間，以及「請確認手機號碼...」前空一行。
+           • OTP 頁：驗證碼發送、網頁識別碼、消費金額各一行。
+           • OOB 頁：步驟 1、步驟 2 各一行，空一行後接消費金額。
+        2. 客服電話是 0800-000-000。看起來是佔位號碼，我照原樣寫入，每家新銀行都會帶到，要上線前得由各銀行自行改掉。
+        ──────────────────────────────────────────────────────────
+        ❯ Try "commit 吧"
+        ──────────────────────────────────────────────────────────
+          ⏵⏵ accept edits on (shift+tab to cycle)
+        """
+        XCTAssertNil(TerminalInputInjector.parseInteractivePrompt(paneTail: claudeIdleWithNumberedReply))
+        let activity1 = TerminalInputInjector.parsePaneActivity(paneTail: claudeIdleWithNumberedReply)
+        XCTAssertFalse(activity1.isWaitingApproval)
+        XCTAssertEqual(activity1.kind, .idlePrompt)
+
+        // Even with bypass permissions mode bar and bare prompt, numbered prose is never an interactive menu.
+        let claudeBypassBar = """
+        1. First item to confirm
+        2. Second item to confirm
+        ──────────────────────────────────────────────────────────
+        ❯
+        ──────────────────────────────────────────────────────────
+          ⏵⏵ bypass permissions on (shift+tab to cycle)
+        """
+        XCTAssertNil(TerminalInputInjector.parseInteractivePrompt(paneTail: claudeBypassBar))
+        XCTAssertFalse(TerminalInputInjector.parsePaneActivity(paneTail: claudeBypassBar).isWaitingApproval)
+    }
 }
