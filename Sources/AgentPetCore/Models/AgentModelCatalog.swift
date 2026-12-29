@@ -106,7 +106,13 @@ public enum SlashCommandGuard {
     private static let blocked: Set<String> = [
         "/config", "/mcp", "/permissions", "/login", "/logout", "/resume", "/vim", "/hooks",
         "/theme", "/help", "/status", "/init", "/exit", "/quit", "/agents", "/memory",
-        "/terminal-setup", "/doctor", "/review"
+        "/terminal-setup", "/doctor", "/review",
+        "/usage", "/stats", "/cost", "/context", "/plugins", "/plugin", "/tasks", "/bashes",
+        "/export", "/rename", "/rewind", "/upgrade", "/extra-usage", "/rate-limit-options",
+        "/ide", "/add-dir", "/release-notes", "/bug", "/feedback", "/output-style",
+        "/statusline", "/privacy-settings", "/keybindings", "/sandbox", "/diff", "/copy",
+        "/teleport", "/remote-control", "/desktop", "/chrome", "/mobile", "/voice",
+        "/insights", "/color", "/effort"
     ]
 
     public static func evaluate(_ rawInput: String) -> Decision {

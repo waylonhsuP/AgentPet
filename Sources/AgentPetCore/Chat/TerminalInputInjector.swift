@@ -396,11 +396,14 @@ public enum TerminalInputInjector {
             || (bottomLower.contains("no, exit") && bottomLower.contains("enter to confirm"))
         let hasPermissionPhrase = permissionPhrases.contains(where: { bottomLower.contains($0) })
 
+        let modalOverlayFooterKeywords = [
+            "esc to close", "esc to exit", "press esc", "tab to cycle", "tab to switch", "←/→ to switch"
+        ]
         let footerKeywords = [
             "enter to select", "enter to confirm", "enter to submit", "space to toggle",
             "to navigate", "arrow keys", "esc to cancel", "tab to amend",
             "press enter to confirm", "ctrl+e to explain"
-        ]
+        ] + modalOverlayFooterKeywords
         let hasInterruptHint = veryBottomLower.contains("esc to interrupt") || veryBottomLower.contains("ctrl+c to interrupt")
 
         // Identify horizontal frame/divider lines and footer hint line near bottom.
@@ -461,7 +464,13 @@ public enum TerminalInputInjector {
             hasStructuredMenu = false
         }
 
-        guard hasStructuredMenu || hasTrustPhrase || hasPermissionPhrase else { return nil }
+        let hasModalOverlayFooter = footerHint.map { hint in
+            let lower = hint.lowercased()
+            return modalOverlayFooterKeywords.contains { lower.contains($0) }
+        } ?? false
+        let hasModalOverlay = hasModalOverlayFooter && !hasInterruptHint && !hasBareIdleComposer && !hasShortcutBar
+
+        guard hasStructuredMenu || hasTrustPhrase || hasPermissionPhrase || hasModalOverlay else { return nil }
 
         // Extract header & question / command preview lines above the first option (or bottom block when unparsed).
         let contentEnd = parsedOptions.firstOptionLine ?? optionScanEnd
@@ -507,6 +516,10 @@ public enum TerminalInputInjector {
         }
 
         let questionText = contextLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if hasModalOverlay && !hasStructuredMenu && !hasTrustPhrase && !hasPermissionPhrase && questionText.isEmpty {
+            return nil
+        }
+
         let footerLower = (footerHint ?? "").lowercased()
         let isMultiSelect = footerLower.contains("space to toggle")
             || parsedOptions.options.contains { $0.isChecked != nil }
@@ -526,6 +539,8 @@ public enum TerminalInputInjector {
             kind = .folderTrust
         } else if hasPermissionPhrase || footerLower.contains("tab to amend") || isPermissionHeader {
             kind = .permission
+        } else if hasModalOverlay && parsedOptions.options.isEmpty {
+            kind = .genericMenu
         } else if isQuestionByFooter || isQuestionByContent {
             kind = .question
         } else {
@@ -1207,6 +1222,9 @@ public enum TerminalInputInjector {
             if activity.isWaitingApproval {
                 if activity.interactivePrompt?.kind == .question {
                     return "終端正等待你選擇回答，請先點上方選項（或在自訂欄輸入）再送出一般訊息"
+                }
+                if activity.interactivePrompt?.kind == .genericMenu && activity.interactivePrompt?.options.isEmpty == true {
+                    return "終端目前停留在互動面板中，請先點「Esc 關閉」再送出一般訊息"
                 }
                 return "終端正等待「信任資料夾／權限確認」，請先點上方選項或「✓ 同意」再送出訊息"
             }

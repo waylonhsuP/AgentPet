@@ -681,7 +681,8 @@ private struct InteractivePromptCard: View {
     @ViewBuilder
     private var questionBody: some View {
         let displayQuestion = (prompt?.question.isEmpty == false) ? (prompt?.question ?? fallbackDetail) : fallbackDetail
-        let isCodePreview = (kind == .permission) && (displayQuestion.contains("\n") || displayQuestion.count > 48)
+        let isModalPanel = (kind == .genericMenu && (prompt?.options.isEmpty == true))
+        let isCodePreview = isModalPanel || ((kind == .permission) && (displayQuestion.contains("\n") || displayQuestion.count > 48))
         if isCodePreview {
             ScrollView(.vertical, showsIndicators: true) {
                 Text(displayQuestion)
@@ -840,6 +841,11 @@ private struct InteractivePromptCard: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isSubmitting)
+                } else if kind == .genericMenu && (prompt?.options.isEmpty == true) {
+                    Text(prompt?.footerHint ?? "目前為終端面板，按 Esc 關閉")
+                        .font(.system(size: 9.5, design: .rounded))
+                        .foregroundColor(.white.opacity(0.60))
+                        .lineLimit(1)
                 } else if prompt == nil || prompt?.options.isEmpty == true {
                     Button(action: onApprove) {
                         Text("✓ 同意 (Enter)")
@@ -860,7 +866,7 @@ private struct InteractivePromptCard: View {
                 Spacer(minLength: 4)
 
                 Button(action: onEscape) {
-                    Text("Esc 取消")
+                    Text((kind == .genericMenu && (prompt?.options.isEmpty == true)) ? "Esc 關閉" : "Esc 取消")
                         .font(.system(size: 10, weight: .semibold, design: .rounded))
                         .foregroundColor(Color(hex: 0xFFA699))
                         .padding(.horizontal, 8).padding(.vertical, 4)

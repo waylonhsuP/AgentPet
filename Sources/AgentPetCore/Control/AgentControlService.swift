@@ -620,6 +620,15 @@ public final class AgentControlService: @unchecked Sendable {
             return .error(400, "Bad Request", code: "empty_text", message: "text must not be empty")
         }
 
+        if case .blockInteractiveTUI(let cmd) = SlashCommandGuard.evaluate(trimmed) {
+            return .error(
+                400,
+                "Bad Request",
+                code: "interactive_tui_command_blocked",
+                message: "Command '\(cmd)' opens a full-screen interactive TUI modal that cannot be controlled via the API."
+            )
+        }
+
         // Prevent sending messages to AgentPet itself or to the calling manager agent.
         if pid == deps.currentProcessPid() {
             return .error(403, "Forbidden", code: "cannot_send_to_self", message: "Cannot send messages to AgentPet itself")

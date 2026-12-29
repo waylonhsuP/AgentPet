@@ -2277,4 +2277,62 @@ final class AgentPetCoreTests: XCTestCase {
         let agentsAfterDelete = try XCTUnwrap(listJSON["agents"] as? [[String: Any]])
         XCTAssertFalse(agentsAfterDelete.contains { ($0["pid"] as? Int) == Int(workerPid) })
     }
+
+    func testSlashCommandUsageBlockAndModalOverlayFallback() throws {
+        // 1. Full-screen TUI modal slash commands like `/usage` are blocked, while `/skill` & `/skills` remain allowed.
+        for cmd in ["/usage", "/stats", "/cost", "/context", "/plugins", "/rewind", "/USAGE"] {
+            XCTAssertEqual(SlashCommandGuard.evaluate(cmd), .blockInteractiveTUI(command: cmd.lowercased()))
+        }
+        XCTAssertEqual(SlashCommandGuard.evaluate("/skill"), .allow)
+        XCTAssertEqual(SlashCommandGuard.evaluate("/skills"), .allow)
+        XCTAssertEqual(SlashCommandGuard.evaluate("/clear"), .allow)
+        XCTAssertEqual(SlashCommandGuard.evaluate("/compact"), .allow)
+
+        // 2. Control API `POST /agents/{pid}/send` rejects `/usage` with 400 while allowing `/skill`.
+        let control = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [] },
+                activeManagedSessions: {
+                    [ManagedSessionSummary(pid: 76001, sessionId: "ap-pty-76001", providerId: "claude", directoryPath: "/tmp")]
+                },
+                isManagedPTY: { $0 == 76001 },
+                sendText: { _, _ in nil }
+            )
+        )
+        let usageRes = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/76001/send",
+                body: try JSONSerialization.data(withJSONObject: ["text": "/usage"])
+            )
+        )
+        XCTAssertEqual(usageRes.statusCode, 400)
+
+        let skillRes = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/76001/send",
+                body: try JSONSerialization.data(withJSONObject: ["text": "/skill"])
+            )
+        )
+        XCTAssertEqual(skillRes.statusCode, 200)
+
+        // 3. Defense-in-depth: any 0-option TUI modal overlay (`Esc to close` / `Tab to cycle`) is surfaced
+        //    as a `.genericMenu` prompt so AgentChatView shows its text + an Esc close button instead of wedging.
+        let usageModalScreen = """
+        Settings:  Status   Config   Usage
+        ───────────────────────────────────────
+        Current session   ████░░░░░░  40% used
+        Resets in 2h 15m
+        Tab to cycle · Esc to close
+        """
+        let modalPrompt = try XCTUnwrap(TerminalInputInjector.parseInteractivePrompt(paneTail: usageModalScreen))
+        XCTAssertEqual(modalPrompt.kind, .genericMenu)
+        XCTAssertTrue(modalPrompt.options.isEmpty)
+        XCTAssertTrue(modalPrompt.question.contains("Current session"))
+        XCTAssertEqual(modalPrompt.footerHint, "Tab to cycle · Esc to close")
+
+        let modalActivity = TerminalInputInjector.parsePaneActivity(paneTail: usageModalScreen)
+        XCTAssertTrue(modalActivity.isWaitingApproval)
+    }
 }

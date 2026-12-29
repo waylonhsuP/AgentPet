@@ -546,7 +546,9 @@ public final class AgentChatSessionStore: ObservableObject {
             else { errorMessage = "為避免背景進程崩潰，請直接點上方「Model」選單切換模型，不要直接送出 /model。" }
             return
         case .blockInteractiveTUI(let cmd):
-            errorMessage = "「\(cmd)」屬於終端互動選單指令，送入背景進程容易導致崩潰或無反應；請點右上角「跳轉」至終端機操作。"
+            errorMessage = isBackgroundManaged
+                ? "「\(cmd)」屬於終端全螢幕面板指令，無法在背景迷你視窗操作；如需查看請改於外部終端執行。"
+                : "「\(cmd)」屬於終端互動面板指令，送入背景進程容易導致無反應或卡住；請點右上角「跳轉」至終端機操作。"
             return
         case .allow: break
         }
