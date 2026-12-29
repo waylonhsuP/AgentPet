@@ -1,7 +1,8 @@
 use crate::state::AppState;
+use std::sync::Arc;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    WebviewWindowBuilder, WindowEvent,
 };
 
 pub const DOCK_LABEL: &str = "dock";
@@ -144,6 +145,18 @@ pub fn open_or_focus_chat_window(app: &AppHandle, pid: i32) -> Result<(), String
         .center()
         .build()
         .map_err(|e| format!("無法建立對話視窗：{e}"))?;
+
+    let app_for_close = app.clone();
+    win.on_window_event(move |event| {
+        if matches!(
+            event,
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+        ) {
+            app_for_close
+                .state::<Arc<AppState>>()
+                .set_active_chat_pid(None);
+        }
+    });
 
     apply_platform_panel_style(&win);
     let _ = win.set_focus();

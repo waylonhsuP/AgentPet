@@ -200,8 +200,7 @@ pub async fn send_worker_message(
             "請使用上方 Model 選單切換模型，或輸入 `/model <模型名稱>`。".to_string(),
         ),
         SlashCommandDecision::RouteToSessionResume { session_id: Some(sid) } => {
-            let _ = resume_worker_session_inner(&app, &state, pid, &sid).await?;
-            Ok("ok".to_string())
+            Ok(format!("__RESUME_SESSION__:{sid}"))
         }
         SlashCommandDecision::RouteToSessionResume { session_id: None } => {
             Ok("__OPEN_HISTORY__".to_string())

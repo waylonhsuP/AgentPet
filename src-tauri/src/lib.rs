@@ -89,10 +89,19 @@ pub fn run() {
                 let hook_handle = server_handle.clone();
                 let on_event = Arc::new(move |ev| {
                     hook_state.record_hook_event(ev);
-                    let agents = hook_state.scan_external_agents();
-                    let _ = hook_handle.emit("agents-updated", &agents);
-                    update_tray_summary(&hook_handle, &agents);
-                    sync_dock_auto_hide(&hook_handle, &hook_state, agents.len());
+                    let st = Arc::clone(&hook_state);
+                    let app_handle = hook_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st_for_scan = Arc::clone(&st);
+                        let agents = tokio::task::spawn_blocking(move || {
+                            st_for_scan.scan_external_agents()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let _ = app_handle.emit("agents-updated", &agents);
+                        update_tray_summary(&app_handle, &agents);
+                        sync_dock_auto_hide(&app_handle, &st, agents.len());
+                    });
                 });
 
                 match LocalControlServer::start(

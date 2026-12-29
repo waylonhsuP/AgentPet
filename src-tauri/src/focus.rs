@@ -149,8 +149,8 @@ fn focus_windows_host_pid(agent_pid: i32) -> bool {
     use agentpet_core::detection::ProcessTreeResolver;
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow,
-        SW_RESTORE,
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+        ShowWindow, SW_RESTORE,
     };
 
     let table = ProcessTreeResolver::capture_table();
@@ -192,7 +192,9 @@ fn focus_windows_host_pid(agent_pid: i32) -> bool {
     unsafe {
         EnumWindows(Some(enum_proc), (&mut ctx as *mut SearchCtx) as LPARAM);
         if !ctx.best_hwnd.is_null() {
-            ShowWindow(ctx.best_hwnd, SW_RESTORE);
+            if IsIconic(ctx.best_hwnd) != 0 {
+                ShowWindow(ctx.best_hwnd, SW_RESTORE);
+            }
             SetForegroundWindow(ctx.best_hwnd);
             return true;
         }
