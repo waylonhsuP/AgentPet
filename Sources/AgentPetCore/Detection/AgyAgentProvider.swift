@@ -7,11 +7,13 @@ public struct AgyAgentProvider: AgentProvider {
     public let theme = AgentTheme.agy
 
     private let brainRootURL: URL
+    private let hookRegistry: HookSessionRegistry
     private static let scriptRuntimes: Set<String> = ["node", "bun", "deno", "python", "python3"]
 
-    public init(brainRootURL: URL? = nil) {
+    public init(brainRootURL: URL? = nil, hookRegistry: HookSessionRegistry = .shared) {
         self.brainRootURL = brainRootURL ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity-cli/brain", isDirectory: true)
+        self.hookRegistry = hookRegistry
     }
 
     public func matches(process: ProcessEntry) -> Bool {
@@ -39,7 +41,7 @@ public struct AgyAgentProvider: AgentProvider {
 
     public func inspectStatus(process: ProcessEntry, cwd: String?, now: Date = Date()) -> AgentStatusSnapshot {
         LogTailReader.inspectLogStatus(
-            latestLog: locateLatestTranscript(for: cwd, startedAt: process.startedAt, launchArgs: process.args),
+            latestLog: locateLatestTranscript(for: cwd, startedAt: process.startedAt, launchArgs: process.args, pid: process.pid),
             process: process,
             isResumed: ClaudeAgentProvider.isResumedLaunch(args: process.args),
             missingDetail: "找不到紀錄（~/.gemini/antigravity-cli/brain）",
@@ -51,7 +53,23 @@ public struct AgyAgentProvider: AgentProvider {
 
     // MARK: - Brain Transcript Discovery
 
-    public func locateLatestTranscript(for cwd: String?, startedAt: Date? = nil, launchArgs: String = "") -> URL? {
+    public func locateLatestTranscript(
+        for cwd: String?,
+        startedAt: Date? = nil,
+        launchArgs: String = "",
+        pid: Int32? = nil
+    ) -> URL? {
+        let explicitId = ClaudeAgentProvider.explicitResumeSessionId(args: launchArgs)
+        if let hookURL = hookRegistry.resolveTranscriptURL(
+            providerId: "agy",
+            pid: pid,
+            explicitSessionId: explicitId,
+            cwd: cwd,
+            allowCwdFallback: explicitId == nil
+        ) {
+            return hookURL
+        }
+
         guard FileManager.default.fileExists(atPath: brainRootURL.path) else { return nil }
         let all = LogTailReader.collectFiles(in: brainRootURL, maxDepth: 4, includeHidden: true) { url in
             let lower = url.lastPathComponent.lowercased()
@@ -60,7 +78,7 @@ public struct AgyAgentProvider: AgentProvider {
         let jsonl = all.filter { $0.url.lastPathComponent.lowercased().hasSuffix(".jsonl") }
         var candidates = jsonl.isEmpty ? all : jsonl
 
-        if let explicitId = ClaudeAgentProvider.explicitResumeSessionId(args: launchArgs) {
+        if let explicitId {
             let matching = candidates
                 .filter { $0.url.pathComponents.contains(explicitId) || $0.url.lastPathComponent.contains(explicitId) }
                 .max(by: { $0.mtime < $1.mtime })

@@ -49,6 +49,7 @@ public final class LocalHookServer: @unchecked Sendable {
 
     private let bindEphemeralHTTPPort: Bool
     private let controlService: AgentControlService?
+    private let hookSessionRegistry: HookSessionRegistry
     private let onEvent: @Sendable (HookEvent) -> Void
     private let queue = DispatchQueue(label: "com.agentpet.hookserver", qos: .utility, attributes: .concurrent)
 
@@ -82,6 +83,7 @@ public final class LocalHookServer: @unchecked Sendable {
         socketPath: String = ProcessInfo.processInfo.environment["AGENTPET_SOCKET_PATH"] ?? "/tmp/agentpet.sock",
         httpPort: UInt16 = UInt16(ProcessInfo.processInfo.environment["AGENTPET_HTTP_PORT"] ?? "") ?? 17890,
         controlService: AgentControlService? = nil,
+        hookSessionRegistry: HookSessionRegistry = .shared,
         controlTokenPath: String? = ControlTokenStore.defaultTokenPath,
         controlToken: String? = nil,
         bindEphemeralHTTPPort: Bool = false,
@@ -90,6 +92,7 @@ public final class LocalHookServer: @unchecked Sendable {
         self.socketPath = socketPath
         self.httpPort = httpPort
         self.controlService = controlService
+        self.hookSessionRegistry = hookSessionRegistry
         self.controlTokenPath = controlTokenPath
         self.bindEphemeralHTTPPort = bindEphemeralHTTPPort
         self.onEvent = onEvent
@@ -253,6 +256,29 @@ public final class LocalHookServer: @unchecked Sendable {
                     writeHTTP("200 OK", "{\"ok\":true}", to: fd)
                 } else {
                     writeHTTPResponse(.error(400, "Bad Request", code: "invalid_json"), to: fd)
+                }
+            } else if req.method == "POST" && req.path == "/hooks/claude" {
+                let headerPid = req.headers["x-agentpet-caller-pid"].flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                let result = hookSessionRegistry.ingestClaudeHook(data: req.body, callerPid: headerPid)
+                if let event = result.event {
+                    onEvent(event)
+                }
+                if result.binding != nil || result.event != nil {
+                    // Return empty JSON object per Claude Code HTTP hook contract so we observe without blocking.
+                    writeHTTP("200 OK", "{}", to: fd)
+                } else {
+                    writeHTTPResponse(.error(400, "Bad Request", code: "invalid_hook_payload"), to: fd)
+                }
+            } else if req.method == "POST" && req.path == "/hooks/agy" {
+                let headerPid = req.headers["x-agentpet-caller-pid"].flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                let result = hookSessionRegistry.ingestAgyHook(data: req.body, callerPid: headerPid)
+                if let event = result.event {
+                    onEvent(event)
+                }
+                if result.binding != nil || result.event != nil {
+                    writeHTTP("200 OK", "{}", to: fd)
+                } else {
+                    writeHTTPResponse(.error(400, "Bad Request", code: "invalid_hook_payload"), to: fd)
                 }
             } else if req.path == "/agents" || req.path.hasPrefix("/agents/") {
                 guard let expectedToken = activeControlToken,
