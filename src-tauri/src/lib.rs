@@ -57,6 +57,7 @@ pub fn run() {
             commands::close_current_window,
             commands::start_dock_drag,
             commands::resize_dock_window,
+            commands::show_agent_context_menu,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -64,6 +65,11 @@ pub fn run() {
             // Setup native system tray icon + menu
             let tray_handles = setup_tray(&handle, &state_for_setup)?;
             app.manage(tray_handles);
+
+            // Handle native popup context menu clicks for Dock agents
+            app.on_menu_event(|app_handle, event| {
+                commands::handle_agent_context_menu_event(app_handle, event.id().as_ref());
+            });
 
             // Configure main floating Dock window
             if let Some(dock) = app.get_webview_window(DOCK_LABEL) {

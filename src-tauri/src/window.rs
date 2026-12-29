@@ -193,8 +193,8 @@ pub fn resize_dock(app: &AppHandle, width: f64, height: f64) -> Result<(), Strin
     let Some(dock) = app.get_webview_window(DOCK_LABEL) else {
         return Ok(());
     };
-    let clamped_w = width.clamp(196.0, 1100.0);
-    let clamped_h = height.clamp(120.0, 760.0);
+    let clamped_w = width.clamp(104.0, 1280.0);
+    let clamped_h = height.clamp(104.0, 900.0);
     dock.set_size(LogicalSize::new(clamped_w, clamped_h))
         .map_err(|e| format!("調整 Dock 視窗大小失敗：{e}"))
 }

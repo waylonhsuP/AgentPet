@@ -12,7 +12,8 @@ use agentpet_core::models::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
 fn broadcast_agents(app: &AppHandle, state: &AppState) -> Vec<AgentSummaryDto> {
@@ -248,12 +249,11 @@ pub async fn set_worker_permission_mode(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn switch_worker_model(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
+async fn switch_worker_model_inner(
+    app: &AppHandle,
+    state: &AppState,
     pid: i32,
-    model: String,
+    model: &str,
 ) -> Result<AgentSummaryDto, String> {
     let snap = state
         .worker_registry
@@ -282,11 +282,21 @@ pub async fn switch_worker_model(
         .map_err(|e| format!("切換模型失敗：{e}"))?;
 
     let _ = state.worker_registry.stop(pid, false).await;
-    let agents = broadcast_agents(&app, &state);
+    let agents = broadcast_agents(app, state);
     agents
         .into_iter()
         .find(|a| a.pid == new_snap.pid)
         .ok_or_else(|| "模型已切換，但找不到新 Worker 狀態。".to_string())
+}
+
+#[tauri::command]
+pub async fn switch_worker_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+    model: String,
+) -> Result<AgentSummaryDto, String> {
+    switch_worker_model_inner(&app, &state, pid, &model).await
 }
 
 #[tauri::command]
@@ -449,6 +459,212 @@ pub fn start_dock_drag(window: WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 pub fn resize_dock_window(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
     resize_dock(&app, width, height)
+}
+
+#[tauri::command]
+pub async fn show_agent_context_menu(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+) -> Result<(), String> {
+    let Some(agent) = state
+        .build_agent_summaries()
+        .into_iter()
+        .find(|a| a.pid == pid)
+    else {
+        return Err(format!("找不到 PID {pid} 對應的 Agent。"));
+    };
+
+    let menu = Menu::new(&app).map_err(|e| format!("建立右鍵選單失敗：{e}"))?;
+
+    if agent.has_unread {
+        let item = MenuItem::with_id(
+            &app,
+            format!("ctx:{pid}:mark_read"),
+            "標記已讀",
+            true,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?;
+        menu.append(&item).map_err(|e| e.to_string())?;
+        let sep = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
+        menu.append(&sep).map_err(|e| e.to_string())?;
+    }
+
+    let open_chat = MenuItem::with_id(
+        &app,
+        format!("ctx:{pid}:open_chat"),
+        "開啟對話框",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    menu.append(&open_chat).map_err(|e| e.to_string())?;
+
+    let focus_label = if agent.is_structured_worker {
+        "開啟專案視窗"
+    } else {
+        "跳轉原終端"
+    };
+    let focus_item = MenuItem::with_id(
+        &app,
+        format!("ctx:{pid}:focus"),
+        focus_label,
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    menu.append(&focus_item).map_err(|e| e.to_string())?;
+
+    if agent.cwd.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        let ide_item = MenuItem::with_id(
+            &app,
+            format!("ctx:{pid}:open_ide"),
+            "用 IDE 開啟",
+            true,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?;
+        menu.append(&ide_item).map_err(|e| e.to_string())?;
+    }
+
+    if agent.is_structured_worker {
+        let presets = AgentModelCatalog::presets(&agent.provider_id);
+        if !presets.is_empty() {
+            let sep = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
+            menu.append(&sep).map_err(|e| e.to_string())?;
+
+            let submenu = Submenu::new(&app, "切換模型", true).map_err(|e| e.to_string())?;
+            let current_model = agent.model.as_deref().unwrap_or("").trim().to_lowercase();
+            for opt in presets {
+                let label = if opt.detail.is_empty() {
+                    opt.label.clone()
+                } else {
+                    format!("{}（{}）", opt.label, opt.detail)
+                };
+                let checked = if opt.id.is_empty() {
+                    current_model.is_empty()
+                } else {
+                    current_model == opt.id.to_lowercase()
+                };
+                let model_item = CheckMenuItem::with_id(
+                    &app,
+                    format!("ctx:{pid}:model:{}", opt.id),
+                    label,
+                    true,
+                    checked,
+                    None::<&str>,
+                )
+                .map_err(|e| e.to_string())?;
+                submenu.append(&model_item).map_err(|e| e.to_string())?;
+            }
+            menu.append(&submenu).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let sep_end = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
+    menu.append(&sep_end).map_err(|e| e.to_string())?;
+
+    let term_item = MenuItem::with_id(
+        &app,
+        format!("ctx:{pid}:terminate"),
+        format!("關閉 Agent (PID {pid})"),
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    menu.append(&term_item).map_err(|e| e.to_string())?;
+
+    let kill_item = MenuItem::with_id(
+        &app,
+        format!("ctx:{pid}:force_kill"),
+        "強制結束",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    menu.append(&kill_item).map_err(|e| e.to_string())?;
+
+    window
+        .popup_menu(&menu)
+        .map_err(|e| format!("顯示原生右鍵選單失敗：{e}"))
+}
+
+pub fn handle_agent_context_menu_event(app: &AppHandle, raw_id: &str) {
+    let Some(rest) = raw_id.strip_prefix("ctx:") else {
+        return;
+    };
+    let Some((pid_str, action)) = rest.split_once(':') else {
+        return;
+    };
+    let Ok(pid) = pid_str.parse::<i32>() else {
+        return;
+    };
+
+    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    let app_handle = app.clone();
+
+    if let Some(model_id) = action.strip_prefix("model:") {
+        let model_owned = model_id.to_string();
+        tauri::async_runtime::spawn(async move {
+            if let Ok(updated) =
+                switch_worker_model_inner(&app_handle, &state, pid, &model_owned).await
+            {
+                let _ = open_or_focus_chat_window(&app_handle, updated.pid);
+            }
+        });
+        return;
+    }
+
+    match action {
+        "mark_read" => {
+            if let Some((agent, _)) = state.find_agent_instance(pid) {
+                state.mark_agent_read(&agent.id());
+                broadcast_agents(&app_handle, &state);
+            }
+        }
+        "open_chat" => {
+            tauri::async_runtime::spawn(async move {
+                let _ = open_or_focus_chat_window(&app_handle, pid);
+            });
+        }
+        "focus" => {
+            if let Some((agent, is_structured)) = state.find_agent_instance(pid) {
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        focus::focus_agent(&agent, is_structured)
+                    })
+                    .await;
+                });
+            }
+        }
+        "open_ide" => {
+            if let Some((agent, _)) = state.find_agent_instance(pid) {
+                if let Some(cwd) = agent.cwd {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            focus::open_project_in_ide(&cwd)
+                        })
+                        .await;
+                    });
+                }
+            }
+        }
+        "terminate" | "force_kill" => {
+            let force = action == "force_kill";
+            tauri::async_runtime::spawn(async move {
+                if state.worker_registry.is_structured_worker(pid) {
+                    let _ = state.worker_registry.stop(pid, force).await;
+                } else {
+                    let _ = terminate_external_pid(pid, force);
+                    state.remove_external_agent(pid);
+                }
+                broadcast_agents(&app_handle, &state);
+            });
+        }
+        _ => {}
+    }
 }
 
 fn terminate_external_pid(pid: i32, force: bool) -> bool {

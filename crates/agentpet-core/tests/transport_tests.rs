@@ -704,3 +704,29 @@ done
     );
     registry.stop(gui_snap.pid, true).await;
 }
+
+#[test]
+fn windows_fallback_search_dirs_include_common_cli_locations_and_deduplicate() {
+    use agentpet_core::transport::windows_fallback_search_dirs;
+    use std::ffi::OsStr;
+
+    let dirs = windows_fallback_search_dirs(
+        Some(OsStr::new("C:\\Users\\dev\\AppData\\Local")),
+        Some(OsStr::new("C:\\Users\\dev\\AppData\\Roaming")),
+        Some(OsStr::new("C:\\Users\\dev")),
+    );
+    let rendered: Vec<String> = dirs
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(rendered.len(), 4);
+    assert!(rendered[0].ends_with("AppData/Local/agy/bin"));
+    assert!(rendered[1].ends_with("AppData/Roaming/npm"));
+    assert!(rendered[2].ends_with("Users/dev/.local/bin"));
+    assert!(rendered[3].ends_with("Users/dev/.cargo/bin"));
+
+    // Empty env vars are skipped cleanly.
+    let partial = windows_fallback_search_dirs(Some(OsStr::new("")), None, Some(OsStr::new("/home/u")));
+    assert_eq!(partial.len(), 2);
+}
+
