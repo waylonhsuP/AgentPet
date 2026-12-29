@@ -3492,4 +3492,105 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertNil(TerminalInputInjector.parseInteractivePrompt(paneTail: claudeBypassBar))
         XCTAssertFalse(TerminalInputInjector.parsePaneActivity(paneTail: claudeBypassBar).isWaitingApproval)
     }
+
+    func testPermissionModesForClaudeCodexLauncherAndMCPGuard() async throws {
+        // 1. Claude stream-json CLI arguments map permission modes accurately.
+        let askArgs = ClaudeStreamJSONTransport.buildArguments(model: nil, sessionId: "s1", resumeSessionId: nil, permissionMode: .ask)
+        XCTAssertFalse(askArgs.contains("--permission-mode"))
+
+        let editArgs = ClaudeStreamJSONTransport.buildArguments(model: nil, sessionId: "s1", resumeSessionId: nil, permissionMode: .acceptEdits)
+        let editIdx = try XCTUnwrap(editArgs.firstIndex(of: "--permission-mode"))
+        XCTAssertEqual(editArgs[editArgs.index(after: editIdx)], "acceptEdits")
+
+        let bypassArgs = ClaudeStreamJSONTransport.buildArguments(model: nil, sessionId: "s1", resumeSessionId: nil, permissionMode: .bypassAll)
+        let bypassIdx = try XCTUnwrap(bypassArgs.firstIndex(of: "--permission-mode"))
+        XCTAssertEqual(bypassArgs[bypassArgs.index(after: bypassIdx)], "bypassPermissions")
+
+        // 2. AgentLaunchRequest enforces `.ask` for MCP workers (`ownerPid != nil`) while preserving mode for GUI (`ownerPid == nil`).
+        let guiReq = AgentLaunchRequest(providerId: "claude", directoryPath: "/tmp", mode: .backgroundBuiltIn, ownerPid: nil, permissionMode: .bypassAll)
+        XCTAssertEqual(guiReq.permissionMode, .bypassAll)
+        let mcpReq = AgentLaunchRequest(providerId: "claude", directoryPath: "/tmp", mode: .backgroundBuiltIn, ownerPid: 12345, permissionMode: .bypassAll)
+        XCTAssertEqual(mcpReq.permissionMode, .ask)
+
+        XCTAssertEqual(AgentLauncher.permissionModeArguments(for: "claude", mode: .acceptEdits), ["--permission-mode", "acceptEdits"])
+        XCTAssertEqual(AgentLauncher.permissionModeArguments(for: "codex", mode: .bypassAll), ["--dangerously-bypass-approvals-and-sandbox"])
+
+        // 3. End-to-end: switching a GUI structured Claude agent live from `.ask` to `.bypassAll`
+        // auto-approves a pending Bash control_request AND auto-approves subsequent tool requests,
+        // while MCP-owned workers (`ownerPid != nil`) refuse permission mode elevation.
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-perm-mode-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let mockScriptURL = tempDir.appendingPathComponent("mock-claude-perm.sh")
+        let mockScript = """
+        #!/bin/sh
+        printf '{"type":"system","subtype":"init","session_id":"perm-mode-sid"}\\n'
+        while IFS= read -r line; do
+          case "$line" in
+            *'"type":"user"'*)
+              printf '{"type":"control_request","request_id":"perm-live-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git status"}}}\\n'
+              ;;
+            *'"type":"control_response"'*)
+              printf '{"type":"result","subtype":"success","result":"AUTO-APPROVED-OK","session_id":"perm-mode-sid"}\\n'
+              ;;
+          esac
+        done
+        """
+        try mockScript.write(to: mockScriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockScriptURL.path)
+
+        let registry = StructuredWorkerRegistry { _, _ in
+            ClaudeStreamJSONTransport(executableURL: mockScriptURL)
+        }
+
+        // GUI-launched (`ownerPid: nil`) starts in `.ask`, hits waiting approval, then switches live to `.bypassAll`.
+        let guiSnap = try await registry.spawn(
+            providerId: "claude",
+            directoryPath: tempDir.path,
+            initialPrompt: "Check git status",
+            ownerPid: nil,
+            permissionMode: .ask
+        )
+        defer {
+            _ = registry.stopSync(pid: guiSnap.pid, force: true)
+        }
+        XCTAssertEqual(guiSnap.permissionMode, .ask)
+
+        for _ in 0..<40 where registry.snapshot(for: guiSnap.pid)?.pendingApproval == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(registry.snapshot(for: guiSnap.pid)?.pendingApproval?.id, "perm-live-1")
+
+        try await registry.setPermissionMode(pid: guiSnap.pid, mode: .bypassAll)
+        for _ in 0..<40 where registry.snapshot(for: guiSnap.pid)?.state != .idle {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let afterSwitch = try XCTUnwrap(registry.snapshot(for: guiSnap.pid))
+        XCTAssertEqual(afterSwitch.permissionMode, .bypassAll)
+        XCTAssertNil(afterSwitch.pendingApproval)
+        XCTAssertEqual(afterSwitch.messages.last(where: { $0.role == .assistant })?.text, "AUTO-APPROVED-OK")
+
+        // MCP-launched (`ownerPid: 77777`) MUST remain `.ask` even if `.bypassAll` was passed, and reject live elevation.
+        let mcpSnap = try await registry.spawn(
+            providerId: "claude",
+            directoryPath: tempDir.path,
+            initialPrompt: nil,
+            ownerPid: 77777,
+            permissionMode: .bypassAll
+        )
+        defer {
+            _ = registry.stopSync(pid: mcpSnap.pid, force: true)
+        }
+        XCTAssertEqual(mcpSnap.permissionMode, .ask)
+        do {
+            try await registry.setPermissionMode(pid: mcpSnap.pid, mode: .bypassAll)
+            XCTFail("Expected MCP worker to reject permission mode elevation")
+        } catch WorkerTransportError.unsupportedOperation {
+            // Expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
 }

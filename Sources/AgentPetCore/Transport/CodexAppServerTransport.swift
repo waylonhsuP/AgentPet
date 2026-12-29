@@ -6,6 +6,11 @@ import Foundation
 public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sendable {
     public let providerId = "codex"
 
+    private struct PendingApproval: @unchecked Sendable {
+        let rpcId: JSONValueBox
+        let method: String
+    }
+
     private let executableURLOverride: URL?
     private let argumentsOverride: [String]?
     private let resumeSessionId: String?
@@ -13,8 +18,9 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
 
     private let lock = NSLock()
     private var _sessionId: String?
+    private var _permissionMode: AgentPermissionMode
     private var _stopped = false
-    private var pendingApprovals: [String: JSONValueBox] = [:]
+    private var pendingApprovals: [String: PendingApproval] = [:]
 
     private let continuation: AsyncStream<WorkerEvent>.Continuation
     public let events: AsyncStream<WorkerEvent>
@@ -30,12 +36,14 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
     public init(
         executableURL: URL? = nil,
         arguments: [String]? = nil,
-        resumeSessionId: String? = nil
+        resumeSessionId: String? = nil,
+        permissionMode: AgentPermissionMode = .ask
     ) {
         self.executableURLOverride = executableURL
         self.argumentsOverride = arguments
         let trimmed = resumeSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.resumeSessionId = (trimmed?.isEmpty == false) ? trimmed : nil
+        self._permissionMode = permissionMode
 
         var captured: AsyncStream<WorkerEvent>.Continuation!
         self.events = AsyncStream<WorkerEvent> { cont in
@@ -153,18 +161,39 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
     }
 
     public func respondApproval(requestId: String, allow: Bool) async throws {
-        let rpcId: JSONValueBox = try lock.withLock {
-            guard let id = pendingApprovals.removeValue(forKey: requestId) else {
+        let pending: PendingApproval = try lock.withLock {
+            guard let item = pendingApprovals.removeValue(forKey: requestId) else {
                 throw WorkerTransportError.approvalNotPending(requestId)
             }
-            return id
+            return item
         }
 
         try client.sendResultResponse(
-            id: rpcId,
+            id: pending.rpcId,
             result: ["decision": allow ? "accept" : "decline"] as [String: Any]
         )
         continuation.yield(.stateChanged(allow ? .working : .idle))
+    }
+
+    public func setPermissionMode(_ mode: AgentPermissionMode) async throws {
+        let autoApproved: [PendingApproval] = lock.withLock {
+            _permissionMode = mode
+            var matched: [PendingApproval] = []
+            var keysToRemove: [String] = []
+            for (key, item) in pendingApprovals where Self.shouldAutoApprove(method: item.method, mode: mode) {
+                matched.append(item)
+                keysToRemove.append(key)
+            }
+            for key in keysToRemove {
+                pendingApprovals.removeValue(forKey: key)
+            }
+            return matched
+        }
+
+        for item in autoApproved {
+            try client.sendResultResponse(id: item.rpcId, result: ["decision": "accept"] as [String: Any])
+            continuation.yield(.stateChanged(.working))
+        }
     }
 
     public func stop(force: Bool) async throws {
@@ -178,6 +207,18 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
     }
 
     // MARK: - Codex App Server Notification & Approval Parsing
+
+    private static func shouldAutoApprove(method: String, mode: AgentPermissionMode) -> Bool {
+        let lower = method.lowercased()
+        switch mode {
+        case .ask:
+            return false
+        case .acceptEdits:
+            return lower.contains("filechange") || lower.contains("file_change")
+        case .bypassAll:
+            return lower.contains("approval")
+        }
+    }
 
     private func handleNotification(method: String, params: JSONValueBox) {
         let dict = params.dictionary ?? [:]
@@ -197,7 +238,15 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
         let request = Self.parseApprovalRequest(rpcId: rpcId, method: method, params: dict)
 
         lock.lock()
-        pendingApprovals[request.id] = rpcId
+        let mode = _permissionMode
+        if Self.shouldAutoApprove(method: method, mode: mode) {
+            lock.unlock()
+            try? client.sendResultResponse(id: rpcId, result: ["decision": "accept"] as [String: Any])
+            continuation.yield(.toolActivity(name: request.toolName ?? "Tool", summary: "已自動同意 \(request.detail)"))
+            continuation.yield(.stateChanged(.working))
+            return
+        }
+        pendingApprovals[request.id] = PendingApproval(rpcId: rpcId, method: method)
         lock.unlock()
 
         continuation.yield(.stateChanged(.waiting))

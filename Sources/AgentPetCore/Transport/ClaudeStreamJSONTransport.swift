@@ -7,6 +7,11 @@ import Darwin
 public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked Sendable {
     public let providerId = "claude"
 
+    private struct PendingControlRequest: @unchecked Sendable {
+        let input: [String: Any]
+        let toolName: String?
+    }
+
     private let executableURLOverride: URL?
     private let extraArguments: [String]
     private let resumeSessionId: String?
@@ -20,11 +25,12 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     private var stderrPipe: Pipe?
     private var _pid: Int32?
     private var _sessionId: String?
+    private var _permissionMode: AgentPermissionMode
     private var _stopped = false
     private var _started = false
     private var stdoutBuffer = Data()
     private var stderrTail = ""
-    private var pendingControlRequests: [String: [String: Any]] = [:]
+    private var pendingControlRequests: [String: PendingControlRequest] = [:]
     private var pendingResultDenials: [String: String] = [:]
 
     private let continuation: AsyncStream<WorkerEvent>.Continuation
@@ -46,7 +52,8 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         executableURL: URL? = nil,
         extraArguments: [String] = [],
         sessionId: String? = nil,
-        resumeSessionId: String? = nil
+        resumeSessionId: String? = nil,
+        permissionMode: AgentPermissionMode = .ask
     ) {
         self.executableURLOverride = executableURL
         self.extraArguments = extraArguments
@@ -55,6 +62,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         let trimmedResume = resumeSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.resumeSessionId = (trimmedResume?.isEmpty == false) ? trimmedResume : nil
         self._sessionId = self.resumeSessionId ?? self.requestedSessionId
+        self._permissionMode = permissionMode
 
         var captured: AsyncStream<WorkerEvent>.Continuation!
         self.events = AsyncStream<WorkerEvent> { cont in
@@ -75,6 +83,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         model: String?,
         sessionId: String?,
         resumeSessionId: String?,
+        permissionMode: AgentPermissionMode = .ask,
         extraArguments: [String] = []
     ) -> [String] {
         var args = [
@@ -85,6 +94,14 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             "--verbose",
             "--include-partial-messages"
         ]
+        switch permissionMode {
+        case .ask:
+            break
+        case .acceptEdits:
+            args.append(contentsOf: ["--permission-mode", "acceptEdits"])
+        case .bypassAll:
+            args.append(contentsOf: ["--permission-mode", "bypassPermissions"])
+        }
         if let model = model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
             args.append(contentsOf: ["--model", model])
         }
@@ -107,10 +124,12 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         }
 
         let effectiveSid = resumeSessionId == nil ? (requestedSessionId ?? UUID().uuidString.lowercased()) : nil
+        let activePermissionMode = lock.withLock { _permissionMode }
         let args = Self.buildArguments(
             model: model,
             sessionId: effectiveSid,
             resumeSessionId: resumeSessionId,
+            permissionMode: activePermissionMode,
             extraArguments: extraArguments
         )
 
@@ -231,9 +250,9 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     }
 
     public func respondApproval(requestId: String, allow: Bool) async throws {
-        let lookup: (controlInput: [String: Any]?, resultDenial: String?) = lock.withLock {
-            if let input = pendingControlRequests.removeValue(forKey: requestId) {
-                return (input, nil)
+        let lookup: (controlReq: PendingControlRequest?, resultDenial: String?) = lock.withLock {
+            if let req = pendingControlRequests.removeValue(forKey: requestId) {
+                return (req, nil)
             }
             if let denial = pendingResultDenials.removeValue(forKey: requestId) {
                 return (nil, denial)
@@ -241,29 +260,8 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             return (nil, nil)
         }
 
-        if let pendingInput = lookup.controlInput {
-            let decisionBody: [String: Any]
-            if allow {
-                decisionBody = [
-                    "behavior": "allow",
-                    "updatedInput": pendingInput
-                ] as [String: Any]
-            } else {
-                decisionBody = [
-                    "behavior": "deny",
-                    "message": "User denied the permission request in AgentPet."
-                ] as [String: Any]
-            }
-
-            let responsePayload: [String: Any] = [
-                "type": "control_response",
-                "response": [
-                    "subtype": "success",
-                    "request_id": requestId,
-                    "response": decisionBody
-                ] as [String: Any]
-            ]
-            try writeJSONLine(responsePayload)
+        if let pendingReq = lookup.controlReq {
+            try writeControlDecision(requestId: requestId, input: pendingReq.input, allow: allow)
             continuation.yield(.stateChanged(.working))
             return
         }
@@ -276,6 +274,79 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         }
 
         throw WorkerTransportError.approvalNotPending(requestId)
+    }
+
+    public func setPermissionMode(_ mode: AgentPermissionMode) async throws {
+        let (isActive, autoApproveBatch): (Bool, [(id: String, req: PendingControlRequest)]) = lock.withLock {
+            _permissionMode = mode
+            let running = _started && !_stopped && (process?.isRunning == true)
+            var matched: [(String, PendingControlRequest)] = []
+            for (reqId, pending) in pendingControlRequests where Self.shouldAutoApprove(toolName: pending.toolName, mode: mode) {
+                matched.append((reqId, pending))
+            }
+            for (reqId, _) in matched {
+                pendingControlRequests.removeValue(forKey: reqId)
+            }
+            return (running, matched)
+        }
+
+        guard isActive else { return }
+
+        let modeControlPayload: [String: Any] = [
+            "type": "control_request",
+            "request_id": "perm-mode-\(UUID().uuidString.prefix(8))",
+            "request": [
+                "subtype": "set_permission_mode",
+                "mode": mode.claudePermissionModeValue
+            ] as [String: Any]
+        ]
+        try? writeJSONLine(modeControlPayload)
+
+        for item in autoApproveBatch {
+            try writeControlDecision(requestId: item.id, input: item.req.input, allow: true)
+            continuation.yield(.stateChanged(.working))
+        }
+    }
+
+    private func writeControlDecision(requestId: String, input: [String: Any], allow: Bool) throws {
+        let decisionBody: [String: Any]
+        if allow {
+            decisionBody = [
+                "behavior": "allow",
+                "updatedInput": input
+            ] as [String: Any]
+        } else {
+            decisionBody = [
+                "behavior": "deny",
+                "message": "User denied the permission request in AgentPet."
+            ] as [String: Any]
+        }
+
+        let responsePayload: [String: Any] = [
+            "type": "control_response",
+            "response": [
+                "subtype": "success",
+                "request_id": requestId,
+                "response": decisionBody
+            ] as [String: Any]
+        ]
+        try writeJSONLine(responsePayload)
+    }
+
+    private static func shouldAutoApprove(toolName: String?, mode: AgentPermissionMode) -> Bool {
+        let lower = (toolName ?? "").lowercased()
+        if lower == "askuserquestion" || lower.contains("question") {
+            return false
+        }
+        switch mode {
+        case .ask:
+            return false
+        case .acceptEdits:
+            let editTools: Set<String> = ["edit", "write", "multiedit", "notebookedit", "edit_file", "write_file"]
+            return editTools.contains(lower)
+        case .bypassAll:
+            return true
+        }
     }
 
     public func stop(force: Bool) async throws {
@@ -384,6 +455,24 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
 
     private func handleNDJSONLine(_ line: String) {
         let parsed = Self.parseNDJSONLine(line)
+
+        if let controlInput = parsed.controlRequestInput,
+           let approvalReq = parsed.events.compactMap({ event -> ApprovalRequest? in
+               if case .approvalRequired(let req) = event { return req }
+               return nil
+           }).first {
+            let mode = lock.withLock { _permissionMode }
+            if Self.shouldAutoApprove(toolName: approvalReq.toolName, mode: mode) {
+                try? writeControlDecision(requestId: approvalReq.id, input: controlInput, allow: true)
+                continuation.yield(.toolActivity(
+                    name: approvalReq.toolName ?? "Tool",
+                    summary: "已自動同意 \(approvalReq.detail)"
+                ))
+                continuation.yield(.stateChanged(.working))
+                return
+            }
+        }
+
         for event in parsed.events {
             if case .sessionReady(let sid, _) = event {
                 lock.lock()
@@ -393,7 +482,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             if case .approvalRequired(let req) = event {
                 lock.lock()
                 if let controlInput = parsed.controlRequestInput {
-                    pendingControlRequests[req.id] = controlInput
+                    pendingControlRequests[req.id] = PendingControlRequest(input: controlInput, toolName: req.toolName)
                 } else {
                     pendingResultDenials[req.id] = req.detail
                 }

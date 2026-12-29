@@ -12,6 +12,7 @@ public struct StructuredWorkerSnapshot: Identifiable, Equatable, Sendable {
     public let cwd: String
     public let model: String?
     public let ownerPid: Int32?
+    public let permissionMode: AgentPermissionMode
     public let startedAt: Date
     public let state: AgentState
     public let statusDetail: String
@@ -91,6 +92,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         let ownerPid: Int32?
         let startedAt: Date
 
+        var permissionMode: AgentPermissionMode
         var cliSessionId: String?
         var transcriptPath: String?
         var state: AgentState = .idle
@@ -110,6 +112,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
             cwd: String,
             model: String?,
             ownerPid: Int32?,
+            permissionMode: AgentPermissionMode,
             startedAt: Date
         ) {
             self.transport = transport
@@ -119,6 +122,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
             self.cwd = cwd
             self.model = model
             self.ownerPid = ownerPid
+            self.permissionMode = permissionMode
             self.startedAt = startedAt
             self.lastActivity = startedAt
             self.cliSessionId = transport.sessionId
@@ -134,6 +138,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
                 cwd: cwd,
                 model: model,
                 ownerPid: ownerPid,
+                permissionMode: permissionMode,
                 startedAt: startedAt,
                 state: state,
                 statusDetail: statusDetail,
@@ -159,14 +164,18 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
     }
 
     /// Default factory creating the provider-appropriate structured transport.
-    public static func defaultTransportFactory(providerId: String, resumeSessionId: String?) throws -> any AgentWorkerTransport {
+    public static func defaultTransportFactory(
+        providerId: String,
+        resumeSessionId: String?,
+        permissionMode: AgentPermissionMode = .ask
+    ) throws -> any AgentWorkerTransport {
         switch providerId.lowercased() {
         case "claude":
-            return ClaudeStreamJSONTransport(resumeSessionId: resumeSessionId)
+            return ClaudeStreamJSONTransport(resumeSessionId: resumeSessionId, permissionMode: permissionMode)
         case "codex":
-            return CodexAppServerTransport(resumeSessionId: resumeSessionId)
+            return CodexAppServerTransport(resumeSessionId: resumeSessionId, permissionMode: permissionMode)
         case "agy":
-            return AgyACPTransport(resumeSessionId: resumeSessionId)
+            return AgyACPTransport(resumeSessionId: resumeSessionId, permissionMode: permissionMode)
         default:
             throw WorkerTransportError.unsupportedOperation("Provider '\(providerId)' 尚無對應的結構化 Transport")
         }
@@ -203,10 +212,16 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         model: String? = nil,
         initialPrompt: String? = nil,
         ownerPid: Int32? = nil,
-        resumeSessionId: String? = nil
+        resumeSessionId: String? = nil,
+        permissionMode: AgentPermissionMode = .ask
     ) async throws -> StructuredWorkerSnapshot {
         let normalizedProvider = providerId.lowercased()
+        // Enforce Human-in-the-Loop for MCP orchestrator workers (`ownerPid != nil`): never auto-approve.
+        let effectivePermissionMode: AgentPermissionMode = (ownerPid != nil) ? .ask : permissionMode
         let transport = try transportFactory(normalizedProvider, resumeSessionId)
+        if effectivePermissionMode != .ask {
+            try await transport.setPermissionMode(effectivePermissionMode)
+        }
         do {
             try await transport.start(cwd: directoryPath, model: model, initialPrompt: initialPrompt)
         } catch {
@@ -227,6 +242,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
             cwd: directoryPath,
             model: model,
             ownerPid: ownerPid,
+            permissionMode: effectivePermissionMode,
             startedAt: now
         )
         if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
@@ -302,6 +318,41 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         notifyObservers()
     }
 
+    public func setPermissionMode(pid: Int32, mode: AgentPermissionMode) async throws {
+        let (entry, transport): (Entry, any AgentWorkerTransport) = try lock.withLock {
+            guard let entry = entriesByPid[pid], !entry.exited else {
+                throw WorkerTransportError.alreadyStopped
+            }
+            if entry.ownerPid != nil {
+                throw WorkerTransportError.unsupportedOperation("MCP 主管派出的 Worker 維持人工確認，不允許切換自動同意")
+            }
+            return (entry, entry.transport)
+        }
+
+        try await transport.setPermissionMode(mode)
+
+        lock.withLock {
+            entry.permissionMode = mode
+            if let pending = entry.pendingApproval {
+                let toolLower = (pending.toolName ?? "").lowercased()
+                let isQuestion = toolLower == "askuserquestion" || toolLower.contains("question")
+                let editTools: Set<String> = ["edit", "write", "multiedit", "notebookedit", "edit_file", "write_file", "filechange", "file_change"]
+                let clearedByBypass = (mode == .bypassAll && !isQuestion)
+                let clearedByAcceptEdits = (mode == .acceptEdits && (editTools.contains(toolLower) || toolLower.contains("edit") || toolLower.contains("write") || toolLower.contains("file")))
+                if clearedByBypass || clearedByAcceptEdits {
+                    entry.pendingApproval = nil
+                    if entry.state == .waiting {
+                        entry.state = .working
+                        entry.statusDetail = "已切換為\(mode.shortLabel)，繼續執行中"
+                    }
+                }
+            }
+            entry.lastActivity = Date()
+        }
+
+        notifyObservers()
+    }
+
     @discardableResult
     public func stop(pid: Int32, force: Bool = false) async -> Bool {
         let removed: (transport: any AgentWorkerTransport, task: Task<Void, Never>?)? = lock.withLock {
@@ -351,7 +402,8 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         model: String? = nil,
         initialPrompt: String? = nil,
         ownerPid: Int32? = nil,
-        resumeSessionId: String? = nil
+        resumeSessionId: String? = nil,
+        permissionMode: AgentPermissionMode = .ask
     ) -> Result<StructuredWorkerSnapshot, Error> {
         runBlocking {
             try await self.spawn(
@@ -360,7 +412,8 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
                 model: model,
                 initialPrompt: initialPrompt,
                 ownerPid: ownerPid,
-                resumeSessionId: resumeSessionId
+                resumeSessionId: resumeSessionId,
+                permissionMode: permissionMode
             )
         }
     }
@@ -376,6 +429,14 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
     public func respondApprovalSync(pid: Int32, requestId: String, allow: Bool) -> String? {
         let res: Result<Void, Error> = runBlocking {
             try await self.respondApproval(pid: pid, requestId: requestId, allow: allow)
+        }
+        if case .failure(let error) = res { return error.localizedDescription }
+        return nil
+    }
+
+    public func setPermissionModeSync(pid: Int32, mode: AgentPermissionMode) -> String? {
+        let res: Result<Void, Error> = runBlocking {
+            try await self.setPermissionMode(pid: pid, mode: mode)
         }
         if case .failure(let error) = res { return error.localizedDescription }
         return nil

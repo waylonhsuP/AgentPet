@@ -10,6 +10,7 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
         let rpcId: JSONValueBox
         let allowOptionId: String?
         let rejectOptionId: String?
+        let toolKind: String?
     }
 
     private let executableURLOverride: URL?
@@ -19,6 +20,7 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
 
     private let lock = NSLock()
     private var _sessionId: String?
+    private var _permissionMode: AgentPermissionMode
     private var _stopped = false
     private var pendingPermissions: [String: PendingPermission] = [:]
     private var activePromptTask: Task<Void, Never>?
@@ -37,12 +39,14 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
     public init(
         executableURL: URL? = nil,
         arguments: [String]? = nil,
-        resumeSessionId: String? = nil
+        resumeSessionId: String? = nil,
+        permissionMode: AgentPermissionMode = .ask
     ) {
         self.executableURLOverride = executableURL
         self.argumentsOverride = arguments
         let trimmed = resumeSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.resumeSessionId = (trimmed?.isEmpty == false) ? trimmed : nil
+        self._permissionMode = permissionMode
 
         var captured: AsyncStream<WorkerEvent>.Continuation!
         self.events = AsyncStream<WorkerEvent> { cont in
@@ -245,6 +249,30 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
         continuation.yield(.stateChanged(allow ? .working : .idle))
     }
 
+    public func setPermissionMode(_ mode: AgentPermissionMode) async throws {
+        let autoApproved: [(rpcId: JSONValueBox, allowId: String)] = lock.withLock {
+            _permissionMode = mode
+            var matched: [(JSONValueBox, String)] = []
+            var keysToRemove: [String] = []
+            for (key, item) in pendingPermissions
+                where Self.shouldAutoApprove(toolKind: item.toolKind, mode: mode),
+                      let allowId = item.allowOptionId {
+                matched.append((item.rpcId, allowId))
+                keysToRemove.append(key)
+            }
+            for key in keysToRemove {
+                pendingPermissions.removeValue(forKey: key)
+            }
+            return matched
+        }
+
+        for item in autoApproved {
+            let outcome: [String: Any] = ["outcome": "selected", "optionId": item.allowId]
+            try client.sendResultResponse(id: item.rpcId, result: ["outcome": outcome] as [String: Any])
+            continuation.yield(.stateChanged(.working))
+        }
+    }
+
     public func stop(force: Bool) async throws {
         let task: Task<Void, Never>? = lock.withLock {
             _stopped = true
@@ -260,6 +288,18 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
     }
 
     // MARK: - ACP Notification & Permission Parsing
+
+    private static func shouldAutoApprove(toolKind: String?, mode: AgentPermissionMode) -> Bool {
+        let lower = (toolKind ?? "").lowercased()
+        switch mode {
+        case .ask:
+            return false
+        case .acceptEdits:
+            return lower.contains("edit") || lower.contains("write") || lower.contains("file")
+        case .bypassAll:
+            return true
+        }
+    }
 
     private func handleNotification(method: String, params: JSONValueBox) {
         guard method == "session/update", let dict = params.dictionary else { return }
@@ -278,10 +318,20 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
         let reqId = parsed.request.id
 
         lock.lock()
+        let mode = _permissionMode
+        if Self.shouldAutoApprove(toolKind: parsed.request.toolName, mode: mode), let allowId = parsed.allowOptionId {
+            lock.unlock()
+            let outcome: [String: Any] = ["outcome": "selected", "optionId": allowId]
+            try? client.sendResultResponse(id: rpcId, result: ["outcome": outcome] as [String: Any])
+            continuation.yield(.toolActivity(name: parsed.request.toolName ?? "Tool", summary: "已自動同意 \(parsed.request.detail)"))
+            continuation.yield(.stateChanged(.working))
+            return
+        }
         pendingPermissions[reqId] = PendingPermission(
             rpcId: rpcId,
             allowOptionId: parsed.allowOptionId,
-            rejectOptionId: parsed.rejectOptionId
+            rejectOptionId: parsed.rejectOptionId,
+            toolKind: parsed.request.toolName
         )
         lock.unlock()
 

@@ -32,6 +32,7 @@ struct NewAgentView: View {
     @State private var resumableSessions: [ResumableSessionSummary] = []
     @State private var isLoadingSessions = false
     @State private var selectedResumeSessionId: String? = nil
+    @State private var selectedPermissionMode: AgentPermissionMode = AgentPermissionMode.loadSavedDefault()
     @State private var launchingTarget: LaunchTarget? = nil
     @State private var errorMessage: String?
     @State private var copiedInstallCommand = false
@@ -82,18 +83,18 @@ struct NewAgentView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: "plus.circle.fill").font(.system(size: 14)).foregroundColor(Color(hex: 0x73D9FF))
                 Text("新增 AI Agent").font(.system(size: 13.5, weight: .bold, design: .rounded)).foregroundColor(.white)
                 Spacer()
                 GlassCloseButton(helpText: "關閉 (Esc)", action: onClose)
             }
-            .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 6)
+            .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 5)
 
             Divider().background(Color.white.opacity(0.12))
 
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
                 providerSelector
                 if !selectedProviderAvailable {
                     missingCLIHelperBanner
@@ -101,6 +102,7 @@ struct NewAgentView: View {
                 modelSelector
                 folderSelector
                 sessionSelector
+                permissionModeSelector
                 protocolInfoBanner
 
                 if let error = errorMessage {
@@ -117,7 +119,7 @@ struct NewAgentView: View {
             }
             .padding(.horizontal, 14).padding(.bottom, 14)
         }
-        .frame(width: 424, height: 566)
+        .frame(width: 424, height: 616)
         .glassWindowChrome(opacity: 0.96)
         .onAppear(perform: loadInitialState)
         .onChange(of: selectedFolderPath) { _ in
@@ -127,6 +129,9 @@ struct NewAgentView: View {
         .onChange(of: selectedProviderId) { _ in
             selectedResumeSessionId = nil
             reloadResumableSessions()
+        }
+        .onChange(of: selectedPermissionMode) { mode in
+            AgentPermissionMode.saveDefault(mode)
         }
     }
 
@@ -390,6 +395,62 @@ struct NewAgentView: View {
         }
     }
 
+    private var permissionModeSelector: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                sectionLabel("權限與自動同意模式")
+                Spacer()
+                Text(selectedPermissionMode.detailLabel)
+                    .font(.system(size: 9))
+                    .foregroundColor(.white.opacity(0.50))
+                    .lineLimit(1)
+            }
+            HStack(spacing: 6) {
+                ForEach(AgentPermissionMode.allCases, id: \.self) { mode in
+                    let chosen = (selectedPermissionMode == mode)
+                    let tint = permissionTint(for: mode)
+                    Button(action: { selectedPermissionMode = mode }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: permissionIcon(for: mode))
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(chosen ? tint : .white.opacity(0.55))
+                            Text(mode.shortLabel)
+                                .font(.system(size: 10, weight: chosen ? .bold : .medium, design: .rounded))
+                                .foregroundColor(chosen ? .white : .white.opacity(0.75))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 6).padding(.vertical, 5.5)
+                        .glassBox(
+                            radius: 8,
+                            fill: chosen ? tint.opacity(0.22) : Color.white.opacity(0.05),
+                            stroke: chosen ? tint.opacity(0.85) : Color.white.opacity(0.12),
+                            lineWidth: chosen ? 1.1 : 0.8
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(mode.detailLabel)
+                }
+            }
+        }
+    }
+
+    private func permissionIcon(for mode: AgentPermissionMode) -> String {
+        switch mode {
+        case .ask: return "hand.raised.fill"
+        case .acceptEdits: return "pencil.and.outline"
+        case .bypassAll: return "bolt.shield.fill"
+        }
+    }
+
+    private func permissionTint(for mode: AgentPermissionMode) -> Color {
+        switch mode {
+        case .ask: return Color(hex: 0x73D9FF)
+        case .acceptEdits: return Color(hex: 0x59E099)
+        case .bypassAll: return Color(hex: 0xFFB84D)
+        }
+    }
+
     private var protocolInfoBanner: some View {
         let info = selectedProtocolInfo
         return VStack(alignment: .leading, spacing: 5) {
@@ -560,6 +621,7 @@ struct NewAgentView: View {
         let providerId = selectedProviderId
         let model = effectiveLaunchModel
         let resumeSessionId = selectedResumeSessionId
+        let permissionMode = selectedPermissionMode
 
         switch target {
         case .structured:
@@ -571,7 +633,8 @@ struct NewAgentView: View {
                         model: model,
                         initialPrompt: nil,
                         ownerPid: nil,
-                        resumeSessionId: resumeSessionId
+                        resumeSessionId: resumeSessionId,
+                        permissionMode: permissionMode
                     )
                     await MainActor.run {
                         launchingTarget = nil
@@ -598,7 +661,8 @@ struct NewAgentView: View {
                 mode: target == .managedPTY ? .backgroundBuiltIn : .terminalWindow,
                 model: model,
                 ownerPid: nil,
-                resumeSessionId: resumeSessionId
+                resumeSessionId: resumeSessionId,
+                permissionMode: permissionMode
             )
             Task.detached(priority: .userInitiated) {
                 let result = AgentLauncher.launch(request)

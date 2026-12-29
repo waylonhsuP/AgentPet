@@ -24,6 +24,7 @@ public struct AgentLaunchRequest: Equatable, Sendable {
     public let ownerPid: Int32?
     public let cliSessionId: String?
     public let resumeSessionId: String?
+    public let permissionMode: AgentPermissionMode
 
     public init(
         providerId: String,
@@ -32,7 +33,8 @@ public struct AgentLaunchRequest: Equatable, Sendable {
         model: String? = nil,
         ownerPid: Int32? = nil,
         cliSessionId: String? = nil,
-        resumeSessionId: String? = nil
+        resumeSessionId: String? = nil,
+        permissionMode: AgentPermissionMode = .ask
     ) {
         self.providerId = providerId
         self.directoryPath = directoryPath
@@ -44,6 +46,8 @@ public struct AgentLaunchRequest: Equatable, Sendable {
         self.cliSessionId = (trimmedSid?.isEmpty == false) ? trimmedSid : nil
         let trimmedResume = resumeSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.resumeSessionId = (trimmedResume?.isEmpty == false) ? trimmedResume : nil
+        // Enforce Human-in-the-Loop for MCP orchestrator workers (`ownerPid != nil`).
+        self.permissionMode = (ownerPid != nil) ? .ask : permissionMode
     }
 }
 
@@ -75,6 +79,27 @@ public enum AgentLauncher {
         ShellRunner.resolveExecutable(named: command) != nil
     }
 
+    /// Returns CLI flags implementing `permissionMode` for interactive PTY/Terminal launches.
+    public static func permissionModeArguments(for providerId: String, mode: AgentPermissionMode) -> [String] {
+        guard mode != .ask else { return [] }
+        switch providerId.lowercased() {
+        case "claude":
+            switch mode {
+            case .ask: return []
+            case .acceptEdits: return ["--permission-mode", "acceptEdits"]
+            case .bypassAll: return ["--permission-mode", "bypassPermissions"]
+            }
+        case "codex":
+            switch mode {
+            case .ask: return []
+            case .acceptEdits: return ["--sandbox", "workspace-write"]
+            case .bypassAll: return ["--dangerously-bypass-approvals-and-sandbox"]
+            }
+        default:
+            return []
+        }
+    }
+
     /// Builds CLI arguments for a newly spawned built-in PTY session, binding Claude sessions to a
     /// deterministic `--session-id <uuid>` (or `--resume <id>` / `resume <id>` when resuming an existing session)
     /// so concurrent agents in the same repo never collide on transcripts.
@@ -82,16 +107,18 @@ public enum AgentLauncher {
         providerId: String,
         model: String?,
         cliSessionId: String?,
-        resumeSessionId: String? = nil
+        resumeSessionId: String? = nil,
+        permissionMode: AgentPermissionMode = .ask
     ) -> [String] {
+        let permArgs = permissionModeArguments(for: providerId, mode: permissionMode)
         if let resumeId = resumeSessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !resumeId.isEmpty {
-            return AgentModelCatalog.interactiveResumeLaunchArguments(
+            return permArgs + AgentModelCatalog.interactiveResumeLaunchArguments(
                 for: providerId,
                 sessionId: resumeId,
                 model: model
             )
         }
-        var args = AgentModelCatalog.launchArguments(for: providerId, model: model)
+        var args = permArgs + AgentModelCatalog.launchArguments(for: providerId, model: model)
         if providerId.lowercased() == "claude",
            let sid = cliSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !sid.isEmpty {
@@ -114,6 +141,7 @@ public enum AgentLauncher {
         }
 
         if let model = request.model { AgentModelCatalog.recordCustomModel(model, for: commandName) }
+        let effectivePermissionMode: AgentPermissionMode = (request.ownerPid != nil) ? .ask : request.permissionMode
 
         switch request.mode {
         case .backgroundBuiltIn:
@@ -122,7 +150,8 @@ public enum AgentLauncher {
                     providerId: commandName,
                     model: request.model,
                     cliSessionId: nil,
-                    resumeSessionId: resumeId
+                    resumeSessionId: resumeId,
+                    permissionMode: effectivePermissionMode
                 )
                 return launchInManagedPTY(
                     providerId: commandName,
@@ -139,7 +168,8 @@ public enum AgentLauncher {
             let cliArgs = buildManagedLaunchArguments(
                 providerId: commandName,
                 model: request.model,
-                cliSessionId: boundSessionId
+                cliSessionId: boundSessionId,
+                permissionMode: effectivePermissionMode
             )
             return launchInManagedPTY(
                 providerId: commandName,
@@ -150,15 +180,16 @@ public enum AgentLauncher {
                 cliSessionId: boundSessionId
             )
         case .terminalWindow:
+            let permArgs = permissionModeArguments(for: commandName, mode: effectivePermissionMode)
             let cliArgs: [String]
             if let resumeId = request.resumeSessionId {
-                cliArgs = AgentModelCatalog.interactiveResumeLaunchArguments(
+                cliArgs = permArgs + AgentModelCatalog.interactiveResumeLaunchArguments(
                     for: commandName,
                     sessionId: resumeId,
                     model: request.model
                 )
             } else {
-                cliArgs = AgentModelCatalog.launchArguments(for: commandName, model: request.model)
+                cliArgs = permArgs + AgentModelCatalog.launchArguments(for: commandName, model: request.model)
             }
             return launchInTerminalWindow(cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
         }

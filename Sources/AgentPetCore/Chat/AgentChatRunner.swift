@@ -108,9 +108,15 @@ public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var isSwitchingSession: Bool = false
     @Published public var showSessionPicker: Bool = false
     @Published public private(set) var isStructuredWorker: Bool = false
+    @Published public private(set) var isOrchestratorWorker: Bool = false
+    @Published public private(set) var permissionMode: AgentPermissionMode = .ask
+    @Published public private(set) var isUpdatingPermissionMode: Bool = false
     @Published public private(set) var pendingApproval: ApprovalRequest? = nil
     @Published public private(set) var isSubmittingApproval: Bool = false
 
+    public var canChangePermissionMode: Bool {
+        isStructuredWorker && !isOrchestratorWorker && !agent.isDemo
+    }
     public var effectiveModel: String? { selectedModelOverride ?? detectedModel }
     public var effectiveModelDisplay: String { AgentModelCatalog.shortDisplayName(for: effectiveModel) ?? "預設" }
     public var activeInteractivePrompt: InteractivePromptSnapshot? { livePaneActivity.interactivePrompt }
@@ -241,6 +247,13 @@ public final class AgentChatSessionStore: ObservableObject {
         if let model = snap.model, !model.isEmpty, self.detectedModel != model {
             self.detectedModel = model
         }
+        let ownedByOrchestrator = (snap.ownerPid != nil)
+        if self.isOrchestratorWorker != ownedByOrchestrator {
+            self.isOrchestratorWorker = ownedByOrchestrator
+        }
+        if self.permissionMode != snap.permissionMode {
+            self.permissionMode = snap.permissionMode
+        }
         if self.messages != snap.messages {
             self.messages = snap.messages
         }
@@ -257,6 +270,31 @@ public final class AgentChatSessionStore: ObservableObject {
         if busy != isAgentReplying {
             isAgentReplying = busy
             replyStartedAt = busy ? Date() : nil
+        }
+    }
+
+    /// Updates the tool approval policy for a GUI-launched structured worker in real time.
+    /// Orchestrator-spawned workers (`ownerPid != nil`) remain strictly Human-in-the-Loop.
+    public func setPermissionMode(_ mode: AgentPermissionMode) {
+        guard canChangePermissionMode, !isUpdatingPermissionMode, permissionMode != mode else { return }
+        errorMessage = nil
+        isUpdatingPermissionMode = true
+        let targetPid = agent.pid
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let err = StructuredWorkerRegistry.shared.setPermissionModeSync(pid: targetPid, mode: mode)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isUpdatingPermissionMode = false
+                if let err {
+                    self.errorMessage = err
+                } else {
+                    self.permissionMode = mode
+                    self.showQuickFeedback("權限模式已切換：\(mode.shortLabel)")
+                    self.syncFromStructuredWorker()
+                    self.onTurnActivity?()
+                }
+            }
         }
     }
 

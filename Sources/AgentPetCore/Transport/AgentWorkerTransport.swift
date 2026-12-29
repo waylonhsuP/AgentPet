@@ -70,6 +70,54 @@ public enum WorkerTransportError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Tool approval policy for GUI-launched agents (MCP orchestrator workers always stay `.ask`).
+public enum AgentPermissionMode: String, CaseIterable, Codable, Equatable, Sendable {
+    /// Default safe mode: prompt the user for tool approvals (Human-in-the-Loop).
+    case ask
+    /// Auto-approve file edits (`acceptEdits`), while still prompting for shell/other risky tools.
+    case acceptEdits
+    /// Auto-approve all tool calls (`bypassPermissions` / automatic allow on structured transports).
+    case bypassAll
+
+    public var shortLabel: String {
+        switch self {
+        case .ask: return "預設詢問"
+        case .acceptEdits: return "自動編輯"
+        case .bypassAll: return "全部自動同意"
+        }
+    }
+
+    public var detailLabel: String {
+        switch self {
+        case .ask: return "每次執行指令或改檔前詢問"
+        case .acceptEdits: return "自動同意改檔，執行指令仍詢問"
+        case .bypassAll: return "自動同意工具與指令（仍保留問答）"
+        }
+    }
+
+    public var claudePermissionModeValue: String {
+        switch self {
+        case .ask: return "default"
+        case .acceptEdits: return "acceptEdits"
+        case .bypassAll: return "bypassPermissions"
+        }
+    }
+
+    private static let defaultsKey = "agentpet.gui.defaultPermissionMode"
+
+    public static func loadSavedDefault() -> AgentPermissionMode {
+        guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+              let mode = AgentPermissionMode(rawValue: raw) else {
+            return .ask
+        }
+        return mode
+    }
+
+    public static func saveDefault(_ mode: AgentPermissionMode) {
+        UserDefaults.standard.set(mode.rawValue, forKey: defaultsKey)
+    }
+}
+
 /// Unified abstraction over structured CLI worker transports (`claude -p stream-json`,
 /// `codex app-server`, `agy acp`) and the `LegacyPTYTransport` compatibility fallback.
 public protocol AgentWorkerTransport: Sendable {
@@ -81,7 +129,12 @@ public protocol AgentWorkerTransport: Sendable {
     func start(cwd: String, model: String?, initialPrompt: String?) async throws
     func send(prompt: String) async throws
     func respondApproval(requestId: String, allow: Bool) async throws
+    func setPermissionMode(_ mode: AgentPermissionMode) async throws
     func stop(force: Bool) async throws
+}
+
+public extension AgentWorkerTransport {
+    func setPermissionMode(_ mode: AgentPermissionMode) async throws {}
 }
 
 /// Selects how `AgentControlService` spawns managed orchestrator workers.

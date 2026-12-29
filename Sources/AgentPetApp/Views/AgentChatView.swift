@@ -289,11 +289,23 @@ struct AgentChatView: View {
 
                 Spacer(minLength: 4)
 
-                Text(store.isStructuredWorker
-                     ? "結構化協定連線中"
-                     : (store.isBackgroundManaged ? "安全重啟切換" : (store.deliveryChannel.isLiveOriginalProcess ? "外部終端執行中" : "續聊指定模型")))
-                    .font(.system(size: 9.5, design: .rounded)).foregroundColor(.white.opacity(0.45))
-                    .lineLimit(1)
+                if store.canChangePermissionMode {
+                    permissionModeMenu
+                } else if store.isOrchestratorWorker {
+                    HStack(spacing: 3) {
+                        Image(systemName: "lock.shield.fill").font(.system(size: 8.5)).foregroundColor(Color(hex: 0xFFD066))
+                        Text("MCP · 人工確認").font(.system(size: 9, weight: .semibold, design: .rounded)).foregroundColor(Color(hex: 0xFFE39E))
+                    }
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .glassPill(fill: Color(hex: 0x453210, opacity: 0.45), stroke: Color(hex: 0xFFC738, opacity: 0.45), lineWidth: 0.8)
+                    .help("由 MCP 主管派出的 Worker 固定維持人工確認安全原則")
+                } else {
+                    Text(store.isStructuredWorker
+                         ? "結構化協定連線中"
+                         : (store.isBackgroundManaged ? "安全重啟切換" : (store.deliveryChannel.isLiveOriginalProcess ? "外部終端執行中" : "續聊指定模型")))
+                        .font(.system(size: 9.5, design: .rounded)).foregroundColor(.white.opacity(0.45))
+                        .lineLimit(1)
+                }
             }
 
             if isEditingCustomModel {
@@ -318,6 +330,49 @@ struct AgentChatView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 5)
         .background(Color.white.opacity(0.02))
+    }
+
+    private var permissionModeMenu: some View {
+        let mode = store.permissionMode
+        let tint: Color = {
+            switch mode {
+            case .ask: return Color(hex: 0x73D9FF)
+            case .acceptEdits: return Color(hex: 0x59E099)
+            case .bypassAll: return Color(hex: 0xFFB84D)
+            }
+        }()
+        let icon: String = {
+            switch mode {
+            case .ask: return "hand.raised.fill"
+            case .acceptEdits: return "pencil.and.outline"
+            case .bypassAll: return "bolt.shield.fill"
+            }
+        }()
+        return Menu {
+            ForEach(AgentPermissionMode.allCases, id: \.self) { option in
+                Button(action: { store.setPermissionMode(option) }) {
+                    Text((option == mode ? "✓ " : "") + "\(option.shortLabel) — \(option.detailLabel)")
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if store.isUpdatingPermissionMode {
+                    ProgressView().controlSize(.mini).scaleEffect(0.55)
+                } else {
+                    Image(systemName: icon).font(.system(size: 8.5, weight: .semibold)).foregroundColor(tint)
+                }
+                Text(mode.shortLabel)
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .bold)).foregroundColor(.white.opacity(0.55))
+            }
+            .padding(.horizontal, 7.5).padding(.vertical, 3)
+            .glassPill(fill: tint.opacity(0.16), stroke: tint.opacity(0.48), lineWidth: 0.85)
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        .disabled(store.isUpdatingPermissionMode)
+        .help("即時切換權限模式（僅影響手動啟動的 Agent；MCP Worker 固定維持人工確認）")
     }
 
     private var sessionPickerPanel: some View {
