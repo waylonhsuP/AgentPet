@@ -10,4 +10,5 @@ DerivedData/
 /ui/node_modules
 /ui/dist
 /src-tauri/gen/schemas
+/src-tauri/target
 
