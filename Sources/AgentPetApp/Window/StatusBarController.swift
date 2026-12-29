@@ -13,7 +13,6 @@ final class StatusBarController: NSObject {
     private let summaryItem = NSMenuItem(title: "掃描中...", action: nil, keyEquivalent: "")
     private let toggleVisibilityItem = NSMenuItem(title: "隱藏浮動視窗", action: #selector(toggleVisibility), keyEquivalent: "")
     private let autoHideItem = NSMenuItem(title: "無 Agent 時自動隱藏", action: #selector(toggleAutoHide), keyEquivalent: "")
-    private let demoModeItem = NSMenuItem(title: "模擬預覽模式 (Demo)", action: #selector(toggleDemoMode), keyEquivalent: "")
     private let markAllReadItem = NSMenuItem(title: "全部標記已讀", action: #selector(markAllAsRead), keyEquivalent: "")
     private var styleItems: [(AvatarStyleMode, NSMenuItem)] = []
     private var layoutItems: [(DockLayoutMode, NSMenuItem)] = []
@@ -50,7 +49,7 @@ final class StatusBarController: NSObject {
         }
 
         summaryItem.isEnabled = false
-        for m in [toggleVisibilityItem, autoHideItem, demoModeItem, markAllReadItem] { m.target = self }
+        for m in [toggleVisibilityItem, autoHideItem, markAllReadItem] { m.target = self }
 
         let styleParent = NSMenuItem(title: "角色風格", action: nil, keyEquivalent: "")
         let styleMenu = NSMenu()
@@ -71,9 +70,8 @@ final class StatusBarController: NSObject {
         let items: [NSMenuItem] = [
             summaryItem, .separator(),
             item("新增 Agent...", #selector(openNewAgent), key: "n"), .separator(),
-            toggleVisibilityItem, autoHideItem, demoModeItem, markAllReadItem, .separator(),
+            toggleVisibilityItem, autoHideItem, markAllReadItem, .separator(),
             styleParent, layoutParent, item("隨機換臉", #selector(rerollAllFaces)), item("重置視窗位置", #selector(resetPosition)), .separator(),
-            item("開啟自訂 Sprite 資料夾", #selector(openSpritesFolder)), .separator(),
             item("結束 AgentPet", #selector(quitApp), key: "q")
         ]
         items.forEach(menu.addItem)
@@ -93,30 +91,20 @@ final class StatusBarController: NSObject {
             let working = agents.filter { $0.state == .working }.count
             let waiting = agents.filter { $0.state == .waiting }.count
             let idleRead = agents.filter { $0.state == .idle && !$0.hasUnread }.count
-            summaryItem.title = "\(monitor.demoModeEnabled ? "[Demo] " : "")共 \(agents.count) 個（⚡\(working) ❓\(waiting) 📩\(idleUnread) 💤\(idleRead)）"
+            summaryItem.title = "共 \(agents.count) 個（⚡\(working) ❓\(waiting) 📩\(idleUnread) 💤\(idleRead)）"
         }
         markAllReadItem.isEnabled = anyUnread > 0
         markAllReadItem.title = anyUnread > 0 ? "全部標記已讀（\(anyUnread)）" : "全部標記已讀"
-        demoModeItem.state = monitor.demoModeEnabled ? .on : .off
         autoHideItem.state = panelController.autoHideWhenEmpty ? .on : .off
     }
 
     @objc private func openNewAgent() { panelController.show(); panelController.toggleNewAgentPanel(anchorRect: panelController.panel.frame) }
     @objc private func toggleVisibility() { panelController.toggleVisibility() }
     @objc private func toggleAutoHide() { panelController.autoHideWhenEmpty.toggle(); autoHideItem.state = panelController.autoHideWhenEmpty ? .on : .off }
-    @objc private func toggleDemoMode() {
-        monitor.demoModeEnabled.toggle(); demoModeItem.state = monitor.demoModeEnabled ? .on : .off
-        if monitor.demoModeEnabled { panelController.show() }
-    }
     @objc private func markAllAsRead() { monitor.markAllAsRead() }
     @objc private func selectStyleMode(_ sender: NSMenuItem) { if let raw = sender.representedObject as? String, let m = AvatarStyleMode(rawValue: raw) { monitor.avatarStyleMode = m } }
     @objc private func selectLayoutMode(_ sender: NSMenuItem) { if let raw = sender.representedObject as? String, let m = DockLayoutMode(rawValue: raw) { monitor.dockLayoutMode = m } }
     @objc private func rerollAllFaces() { monitor.rerollAllAvatars() }
     @objc private func resetPosition() { panelController.show(); panelController.resetPosition() }
-    @objc private func openSpritesFolder() {
-        let folder = CustomSpriteLoader.defaultSpritesDirectory
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(folder)
-    }
     @objc private func quitApp() { NSApp.terminate(nil) }
 }

@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import AgentPetCore
 
-/// Focuses the owning Terminal emulator or IDE window for an agent, or delegates to `IDEService`.
+/// Focuses the owning Terminal emulator or IDE window for an external agent, or opens the project in IDE.
 @MainActor
 enum WindowFocusService {
     private static let preferredHostBundleIds: [String] = [
@@ -13,49 +13,31 @@ enum WindowFocusService {
     ]
 
     static func focus(agent: AgentInstance) {
+        if StructuredWorkerRegistry.shared.isStructuredWorker(pid: agent.pid) {
+            IDEService.openOrFocusProjectInIDE(cwd: agent.cwd)
+            return
+        }
+
         let regularApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isTerminated }
         let appByPid = Dictionary(uniqueKeysWithValues: regularApps.map { ($0.processIdentifier, $0) })
 
-        if !agent.isDemo {
-            let table = ProcessTreeResolver.captureTable()
-            let channel = TerminalInputInjector.detectChannel(for: agent.pid)
-            if channel.isManagedPTY {
-                IDEService.openOrFocusProjectInIDE(cwd: agent.cwd); return
-            }
-            var tmuxSession: String?
-            if case .tmux(_, let name) = channel {
-                tmuxSession = name
-            }
-            if let hostPid = ProcessTreeResolver.findHostAppPid(for: agent.pid, guiAppPids: Set(appByPid.keys), in: table, preferredTmuxSession: tmuxSession),
-               let hostApp = appByPid[hostPid] {
-                focusApplication(hostApp, matching: agent); return
-            }
-            if tmuxSession != nil { IDEService.openOrFocusProjectInIDE(cwd: agent.cwd); return }
+        let table = ProcessTreeResolver.captureTable()
+        if let hostPid = ProcessTreeResolver.findHostAppPid(for: agent.pid, guiAppPids: Set(appByPid.keys), in: table),
+           let hostApp = appByPid[hostPid] {
+            focusApplication(hostApp, matching: agent)
+            return
         }
 
         let knownRunning = preferredHostBundleIds.compactMap { id in regularApps.first { $0.bundleIdentifier == id } }
         if AXIsProcessTrusted(), let hit = knownRunning.first(where: { raiseMatchingWindow(in: $0, projectLabel: agent.projectLabel, cwd: agent.cwd) }) {
-            activate(hit); return
+            activate(hit)
+            return
         }
         if let fallback = knownRunning.first { focusApplication(fallback, matching: agent) }
         else { IDEService.openOrFocusProjectInIDE(cwd: agent.cwd) }
     }
 
     static func openOrFocusInIDE(cwd: String?) { IDEService.openOrFocusProjectInIDE(cwd: cwd) }
-
-    static func attachTmuxInTerminal(sessionName: String) {
-        guard let tmuxURL = ShellRunner.resolveExecutable(named: "tmux") else { return }
-        let cmd = "\(AgentLauncher.shellSingleQuoted(tmuxURL.path)) attach -t \(AgentLauncher.shellSingleQuoted(sessionName))"
-        let script = """
-        on run argv
-            tell application "Terminal"
-                activate
-                do script (item 1 of argv)
-            end tell
-        end run
-        """
-        Task.detached(priority: .userInitiated) { _ = ShellRunner.runAppleScript(script, arguments: [cmd], appLabel: "Terminal") }
-    }
 
     private static func focusApplication(_ app: NSRunningApplication, matching agent: AgentInstance) {
         let raised = AXIsProcessTrusted() && raiseMatchingWindow(in: app, projectLabel: agent.projectLabel, cwd: agent.cwd)

@@ -25,11 +25,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let args = Set(CommandLine.arguments)
-        if args.contains("--demo") {
-            monitor.demoModeEnabled = true
-        }
-
         let panelController = FloatingPanelController(monitor: monitor)
         self.panelController = panelController
 
@@ -52,17 +47,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("[AgentPet] Hook Unix Socket: \(hookServer.socketPath)")
         if hookServer.httpPort > 0 {
             print("[AgentPet] Hook HTTP API:    http://127.0.0.1:\(hookServer.httpPort)/event (/hooks/claude, /hooks/agy)")
-            print("[AgentPet] Control HTTP API: http://127.0.0.1:\(hookServer.httpPort)/agents (backend: \(controlService.configuration.workerBackend.rawValue))")
+            print("[AgentPet] Control HTTP API: http://127.0.0.1:\(hookServer.httpPort)/agents (structured)")
         }
         if let tokenPath = hookServer.controlTokenPath {
             print("[AgentPet] Control Token:    \(tokenPath)")
         }
-        print("[AgentPet] 自訂 Sprite 路徑:  \(CustomSpriteLoader.defaultSpritesDirectory.path)")
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !bypassQuitConfirmation else { return .terminateNow }
-        let activeCount = ManagedPTYManager.shared.activeSessionCount + StructuredWorkerRegistry.shared.activeWorkerCount
+        let activeCount = StructuredWorkerRegistry.shared.activeWorkerCount
         guard activeCount > 0 else { return .terminateNow }
 
         NSApp.activateCompat()
@@ -79,7 +73,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.stop()
         hookServer?.stop()
         StructuredWorkerRegistry.shared.stopAllSync()
-        ManagedPTYManager.shared.terminateAll()
     }
 
     private func installShutdownSignalHandlers() {
@@ -88,7 +81,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler { [weak self] in
                 StructuredWorkerRegistry.shared.stopAllSync()
-                ManagedPTYManager.shared.terminateAll()
                 Task { @MainActor [weak self] in
                     self?.bypassQuitConfirmation = true
                     NSApp.terminate(nil)

@@ -1,9 +1,7 @@
 import Foundation
-import Darwin
 
 /// Structured NDJSON transport wrapping `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`.
-/// Eliminates PTY screen scraping and `.jsonl` guessing while preserving full multi-turn conversations,
-/// streaming deltas, tool activity reporting, and clean process-tree teardown.
+/// Composed on top of `NDJSONSubprocess` for safe pipe I/O, tail draining, and process-tree teardown.
 public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked Sendable {
     public let providerId = "claude"
 
@@ -12,44 +10,27 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         let toolName: String?
     }
 
-    private static let maxStdoutBufferBytes = 4 * 1024 * 1024
-
     private let executableURLOverride: URL?
     private let extraArguments: [String]
     private let resumeSessionId: String?
     private let requestedSessionId: String?
 
     private let lock = NSLock()
-    private let writeLock = NSLock()
-    private let stdoutReadLock = NSLock()
-    private var process: Process?
-    private var stdinPipe: Pipe?
-    private var stdoutPipe: Pipe?
-    private var stderrPipe: Pipe?
-    private var _pid: Int32?
+    private let subprocess = NDJSONSubprocess()
     private var _sessionId: String?
     private var _permissionMode: AgentPermissionMode
-    private var _stopped = false
     private var _started = false
-    private var stdoutDrained = false
-    private var stdoutBuffer = Data()
-    private var stderrTail = ""
+    private var _stopped = false
     private var pendingControlRequests: [String: PendingControlRequest] = [:]
     private var pendingResultDenials: [String: String] = [:]
 
     private let continuation: AsyncStream<WorkerEvent>.Continuation
     public let events: AsyncStream<WorkerEvent>
 
-    public var pid: Int32? {
-        lock.lock()
-        defer { lock.unlock() }
-        return _pid
-    }
+    public var pid: Int32? { subprocess.pid }
 
     public var sessionId: String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return _sessionId
+        lock.withLock { _sessionId }
     }
 
     public init(
@@ -76,9 +57,6 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     }
 
     deinit {
-        if let proc = currentProcessIfRunning() {
-            ProcessTreeTerminator.terminate(process: proc, force: true, gracefulTimeout: 0.2, killTimeout: 0.5)
-        }
         continuation.finish()
     }
 
@@ -128,7 +106,17 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         }
 
         let effectiveSid = resumeSessionId == nil ? (requestedSessionId ?? UUID().uuidString.lowercased()) : nil
-        let activePermissionMode = lock.withLock { _permissionMode }
+        let (alreadyStarted, activePermissionMode): (Bool, AgentPermissionMode) = lock.withLock {
+            if _started { return (true, _permissionMode) }
+            _started = true
+            _stopped = false
+            if let effectiveSid, _sessionId == nil {
+                _sessionId = effectiveSid
+            }
+            return (false, _permissionMode)
+        }
+        if alreadyStarted { return }
+
         let args = Self.buildArguments(
             model: model,
             sessionId: effectiveSid,
@@ -137,122 +125,32 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             extraArguments: extraArguments
         )
 
-        let proc = Process()
-        proc.executableURL = execURL
-        proc.arguments = args
-        proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
-        var env = ShellRunner.loginShellEnvironment()
-        env["NO_COLOR"] = "1"
-        proc.environment = env
-
-        let inPipe = Pipe()
-        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardInput = inPipe
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        stdoutReadLock.withLock {
-            stdoutDrained = false
-        }
-
-        let alreadyStarted: Bool = lock.withLock {
-            if _started { return true }
-            _started = true
-            _stopped = false
-            if let effectiveSid, _sessionId == nil {
-                _sessionId = effectiveSid
-            }
-            self.process = proc
-            self.stdinPipe = inPipe
-            self.stdoutPipe = outPipe
-            self.stderrPipe = errPipe
-            return false
-        }
-        if alreadyStarted { return }
-
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self else { return }
-            self.stdoutReadLock.lock()
-            if self.stdoutDrained {
-                handle.readabilityHandler = nil
-                self.stdoutReadLock.unlock()
-                return
-            }
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                self.stdoutDrained = true
-                self.stdoutReadLock.unlock()
-                self.flushStdoutRemainder()
-                return
-            }
-            let lines = self.appendAndExtractStdoutLines(chunk)
-            self.stdoutReadLock.unlock()
-            for line in lines {
-                self.handleNDJSONLine(line)
-            }
-        }
-
-        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            self?.consumeStderrChunk(chunk)
-        }
-
-        proc.terminationHandler = { [weak self] finishedProc in
-            guard let self else { return }
-            let code = finishedProc.terminationStatus
-            let (outP, errP): (Pipe?, Pipe?) = self.lock.withLock {
-                let o = self.stdoutPipe
-                let e = self.stderrPipe
-                self.stdoutPipe = nil
-                self.stderrPipe = nil
-                return (o, e)
-            }
-
-            // Synchronously drain any unread bytes still buffered in the OS pipe before closing.
-            self.drainStdoutPipe(outP)
-            self.flushStdoutRemainder()
-
-            errP?.fileHandleForReading.readabilityHandler = nil
-            try? outP?.fileHandleForReading.close()
-            try? errP?.fileHandleForReading.close()
-
-            self.lock.withLock {
-                self._stopped = true
-                self.pendingControlRequests.removeAll()
-                self.pendingResultDenials.removeAll()
-            }
-            self.continuation.yield(.exited(exitCode: code))
-            self.continuation.finish()
-        }
-
         do {
-            try proc.run()
+            try subprocess.start(
+                executableURL: execURL,
+                arguments: args,
+                cwd: cwd,
+                label: "claude stream-json",
+                onLine: { [weak self] line in
+                    self?.handleNDJSONLine(line)
+                },
+                onExit: { [weak self] code in
+                    guard let self else { return }
+                    self.lock.withLock {
+                        self._stopped = true
+                        self.pendingControlRequests.removeAll()
+                        self.pendingResultDenials.removeAll()
+                    }
+                    self.continuation.yield(.exited(exitCode: code))
+                    self.continuation.finish()
+                }
+            )
         } catch {
             lock.withLock {
                 _started = false
                 _stopped = true
-                self.process = nil
-                self.stdinPipe = nil
-                self.stdoutPipe = nil
-                self.stderrPipe = nil
             }
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            try? inPipe.fileHandleForWriting.close()
-            try? outPipe.fileHandleForReading.close()
-            try? errPipe.fileHandleForReading.close()
-            throw WorkerTransportError.protocolError("無法啟動 claude stream-json：\(error.localizedDescription)")
-        }
-
-        lock.withLock {
-            _pid = proc.processIdentifier
+            throw error
         }
 
         if let initialPrompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !initialPrompt.isEmpty {
@@ -273,7 +171,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
                 "content": trimmed
             ] as [String: Any]
         ]
-        try writeJSONLine(payload)
+        try subprocess.writeJSONLine(payload, errorLabel: "claude stdin")
         continuation.yield(.stateChanged(.working))
     }
 
@@ -295,8 +193,6 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         }
 
         if lookup.resultDenial != nil {
-            // `permission_denials` arrives on a completed `result` event (there is no open
-            // `control_request` to answer via stdin). Clear the waiting state cleanly back to `.idle`.
             continuation.yield(.stateChanged(.idle))
             return
         }
@@ -307,7 +203,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     public func setPermissionMode(_ mode: AgentPermissionMode) async throws {
         let (isActive, autoApproveBatch): (Bool, [(id: String, req: PendingControlRequest)]) = lock.withLock {
             _permissionMode = mode
-            let running = _started && !_stopped && (process?.isRunning == true)
+            let running = _started && !_stopped && subprocess.isRunning
             var matched: [(String, PendingControlRequest)] = []
             for (reqId, pending) in pendingControlRequests where Self.shouldAutoApprove(toolName: pending.toolName, mode: mode) {
                 matched.append((reqId, pending))
@@ -328,7 +224,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
                 "mode": mode.claudePermissionModeValue
             ] as [String: Any]
         ]
-        try? writeJSONLine(modeControlPayload)
+        try? subprocess.writeJSONLine(modeControlPayload, errorLabel: "claude stdin")
 
         for item in autoApproveBatch {
             try writeControlDecision(requestId: item.id, input: item.req.input, allow: true)
@@ -358,7 +254,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
                 "response": decisionBody
             ] as [String: Any]
         ]
-        try writeJSONLine(responsePayload)
+        try subprocess.writeJSONLine(responsePayload, errorLabel: "claude stdin")
     }
 
     private static func shouldAutoApprove(toolName: String?, mode: AgentPermissionMode) -> Bool {
@@ -377,131 +273,16 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     }
 
     public func stop(force: Bool) async throws {
-        let (proc, inPipe, outPipe, errPipe): (Process?, Pipe?, Pipe?, Pipe?) = lock.withLock {
-            let p = process
-            let i = stdinPipe
-            let o = stdoutPipe
-            let e = stderrPipe
+        lock.withLock {
             _stopped = true
-            stdinPipe = nil
-            stdoutPipe = nil
-            stderrPipe = nil
             pendingControlRequests.removeAll()
             pendingResultDenials.removeAll()
-            return (p, i, o, e)
         }
-
-        stdoutReadLock.withLock {
-            stdoutDrained = true
-            outPipe?.fileHandleForReading.readabilityHandler = nil
-        }
-        errPipe?.fileHandleForReading.readabilityHandler = nil
-
-        // Close stdin first to signal clean EOF before sending signals.
-        writeLock.withLock {
-            try? inPipe?.fileHandleForWriting.close()
-        }
-
-        if let proc {
-            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    ProcessTreeTerminator.terminate(process: proc, force: force)
-                    done.resume()
-                }
-            }
-        }
-
-        try? outPipe?.fileHandleForReading.close()
-        try? errPipe?.fileHandleForReading.close()
+        await subprocess.stop(force: force)
         continuation.finish()
     }
 
-    // MARK: - NDJSON I/O & Parsing
-
-    private func writeJSONLine(_ object: [String: Any]) throws {
-        lock.lock()
-        let stopped = _stopped
-        let inPipe = stdinPipe
-        let proc = process
-        lock.unlock()
-
-        guard !stopped, let inPipe, let proc, proc.isRunning else {
-            throw WorkerTransportError.alreadyStopped
-        }
-        var data = try JSONSerialization.data(withJSONObject: object)
-        data.append(0x0A)
-
-        writeLock.lock()
-        defer { writeLock.unlock() }
-        do {
-            try inPipe.fileHandleForWriting.write(contentsOf: data)
-        } catch {
-            throw WorkerTransportError.protocolError("寫入 claude stdin 失敗：\(error.localizedDescription)")
-        }
-    }
-
-    private func drainStdoutPipe(_ outPipe: Pipe?) {
-        guard let handle = outPipe?.fileHandleForReading else { return }
-        var drainedLines: [String] = []
-        stdoutReadLock.lock()
-        if !stdoutDrained {
-            handle.readabilityHandler = nil
-            stdoutDrained = true
-            while true {
-                let chunk = handle.availableData
-                if chunk.isEmpty { break }
-                drainedLines.append(contentsOf: appendAndExtractStdoutLines(chunk))
-            }
-        }
-        stdoutReadLock.unlock()
-
-        for line in drainedLines {
-            handleNDJSONLine(line)
-        }
-    }
-
-    private func appendAndExtractStdoutLines(_ chunk: Data) -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        stdoutBuffer.append(chunk)
-        var completeLines: [String] = []
-        while let newlineIndex = stdoutBuffer.firstIndex(of: 0x0A) {
-            let lineData = stdoutBuffer.subdata(in: stdoutBuffer.startIndex..<newlineIndex)
-            stdoutBuffer.removeSubrange(stdoutBuffer.startIndex...newlineIndex)
-            let line = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !line.isEmpty { completeLines.append(line) }
-        }
-        if stdoutBuffer.count > Self.maxStdoutBufferBytes {
-            stdoutBuffer.removeAll(keepingCapacity: false)
-        }
-        return completeLines
-    }
-
-    private func flushStdoutRemainder() {
-        lock.lock()
-        let remainder = stdoutBuffer
-        stdoutBuffer.removeAll()
-        lock.unlock()
-        guard !remainder.isEmpty else { return }
-        let line = String(decoding: remainder, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !line.isEmpty { handleNDJSONLine(line) }
-    }
-
-    private func consumeStderrChunk(_ chunk: Data) {
-        let text = String(decoding: chunk, as: UTF8.self)
-        lock.lock()
-        stderrTail.append(text)
-        if stderrTail.count > 4096 {
-            stderrTail = String(stderrTail.suffix(4096))
-        }
-        lock.unlock()
-    }
-
-    private func currentProcessIfRunning() -> Process? {
-        lock.lock()
-        defer { lock.unlock() }
-        return (process?.isRunning == true) ? process : nil
-    }
+    // MARK: - NDJSON Event Handling & Parsing
 
     private func handleNDJSONLine(_ line: String) {
         let parsed = Self.parseNDJSONLine(line)
@@ -525,25 +306,22 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
 
         for event in parsed.events {
             if case .sessionReady(let sid, _) = event {
-                lock.lock()
-                _sessionId = sid
-                lock.unlock()
+                lock.withLock { _sessionId = sid }
             }
             if case .approvalRequired(let req) = event {
-                lock.lock()
-                if let controlInput = parsed.controlRequestInput {
-                    pendingControlRequests[req.id] = PendingControlRequest(input: controlInput, toolName: req.toolName)
-                } else {
-                    pendingResultDenials[req.id] = req.detail
+                lock.withLock {
+                    if let controlInput = parsed.controlRequestInput {
+                        pendingControlRequests[req.id] = PendingControlRequest(input: controlInput, toolName: req.toolName)
+                    } else {
+                        pendingResultDenials[req.id] = req.detail
+                    }
                 }
-                lock.unlock()
             }
             continuation.yield(event)
         }
     }
 
     /// Pure, fault-tolerant NDJSON parser for Claude Code `stream-json` events.
-    /// Unknown event types or fields are safely ignored to remain resilient across CLI upgrades.
     public static func parseNDJSONLine(_ line: String) -> (events: [WorkerEvent], controlRequestInput: [String: Any]?) {
         guard let data = line.data(using: .utf8),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {

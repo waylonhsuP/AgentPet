@@ -30,22 +30,12 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         panel.delegate = self
 
         chatController.onTurnActivity = { [weak monitor] in monitor?.scanOnce() }
-        chatController.onResumeBusyChanged = { [weak monitor] pid, isBusy in
-            monitor?.applyHookEvent(
-                isBusy
-                    ? HookEvent(pid: pid, state: .working, detail: "迷你視窗 --resume 回覆中", ttlSeconds: 180)
-                    : HookEvent(pid: pid, state: .waiting, detail: "迷你視窗回覆完成", ttlSeconds: 6)
-            )
-        }
         chatController.onActiveAgentChanged = { [weak monitor] id in monitor?.activeViewingAgentId = id }
 
         newAgentController.onLaunched = { [weak self] outcome, anchorRect in
             guard let self else { return }
             switch outcome {
             case .structured(let snapshot):
-                if self.monitor.demoModeEnabled {
-                    self.monitor.demoModeEnabled = false
-                }
                 self.monitor.refreshDisplayList()
                 let launchedAgent = self.monitor.agents.first(where: { $0.pid == snapshot.pid })
                     ?? snapshot.toAgentInstance()
@@ -54,7 +44,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     self?.monitor.scanOnce()
                 }
-            case .legacyPTY, .terminalWindow:
+            case .terminalWindow:
                 Task { @MainActor [weak self] in
                     for delay in [400_000_000 as UInt64, 900_000_000, 1_200_000_000] {
                         try? await Task.sleep(nanoseconds: delay)
@@ -149,30 +139,31 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         let normalized: String? = trimmed.isEmpty ? nil : trimmed
         if let normalized { AgentModelCatalog.recordCustomModel(normalized, for: agent.providerId) }
         AgentModelOverrideStore.shared.setModel(normalized, for: agent.id)
-        guard !agent.isDemo else { return }
+
+        guard let snap = StructuredWorkerRegistry.shared.snapshot(for: agent.pid), !snap.exited else {
+            return
+        }
+        let oldPid = snap.pid
+        let cwd = snap.cwd
+        let providerId = snap.providerId
+        let resumeSid = snap.cliSessionId
+        let preservedMode = snap.permissionMode
 
         Task.detached(priority: .userInitiated) { [weak monitor] in
-            guard let cwd = agent.cwd, !cwd.isEmpty else { return }
-            let channel = TerminalInputInjector.detectChannel(for: agent.pid)
-            let res: AgentLaunchResult?
-            switch channel {
-            case .managedPTY(let oldPid, _):
-                let sid = ChatTranscriptReader.loadHistory(for: agent, maxMessages: 10).sessionId
-                res = AgentLauncher.relaunchBackgroundManaged(
-                    oldPid: oldPid, providerId: agent.providerId, directoryPath: cwd, sessionId: sid, model: normalized
-                )
-            case .tmux(_, let sessionName) where sessionName.hasPrefix("ap-gui-"):
-                let sid = ChatTranscriptReader.loadHistory(for: agent, maxMessages: 10).sessionId
-                res = AgentLauncher.relaunchBackgroundTmux(
-                    oldSessionName: sessionName, providerId: agent.providerId, directoryPath: cwd, sessionId: sid, model: normalized
-                )
-            default:
-                res = nil
-            }
-            if res?.success == true {
-                for delay in [500_000_000 as UInt64, 900_000_000] {
-                    try? await Task.sleep(nanoseconds: delay)
-                    await MainActor.run { [weak monitor] in monitor?.scanOnce() }
+            if let newSnap = try? await StructuredWorkerRegistry.shared.spawn(
+                providerId: providerId,
+                directoryPath: cwd,
+                model: normalized,
+                initialPrompt: nil,
+                ownerPid: nil,
+                resumeSessionId: resumeSid,
+                permissionMode: preservedMode
+            ) {
+                AgentModelOverrideStore.shared.setModel(normalized, for: newSnap.id)
+                _ = await StructuredWorkerRegistry.shared.stop(pid: oldPid, force: false)
+                await MainActor.run { [weak monitor] in
+                    monitor?.refreshDisplayList()
+                    monitor?.scanOnce()
                 }
             }
         }

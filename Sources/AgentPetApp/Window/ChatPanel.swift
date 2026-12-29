@@ -22,7 +22,6 @@ final class ChatPanelController: NSObject, NSWindowDelegate {
     private var pendingRelaunchRebind: (cwd: String, providerId: String, oldAgentId: String, model: String?, expectedPid: Int32?, expiresAt: Date)?
 
     var onTurnActivity: (() -> Void)?
-    var onResumeBusyChanged: ((Int32, Bool) -> Void)?
     var onActiveAgentChanged: ((String?) -> Void)?
 
     override init() {
@@ -63,7 +62,6 @@ final class ChatPanelController: NSObject, NSWindowDelegate {
 
         let newStore = AgentChatSessionStore(agent: agent)
         newStore.onTurnActivity = { [weak self] in self?.onTurnActivity?() }
-        newStore.onResumeBusyChanged = { [weak self] pid, busy in self?.onResumeBusyChanged?(pid, busy) }
         newStore.onBackgroundRelaunched = { [weak self] cwd, providerId, newModel, expectedPid in
             guard let self else { return }
             self.pendingRelaunchRebind = (cwd, providerId, agent.id, newModel, expectedPid, Date().addingTimeInterval(6.0))

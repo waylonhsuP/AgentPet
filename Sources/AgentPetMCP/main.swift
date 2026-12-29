@@ -428,7 +428,7 @@ private final class AgentPetMCPServer {
         ],
         [
             "name": "spawn_agent",
-            "description": "Spawn a new worker agent (claude, codex, or agy) inside AgentPet's built-in background PTY (max 6 concurrent workers per manager; manually launched agents are unlimited and do not count toward this quota). If initialPrompt is supplied, waits up to 8 seconds for the prompt to be ready and sends it; if the worker pauses on folder-trust or permission approval, returns state=waiting_approval without auto-approving so the human can approve in AgentPet's UI.",
+            "description": "Spawn a new structured protocol worker agent (claude stream-json, codex app-server, or agy ACP) managed by AgentPet (max 6 concurrent workers per manager; manually launched agents are unlimited and do not count toward this quota). If initialPrompt is supplied, sends it immediately once the protocol handshake completes; if the worker pauses on permission approval, returns state=waiting_approval without auto-approving so the human can approve in AgentPet's UI.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -447,7 +447,7 @@ private final class AgentPetMCPServer {
                     ],
                     "initialPrompt": [
                         "type": "string",
-                        "description": "Optional initial task prompt sent once the worker PTY is ready for input."
+                        "description": "Optional initial task prompt sent once the structured worker is ready."
                     ]
                 ],
                 "required": ["providerId", "directoryPath"],
@@ -456,7 +456,7 @@ private final class AgentPetMCPServer {
         ],
         [
             "name": "send_to_agent",
-            "description": "Send a text instruction to an active worker agent via its live terminal channel (prefers AgentPet managed PTY). Cannot send to the calling manager agent itself and refuses to bypass interactive approval prompts.",
+            "description": "Send a text instruction to an active AgentPet-managed structured worker agent. Cannot send to the calling manager agent itself, external terminal sessions, or workers currently waiting for human approval.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -466,7 +466,7 @@ private final class AgentPetMCPServer {
                     ],
                     "text": [
                         "type": "string",
-                        "description": "Instruction or follow-up message to inject into the worker."
+                        "description": "Instruction or follow-up message to send to the worker."
                     ]
                 ],
                 "required": ["pid", "text"],
@@ -475,7 +475,7 @@ private final class AgentPetMCPServer {
         ],
         [
             "name": "read_agent_output",
-            "description": "Read recent structured transcript messages (role, text, toolName, timestamp) and optional live PTY screen capture + parsed interactive prompt for a target agent.",
+            "description": "Read recent structured transcript messages (role, text, toolName, timestamp) and pending approval details for a target agent.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -493,7 +493,7 @@ private final class AgentPetMCPServer {
                     "includeScreen": [
                         "type": "boolean",
                         "default": true,
-                        "description": "Whether to attach the visible managed PTY screen and parsed interactive prompt (default true)."
+                        "description": "Kept for backward compatibility (default true)."
                     ]
                 ],
                 "required": ["pid"],
@@ -532,7 +532,7 @@ private final class AgentPetMCPServer {
         ],
         [
             "name": "stop_agent",
-            "description": "Terminate a background PTY worker agent spawned by this manager. Workers owned by other managers, manually launched sessions, and external terminal sessions are protected and return HTTP 403 Forbidden.",
+            "description": "Terminate a structured worker agent spawned by this manager. Workers owned by other managers, manually launched sessions, and external terminal sessions are protected and return HTTP 403 Forbidden.",
             "inputSchema": [
                 "type": "object",
                 "properties": [

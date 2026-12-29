@@ -2,18 +2,20 @@
 
 **macOS 桌面 AI Agent 監控小夥伴與多 Agent 協作控制面（Control Plane）**（Swift + SwiftUI + Swift Package Manager）。
 
-除了無邊框置頂的桌面像素小夥伴與即時迷你對話視窗外，內建 **本機控制 API（`AgentControlService`）** 與 **零依賴純 Swift MCP Server（`AgentPetMCP`）**，讓任一「主管 Agent（Manager）」可以動態啟動、派工、監控與回收多隻背景 Worker Agent（支援 `claude` / `codex` / `agy` 混編），並在遇到權限確認或提問時交由使用者從桌面小人 UI 親自審核。
+除了無邊框置頂的桌面像素小夥伴與即時迷你對話視窗外，內建 **本機控制 API（`AgentControlService`）** 與 **零依賴純 Swift MCP Server（`AgentPetMCP`）**，讓任一「主管 Agent（Manager）」可以動態啟動、派工、監控與回收多隻結構化 Worker Agent（支援 `claude` / `codex` / `agy` 混編），並在遇到權限確認或提問時交由使用者從桌面小人 UI 親自審核。
 
 ---
 
 ## 架構總覽（雙軌協定架構）
 
 ```text
-軌道 A：使用者手動互動終端 (iTerm2 / Terminal / tmux)
-  └── Claude Code / Antigravity HTTP Hooks ──▶ POST /hooks/claude, /hooks/agy
-      └── HookSessionRegistry（原子綁定 session_id & transcript_path，無需猜檔）
+軌道 A：外部終端監控（Terminal.app / iTerm2 / IDE 終端）
+  ├── Claude Code / Antigravity HTTP Hooks ──▶ POST /hooks/claude, /hooks/agy
+  │     └── HookSessionRegistry（原子綁定 session_id & transcript_path）
+  ├── 唯讀對話紀錄檢視（ChatTranscriptReader）＋一鍵跳轉回原終端或 IDE 視窗
+  └── 「+ 新增 Agent」保留另開外部 Terminal.app 入口（供首次 /login、/mcp 互動）
 
-軌道 B：Orchestrator 管理的 Workers
+軌道 B：AgentPet 結構化協定 Workers（GUI 啟動 & MCP 調度）
   Manager Agent (Claude Code / Codex CLI / agy)
         │  MCP stdio (JSON-RPC 2.0)
         ▼
@@ -23,12 +25,11 @@
         │  X-AgentPet-Caller-PID: <mcp-pid>
         ▼
   AgentPet (LocalHookServer + AgentControlService)
-    ├── StructuredWorkerRegistry (預設) ──▶ Worker 1..6
+    ├── StructuredWorkerRegistry ──▶ Worker 1..6（每主管獨立配額，GUI 手動無上限）
     │     ├── ClaudeStreamJSONTransport (claude -p --input-format/output-format stream-json)
     │     ├── CodexAppServerTransport   (codex app-server JSON-RPC 2.0)
     │     └── AgyACPTransport           (agy acp JSON-RPC 2.0)
-    ├── LegacyPTYTransport (選用 fallback：AGENTPET_WORKER_BACKEND=pty)
-    └── 桌面浮動小人 UI ──▶ 原生 Allow/Deny 核准卡片 / 即時串流對話 / 工具摺疊卡片 / 原生歷史接續
+    └── 桌面浮動小人 UI ──▶ 原生 Allow/Deny 核准卡片（平行佇列）/ 權限模式切換 / 即時串流對話 / 工具摺疊卡片 / 原生歷史接續
 ```
 
 ---
@@ -36,19 +37,18 @@
 ## 核心特色
 
 ### 多 Agent 協作與結構化協定
-- **雙軌架構（Hooks + 結構化協定直連）**：
-  - **Orchestrator Workers（預設 `structured`）**：透過 `AgentWorkerTransport` 統一抽象直連 `claude -p stream-json`、`codex app-server` 與 `agy acp`，從記憶體內訊息快取即時提供對話紀錄與串流輸出，根治同 repo `.jsonl` 串台與終端畫面誤判；亦可透過 `AGENTPET_WORKER_BACKEND=pty` 或單次 `spawn` 參數切回內建 PTY 模式。
-  - **互動式外部終端（Hooks 精確追蹤）**：支援接收 Claude Code（`POST /hooks/claude`）與 Antigravity（`POST /hooks/agy`）HTTP Hook，收到 `SessionStart`（`startup`/`resume`/`clear`/`compact`/`fork`）才原子更新 `session_id` 與 `transcript_path`；未安裝 Hook 時自動降級為既有唯讀 log 掃描。
-- **每主管獨立配額（無全域瓶頸）**：透過 `X-AgentPet-Caller-PID` 沿行程祖先鏈解析主管 PID，**每位主管獨立上限 6 隻同時存活的 Worker**；使用者透過 UI 手動開啟的 Agent（`ownerPid == nil`）**無數量上限**且不計入任何主管配額。
+- **純結構化協定直連（無 PTY / 畫面抓取脆弱層）**：
+  - **受管 Workers**：透過 `AgentWorkerTransport` 統一抽象直連 `claude -p stream-json`、`codex app-server` 與 `agy acp`，從記憶體內訊息快取即時提供對話紀錄與串流輸出，根治同 repo `.jsonl` 串台與終端畫面誤判。
+  - **外部互動式終端（Hooks + 進程掃描）**：支援接收 Claude Code（`POST /hooks/claude`）與 Antigravity（`POST /hooks/agy`）HTTP Hook，收到 `SessionStart`（`startup`/`resume`/`clear`/`compact`/`fork`）即原子更新 `session_id` 與 `transcript_path`；未安裝 Hook 時自動降級為唯讀 log 掃描，並可一鍵跳轉回原終端或 IDE 視窗。
+- **每主管獨立配額（無全域瓶頸）**：透過 `X-AgentPet-Caller-PID` 沿行程祖先鏈解析主管 PID，**每位主管獨立上限 6 隻同時存活的 Worker**；使用者透過 GUI 手動開啟的 Agent（`ownerPid == nil`）**無數量上限**且不計入任何主管配額。
 - **歸屬隔離與零殘留清理**：所有由 MCP 啟動的 Worker 皆記錄 `ownerPid`；`stop_agent` 僅允許回收自己派出的 Worker（跨主管、手動或外部終端回 `403`），並透過 `ProcessTreeTerminator` 清理整個子孫行程樹與獨立 process group，不留僵屍或孤兒行程。
-- **Human-in-the-Loop 原生核准**：Worker 觸發權限請求（Claude `control_request`、Codex `requestApproval`、Agy `session/request_permission`）時，主管 Agent 不得自動核准；AgentPet 桌面迷你對話視窗直接顯示原生 **「允許 (Allow) / 拒絕 (Deny)」** 卡片由使用者確認。
+- **Human-in-the-Loop 原生核准與權限模式**：Worker 觸發權限請求（Claude `control_request`、Codex `requestApproval`、Agy `session/request_permission`）時，MCP 派出的 Worker 一律強制 `.ask`、主管不得自動核准；桌面迷你對話視窗支援平行多筆核准 FIFO 佇列與原生 **「允許 (Allow) / 拒絕 (Deny)」** 卡片，GUI 手動啟動的 Worker 另可即時切換 `ask` / `acceptEdits` / `bypassAll`。
 - **本機權杖保護**：AgentPet 啟動時自動產生隨機 32-byte hex Bearer Token 並以 `0600` 權限寫入 `~/.config/agentpet/control.token`，結束時自動清理。
 
 ### 桌面小夥伴與即時互動
 - **無邊框置頂浮動視窗**：`nonactivatingPanel` 不搶焦點、跨所有 macOS Desktop Space 與全螢幕顯示；支援九宮格 3 欄 / 網格 4 欄 / 單排橫列排列與拖曳記憶位置。
-- **50 種 Minecraft 隨機臉孔 ＋ 15 位動漫角色**：含五條悟、魯夫、炭治郎、禰豆子、鳴人、初音未來、芙莉蓮、安妮亞、孫悟空、皮卡丘、喬巴、波奇塔、吉伊卡哇、小八貓、烏薩奇，並支援自訂 Sprite / GIF。
-- **即時串流對話、工具摺疊卡片與多通道輸入**：結構化 Worker 直接顯示即時串流回覆與可展開的工具呼叫卡片；傳統終端自動偵測 **內建 `ManagedPTY`** → **`tmux`** → **iTerm2** → **Apple Terminal** → **`--resume` 續聊**。
-- **原生歷史對話接續（Session Resume）**：支援由迷你對話視窗頂部「歷史」面板、輸入 `/resume`（或 `/resume <id>`）、以及「+ 新增 Agent」面板直接搜尋與接續本機 `claude` / `codex` / `agy` 歷史對話。
+- **純 Swift 像素角色**：50 種 Minecraft 隨機臉孔 ＋ 15 位動漫角色（五條悟、魯夫、炭治郎、禰豆子、鳴人、初音未來、芙莉蓮、安妮亞、孫悟空、皮卡丘、喬巴、波奇塔、吉伊卡哇、小八貓、烏薩奇）。
+- **即時串流對話、模型切換與歷史接續**：結構化 Worker 直接顯示即時串流回覆、可折疊工具卡片、模型切換，並支援透過頂部「歷史」面板、輸入 `/resume`（或 `/resume <id>`）及「+ 新增 Agent」面板接續 `claude` / `codex` / `agy` 歷史對話；「+ 新增 Agent」亦保留一鍵另開外部 Terminal.app 供首次 `/login` 或 `/mcp` 設定。
 
 ---
 
@@ -65,9 +65,6 @@ swift build
 
 # 啟動桌面版 AgentPet（因專案含多個執行檔，請指定目標名稱）
 swift run AgentPet
-
-# 或直接開啟 Demo 模式預覽 working / waiting / idle 動畫
-swift run AgentPet --demo
 
 # 執行單元測試（含模擬子行程的 stream-json / app-server / acp 整合測試）
 swift test
@@ -102,13 +99,12 @@ swift test
   ```
 
 - **選用環境變數**：
-  - `AGENTPET_WORKER_BACKEND`：`structured`（預設，結構化協定直連）或 `pty`（切回內建 PTY fallback）
   - `AGENTPET_HTTP_PORT`：指定本機控制埠（預設 `17890`）
   - `AGENTPET_CONTROL_TOKEN_PATH`：自訂權杖檔案路徑（預設 `~/.config/agentpet/control.token`）
 
-### 2. （選用）設定 Claude Code HTTP Hooks 精確追蹤互動式終端
+### 2. （選用）設定 Claude Code HTTP Hooks 精確追蹤外部終端
 
-若希望外部終端開啟的 Claude Code 在 `/resume`、`PreToolUse`、`Notification`、`Stop` 時即時回報精確 `session_id` 與 `transcript_path`，可在 `~/.claude/settings.json` 加入 HTTP Hook：
+若希望外部終端開啟的 Claude Code 在 `/resume`、`Notification`、`Stop` 時即時回報精確 `session_id` 與 `transcript_path`，可在 `~/.claude/settings.json` 加入 HTTP Hook：
 
 ```json
 {
@@ -131,11 +127,11 @@ swift test
 | Tool | 參數 | 說明 |
 | --- | --- | --- |
 | `list_agents` | 無 | 列出所有偵測到的 Agent（含 `pid`、`providerId`、`cwd`、`state`、`transportMode`、`isWaitingApproval`、`ownerPid`、`lastActivity`） |
-| `spawn_agent` | `providerId`, `directoryPath`, `model?`, `initialPrompt?` | 啟動新 Worker（預設走結構化協定，每主管上限 6 隻，超過回 `429`）；若遇權限確認則回報 `waiting_approval` |
-| `send_to_agent` | `pid`, `text` | 送出文字指令給目標 Worker（禁止自送，且 `waiting_approval` 時回 `409`） |
-| `read_agent_output` | `pid`, `limit?`, `includeScreen?` | 讀取最近結構化對話紀錄（結構化 Worker 直接從記憶體快取讀取，零 `.jsonl` 串台） |
+| `spawn_agent` | `providerId`, `directoryPath`, `model?`, `initialPrompt?` | 以結構化協定啟動新 Worker（每主管上限 6 隻，超過回 `429`）；若遇權限確認則回報 `waiting_approval` |
+| `send_to_agent` | `pid`, `text` | 送出文字指令給目標受管 Worker（禁止自送，外部終端或 `waiting_approval` 時回 `409`） |
+| `read_agent_output` | `pid`, `limit?`, `includeScreen?` | 讀取最近結構化對話紀錄與待核准資訊（受管 Worker 直接從記憶體快取讀取，零 `.jsonl` 串台） |
 | `wait_for_agents` | `pids`, `timeoutSeconds?`, `mode?` | 在 AgentPet 端以 0.5 秒間隔輪詢等待 `any` 或 `all` 目標達成 `completed` / `waiting_approval` / `exited`（5～300 秒） |
-| `stop_agent` | `pid`, `force?` | 終止**自己派出的** Worker 並清理整棵子行程樹；跨主管、手動開啟或外部終端 session 回傳 `403` |
+| `stop_agent` | `pid`, `force?` | 終止**自己派出的**結構化 Worker 並清理整棵子行程樹；跨主管、手動開啟或外部終端 session 回傳 `403` |
 
 ---
 
@@ -150,9 +146,9 @@ swift test
 | `POST /hooks/claude` | 無 | 接收 Claude Code 官方 HTTP Hook（`SessionStart` / `Notification` / `Stop` 等） |
 | `POST /hooks/agy` | 無 | 接收 Antigravity `hooks.json` HTTP Hook |
 | `GET /agents` | Bearer | 取得所有 Agent 狀態、`ownerPid` 與 `transportMode` |
-| `POST /agents/spawn` | Bearer | 啟動新 Worker（支援選用 `backend: "structured" \| "pty"` 與 `resumeSessionId`） |
-| `POST /agents/{pid}/send` | Bearer | 送出指令至目標 Agent |
-| `GET /agents/{pid}/output` | Bearer | 讀取對話紀錄與（PTY 模式）即時畫面 |
+| `POST /agents/spawn` | Bearer | 啟動新結構化 Worker（支援選用 `model`、`initialPrompt`、`resumeSessionId`） |
+| `POST /agents/{pid}/send` | Bearer | 送出指令至受管 Worker |
+| `GET /agents/{pid}/output` | Bearer | 讀取對話紀錄與待核准狀態 |
 | `POST /agents/wait` / `POST /agents/{pid}/wait` | Bearer | 等待單一或多隻目標進入終止狀態 |
 | `DELETE /agents/{pid}` | Bearer | 停止自己擁有的 Worker 並回收整棵行程樹 |
 
@@ -172,10 +168,6 @@ curl -X POST http://127.0.0.1:17890/event \
 
 ---
 
-## 自訂與擴充
+## 擴充其他 CLI Agent
 
-- **自訂 Sprite / GIF**：點選 Menu Bar「開啟自訂 Sprite 資料夾」（`~/.config/agentpet/sprites/`），放入對應檔案即可覆蓋預設像素角色：
-  - `~/.config/agentpet/sprites/claude/{working,waiting,idle}.gif`
-  - `~/.config/agentpet/sprites/codex.gif`
-  - `~/.config/agentpet/sprites/agy.gif`
-- **新增其他 CLI Agent**：在 `Sources/AgentPetCore/Detection/` 實作 `AgentProvider` 並加入 `AgentRegistry.defaultProviders`。
+在 `Sources/AgentPetCore/Detection/` 實作 `AgentProvider` 並加入 `AgentRegistry.defaultProviders`，以及在 `Sources/AgentPetCore/Transport/` 實作 `AgentWorkerTransport` 並註冊於 `StructuredWorkerRegistry.defaultTransportFactory`。

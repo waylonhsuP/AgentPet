@@ -44,8 +44,6 @@ public enum ChatTranscriptReader {
         maxMessages: Int = 120,
         overrideSessionId: String? = nil
     ) -> ChatSessionHistory {
-        if agent.isDemo { return demoHistory(for: agent) }
-
         let maxReadBytes = 2_097_152
         let launchModel = extractModelFromLaunchArgs(agent.launchArgs)
         let effectiveLaunchArgs: String
@@ -380,20 +378,5 @@ public enum ChatTranscriptReader {
             }
         }
         return nil
-    }
-
-    private static func demoHistory(for agent: AgentInstance) -> ChatSessionHistory {
-        let demoModel = agent.providerId.lowercased() == "codex" ? "gpt-5.3-codex"
-            : (agent.providerId.lowercased() == "agy" ? "pro" : "claude-sonnet-4-6")
-        return ChatSessionHistory(
-            sessionId: "demo-\(agent.pid)",
-            transcriptPath: nil,
-            messages: [
-                ChatMessage(id: "demo-1", role: .user, text: "幫我檢查 \(agent.projectLabel) 的最新狀態"),
-                ChatMessage(id: "demo-2", role: .tool, text: "Read: Package.swift", toolName: "Read"),
-                ChatMessage(id: "demo-3", role: .assistant, text: "目前在 Demo 模式！你可以在上方切換 Model、下方輸入訊息測試對話框，或點右上角按鈕跳轉視窗。")
-            ],
-            currentModel: demoModel
-        )
     }
 }
