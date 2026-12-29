@@ -7,9 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.1.0-alpha.1)"
+        description: "Release tag name (e.g. v0.1.0-alpha.2)"
         required: true
-        default: "v0.1.0-alpha.1"
+        default: "v0.1.0-alpha.2"
+      platform:
+        description: "Target platform(s) to build"
+        required: true
+        type: choice
+        default: "all"
+        options:
+          - all
+          - windows
+          - macos
 
 permissions:
   contents: write
@@ -21,27 +30,42 @@ jobs:
     outputs:
       tag_name: ${{ steps.meta.outputs.tag_name }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      matrix: ${{ steps.meta.outputs.matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve tag and prerelease metadata
+      - name: Resolve tag, prerelease, and platform matrix
         id: meta
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ github.event.inputs.tag }}"
+            PLATFORM="${{ github.event.inputs.platform }}"
           else
             TAG="${{ github.ref_name }}"
+            PLATFORM="all"
           fi
           if echo "$TAG" | grep -Eiq -- '-(alpha|beta|rc)'; then
             PRERELEASE="true"
           else
             PRERELEASE="false"
           fi
+          case "$PLATFORM" in
+            windows)
+              MATRIX='[{"platform":"windows-x64","os":"windows-latest","bundles":"nsis,msi","mcp_bin":"target/release/agentpet-mcp.exe"}]'
+              ;;
+            macos)
+              MATRIX='[{"platform":"macos-aarch64","os":"macos-latest","bundles":"dmg,app","mcp_bin":"target/release/agentpet-mcp"}]'
+              ;;
+            *)
+              MATRIX='[{"platform":"macos-aarch64","os":"macos-latest","bundles":"dmg,app","mcp_bin":"target/release/agentpet-mcp"},{"platform":"windows-x64","os":"windows-latest","bundles":"nsis,msi","mcp_bin":"target/release/agentpet-mcp.exe"}]'
+              ;;
+          esac
           echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "Resolved tag=$TAG prerelease=$PRERELEASE"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=$TAG prerelease=$PRERELEASE platform=$PLATFORM"
 
       - name: Ensure GitHub Release exists
         env:
@@ -69,15 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: macos-aarch64
-            os: macos-latest
-            bundles: dmg,app
-            mcp_bin: target/release/agentpet-mcp
-          - platform: windows-x64
-            os: windows-latest
-            bundles: nsis,msi
-            mcp_bin: target/release/agentpet-mcp.exe
+        include: ${{ fromJson(needs.prepare-release.outputs.matrix) }}
 
     steps:
       - name: Checkout repository

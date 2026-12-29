@@ -190,7 +190,10 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
     let state = app.state::<Arc<AppState>>();
     match id {
         "tray_new_agent" => {
-            let _ = open_or_focus_new_agent_window(app);
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = open_or_focus_new_agent_window(&app_clone);
+            });
         }
         "tray_toggle_dock" => {
             toggle_dock_visibility(app, &state);
