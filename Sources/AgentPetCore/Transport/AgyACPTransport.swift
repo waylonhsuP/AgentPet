@@ -254,9 +254,9 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
             _permissionMode = mode
             var matched: [(JSONValueBox, String)] = []
             var keysToRemove: [String] = []
-            for (key, item) in pendingPermissions
-                where Self.shouldAutoApprove(toolKind: item.toolKind, mode: mode),
-                      let allowId = item.allowOptionId {
+            for (key, item) in pendingPermissions {
+                guard Self.shouldAutoApprove(toolKind: item.toolKind, mode: mode),
+                      let allowId = item.allowOptionId else { continue }
                 matched.append((item.rpcId, allowId))
                 keysToRemove.append(key)
             }

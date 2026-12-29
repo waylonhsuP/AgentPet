@@ -223,7 +223,7 @@ public final class AgentMonitor: ObservableObject {
             removeAgent(pid: targetPid)
             Task.detached(priority: .userInitiated) { [weak self] in
                 _ = await StructuredWorkerRegistry.shared.stop(pid: targetPid, force: force)
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     self?.refreshDisplayList()
                     self?.scanOnce()
                 }
