@@ -3080,4 +3080,259 @@ final class AgentPetCoreTests: XCTestCase {
         _ = await agyRegistry.stop(pid: agySnap.pid, force: false)
         XCTAssertFalse(ProcessTreeTerminator.isProcessAlive(agySnap.pid))
     }
+
+    func testClaudeResultPermissionDenialsAndControlRequestFiltering() async throws {
+        // 1. Non-permission control_request subtypes must be ignored (no approval card).
+        let interruptParsed = ClaudeStreamJSONTransport.parseNDJSONLine(
+            #"{"type":"control_request","request_id":"ctrl-1","request":{"subtype":"interrupt"}}"#
+        )
+        XCTAssertTrue(interruptParsed.events.isEmpty)
+        XCTAssertNil(interruptParsed.controlRequestInput)
+
+        let setModelParsed = ClaudeStreamJSONTransport.parseNDJSONLine(
+            #"{"type":"control_request","request_id":"ctrl-2","request":{"subtype":"set_model","model":"sonnet"}}"#
+        )
+        XCTAssertTrue(setModelParsed.events.isEmpty)
+        XCTAssertNil(setModelParsed.controlRequestInput)
+
+        // 2. Multi-item `permission_denials` preserves all denied items in the approval detail.
+        let multiDenialLine = #"{"type":"result","subtype":"success","result":"Blocked by permissions","session_id":"sid-denial","permission_denials":[{"tool_name":"Bash","tool_use_id":"tu-1","tool_input":{"command":"rm -rf build"}},{"tool_name":"Write","tool_use_id":"tu-2","tool_input":{"file_path":"/tmp/secret.env"}}]}"#
+        let parsedDenials = ClaudeStreamJSONTransport.parseNDJSONLine(multiDenialLine)
+        let approvalEvent = parsedDenials.events.compactMap { event -> ApprovalRequest? in
+            if case .approvalRequired(let req) = event { return req }
+            return nil
+        }.first
+        let denialReq = try XCTUnwrap(approvalEvent)
+        XCTAssertEqual(denialReq.id, "tu-1")
+        XCTAssertTrue(denialReq.title.contains("2 項"))
+        XCTAssertTrue(denialReq.detail.contains("rm -rf build"))
+        XCTAssertTrue(denialReq.detail.contains("secret.env"))
+
+        // 3. End-to-end: responding to a `result` permission_denials approval clears waiting state cleanly.
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-claude-denial-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let mockScriptURL = tempDir.appendingPathComponent("mock-claude-denial.sh")
+        let mockScript = """
+        #!/bin/sh
+        printf '{"type":"system","subtype":"init","session_id":"mock-denial-sid"}\\n'
+        while IFS= read -r line; do
+          case "$line" in
+            *'"type":"user"'*)
+              printf '{"type":"result","subtype":"success","result":"Needs permission","session_id":"mock-denial-sid","permission_denials":[{"tool_name":"Bash","tool_use_id":"tu-denial-1","tool_input":{"command":"rm -rf build"}},{"tool_name":"Write","tool_use_id":"tu-denial-2","tool_input":{"file_path":"/tmp/out.txt"}}]}\\n'
+              ;;
+          esac
+        done
+        """
+        try mockScript.write(to: mockScriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockScriptURL.path)
+
+        let registry = StructuredWorkerRegistry { _, _ in
+            ClaudeStreamJSONTransport(executableURL: mockScriptURL)
+        }
+        let snap = try await registry.spawn(
+            providerId: "claude",
+            directoryPath: tempDir.path,
+            initialPrompt: "Clean build",
+            ownerPid: 91001
+        )
+        defer {
+            Task { _ = await registry.stop(pid: snap.pid, force: true) }
+        }
+
+        for _ in 0..<40 where registry.snapshot(for: snap.pid)?.pendingApproval == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let waitingSnap = try XCTUnwrap(registry.snapshot(for: snap.pid))
+        XCTAssertEqual(waitingSnap.state, .waiting)
+        XCTAssertEqual(waitingSnap.pendingApproval?.id, "tu-denial-1")
+        XCTAssertTrue(waitingSnap.pendingApproval?.detail.contains("rm -rf build") == true)
+        XCTAssertTrue(waitingSnap.pendingApproval?.detail.contains("out.txt") == true)
+
+        // Calling respondApproval must NOT throw approvalNotPending and must transition back to `.idle`.
+        try await registry.respondApproval(pid: snap.pid, requestId: "tu-denial-1", allow: true)
+        for _ in 0..<40 where registry.snapshot(for: snap.pid)?.state != .idle {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let clearedSnap = try XCTUnwrap(registry.snapshot(for: snap.pid))
+        XCTAssertEqual(clearedSnap.state, .idle)
+        XCTAssertNil(clearedSnap.pendingApproval)
+
+        _ = await registry.stop(pid: snap.pid, force: false)
+    }
+
+    func testAgyACPRespondApprovalThrowsAndStaysWaitingWhenAllowOptionMissing() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-acp-no-allow-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let cancelledMarkerURL = tempDir.appendingPathComponent("cancelled.marker")
+        let mockAgyURL = tempDir.appendingPathComponent("mock-agy-no-allow.sh")
+        let mockAgyScript = """
+        #!/bin/sh
+        while IFS= read -r line; do
+          case "$line" in
+            *'"method":"initialize"'*)
+              printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\\n'
+              ;;
+            *'"method":"session/new"'*)
+              printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-no-allow-001"}}\\n'
+              ;;
+            *'"method":"session/prompt"'*)
+              printf '{"jsonrpc":"2.0","method":"session/request_permission","id":301,"params":{"toolCall":{"toolCallId":"tc-no-allow","title":"Dangerous Op","kind":"execute"},"options":[{"optionId":"reject-only","kind":"reject_once","name":"Reject"}]}}\\n'
+              ;;
+            *'"cancelled"'*)
+              echo "cancelled" > "\(cancelledMarkerURL.path)"
+              ;;
+            *'"reject-only"'*)
+              printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\\n'
+              ;;
+          esac
+        done
+        """
+        try mockAgyScript.write(to: mockAgyURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockAgyURL.path)
+
+        let registry = StructuredWorkerRegistry { _, _ in
+            AgyACPTransport(executableURL: mockAgyURL, arguments: [])
+        }
+        let snap = try await registry.spawn(
+            providerId: "agy",
+            directoryPath: tempDir.path,
+            initialPrompt: "Run op",
+            ownerPid: 91002
+        )
+        defer {
+            Task { _ = await registry.stop(pid: snap.pid, force: true) }
+        }
+
+        for _ in 0..<40 where registry.snapshot(for: snap.pid)?.pendingApproval == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(registry.snapshot(for: snap.pid)?.state, .waiting)
+        XCTAssertEqual(registry.snapshot(for: snap.pid)?.pendingApproval?.id, "tc-no-allow")
+
+        // Attempting `allow: true` without an allow optionId must fail without sending `cancelled` or flipping to `.working`.
+        do {
+            try await registry.respondApproval(pid: snap.pid, requestId: "tc-no-allow", allow: true)
+            XCTFail("Expected WorkerTransportError.protocolError when allowOptionId is missing")
+        } catch WorkerTransportError.protocolError {
+            // Expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let stillWaiting = try XCTUnwrap(registry.snapshot(for: snap.pid))
+        XCTAssertEqual(stillWaiting.state, .waiting)
+        XCTAssertEqual(stillWaiting.pendingApproval?.id, "tc-no-allow")
+        XCTAssertFalse(fm.fileExists(atPath: cancelledMarkerURL.path))
+
+        // Denying (`allow: false`) should still succeed using `reject-only`.
+        try await registry.respondApproval(pid: snap.pid, requestId: "tc-no-allow", allow: false)
+        for _ in 0..<40 where registry.snapshot(for: snap.pid)?.state != .idle {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(registry.snapshot(for: snap.pid)?.state, .idle)
+        XCTAssertNil(registry.snapshot(for: snap.pid)?.pendingApproval)
+
+        _ = await registry.stop(pid: snap.pid, force: false)
+    }
+
+    func testHookSessionRegistryForceReplaceAndUnknownNotificationBehavior() throws {
+        let registry = HookSessionRegistry()
+        let cwd = "/Users/demo/Workspace/AgentPet"
+        let pid: Int32 = 55101
+        let t0 = Date()
+
+        // 1. SessionStart binds PID + CWD to sessionA.
+        let startA = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "sess-A",
+            "transcript_path": "/tmp/sess-A.jsonl",
+            "cwd": cwd,
+            "pid": Int(pid)
+        ] as [String: Any])
+        _ = registry.ingestClaudeHook(data: startA, now: t0)
+        XCTAssertEqual(registry.resolveBinding(providerId: "claude", pid: pid, cwd: cwd)?.sessionId, "sess-A")
+
+        // 2. SessionStart (resume) force-replaces PID + CWD with sessionB.
+        let startB = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "SessionStart",
+            "source": "resume",
+            "session_id": "sess-B",
+            "transcript_path": "/tmp/sess-B.jsonl",
+            "cwd": cwd,
+            "pid": Int(pid)
+        ] as [String: Any])
+        _ = registry.ingestClaudeHook(data: startB, now: t0.addingTimeInterval(1))
+        XCTAssertEqual(registry.resolveBinding(providerId: "claude", pid: pid, cwd: cwd)?.sessionId, "sess-B")
+
+        // 3. A delayed non-SessionStart event from old sessionA (even with a newer timestamp)
+        // must NOT overwrite PID or CWD bindings pointing to sessionB.
+        let staleEventA = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "session_id": "sess-A",
+            "transcript_path": "/tmp/sess-A.jsonl",
+            "cwd": cwd,
+            "pid": Int(pid)
+        ] as [String: Any])
+        _ = registry.ingestClaudeHook(data: staleEventA, now: t0.addingTimeInterval(10))
+        XCTAssertEqual(registry.resolveBinding(providerId: "claude", pid: pid, cwd: cwd)?.sessionId, "sess-B")
+        XCTAssertEqual(registry.resolveBinding(providerId: "claude", pid: nil, cwd: cwd)?.sessionId, "sess-B")
+
+        // 4. Unrecognized Notification types must NOT default to `.waiting`.
+        let unknownNotif = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "Notification",
+            "notification_type": "info_banner",
+            "message": "Tip: press ? for keyboard shortcuts",
+            "session_id": "sess-B",
+            "cwd": cwd,
+            "pid": Int(pid)
+        ] as [String: Any])
+        let unknownRes = registry.ingestClaudeHook(data: unknownNotif, now: t0.addingTimeInterval(11))
+        XCTAssertNil(unknownRes.event)
+
+        // Explicit permission / elicitation notifications still map to `.waiting`, and idle maps to `.idle`.
+        let elicitNotif = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "Notification",
+            "notification_type": "elicitation_dialog",
+            "message": "Select a target",
+            "session_id": "sess-B",
+            "cwd": cwd,
+            "pid": Int(pid)
+        ] as [String: Any])
+        XCTAssertEqual(registry.ingestClaudeHook(data: elicitNotif, now: t0.addingTimeInterval(12)).event?.state, .waiting)
+
+        let idleNotif = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "Notification",
+            "notification_type": "idle_prompt",
+            "message": "Ready",
+            "session_id": "sess-B",
+            "cwd": cwd,
+            "pid": Int(pid)
+        ] as [String: Any])
+        XCTAssertEqual(registry.ingestClaudeHook(data: idleNotif, now: t0.addingTimeInterval(13)).event?.state, .idle)
+    }
+
+    func testAgyAgentProviderOnlyExcludesAcpSubcommandPosition() {
+        let provider = AgyAgentProvider()
+
+        // Subcommand `acp` is excluded for direct binary and script-runtime invocations.
+        XCTAssertFalse(provider.matches(process: ProcessEntry(pid: 601, comm: "agy", args: "agy acp")))
+        XCTAssertFalse(provider.matches(process: ProcessEntry(pid: 602, comm: "antigravity-cli", args: "/usr/local/bin/antigravity-cli acp")))
+        XCTAssertFalse(provider.matches(process: ProcessEntry(pid: 603, comm: "node", args: "node /usr/local/bin/agy acp")))
+
+        // Arguments or paths containing `"acp"` outside the subcommand slot must NOT be falsely excluded.
+        XCTAssertTrue(provider.matches(process: ProcessEntry(pid: 604, comm: "agy", args: "agy --dir /tmp/acp")))
+        XCTAssertTrue(provider.matches(process: ProcessEntry(pid: 605, comm: "agy", args: "agy --workspace acp")))
+        XCTAssertTrue(provider.matches(process: ProcessEntry(pid: 606, comm: "agy", args: "agy chat acp")))
+        XCTAssertTrue(provider.matches(process: ProcessEntry(pid: 607, comm: "node", args: "node /usr/local/bin/agy --dir /tmp/acp")))
+        XCTAssertTrue(provider.matches(process: ProcessEntry(pid: 608, comm: "node", args: "node /usr/local/bin/agy chat acp")))
+    }
 }

@@ -218,12 +218,23 @@ public final class AgentMonitor: ObservableObject {
     @discardableResult
     public func terminateAgent(_ agent: AgentInstance, force: Bool = false) -> Bool {
         guard !agent.isDemo, agent.pid > 1, agent.pid != ProcessInfo.processInfo.processIdentifier else { return false }
-        let terminatedStructured = StructuredWorkerRegistry.shared.stopSync(pid: agent.pid, force: force)
-        let terminatedManaged = terminatedStructured || ManagedPTYManager.shared.terminate(pid: agent.pid, force: force)
-        if !terminatedManaged {
-            guard Darwin.kill(agent.pid, force ? SIGKILL : SIGTERM) == 0 else { return false }
+        let targetPid = agent.pid
+        if StructuredWorkerRegistry.shared.isStructuredWorker(pid: targetPid) {
+            removeAgent(pid: targetPid)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                _ = await StructuredWorkerRegistry.shared.stop(pid: targetPid, force: force)
+                await MainActor.run {
+                    self?.refreshDisplayList()
+                    self?.scanOnce()
+                }
+            }
+            return true
         }
-        removeAgent(pid: agent.pid)
+        let terminatedManaged = ManagedPTYManager.shared.terminate(pid: targetPid, force: force)
+        if !terminatedManaged {
+            guard Darwin.kill(targetPid, force ? SIGKILL : SIGTERM) == 0 else { return false }
+        }
+        removeAgent(pid: targetPid)
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
             self?.scanOnce()

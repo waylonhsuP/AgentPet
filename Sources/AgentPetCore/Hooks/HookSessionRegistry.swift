@@ -277,15 +277,11 @@ public final class HookSessionRegistry: @unchecked Sendable {
         if let pid = merged.pid {
             if forceReplaceForPidAndCwd || byPid[pid] == nil || byPid[pid]?.sessionId == merged.sessionId {
                 byPid[pid] = merged
-            } else {
-                byPid[pid] = merged
             }
         }
         if let cwd = merged.cwd, !cwd.isEmpty {
             let key = cwdKey(providerId: merged.providerId, cwd: cwd)
             if forceReplaceForPidAndCwd || latestByProviderAndCwd[key] == nil || latestByProviderAndCwd[key]?.sessionId == merged.sessionId {
-                latestByProviderAndCwd[key] = merged
-            } else if let prev = latestByProviderAndCwd[key], merged.updatedAt >= prev.updatedAt {
                 latestByProviderAndCwd[key] = merged
             }
         }
@@ -360,16 +356,18 @@ public final class HookSessionRegistry: @unchecked Sendable {
         case "notification":
             let notifLower = (notificationType ?? "").lowercased()
             let msgLower = (message ?? "").lowercased()
-            if notifLower.contains("permission") || msgLower.contains("permission") || msgLower.contains("approve") {
+            if notifLower.contains("permission") || notifLower.contains("approval")
+                || msgLower.contains("permission") || msgLower.contains("approve") {
                 return HookEvent(pid: pid, providerId: "claude", cwd: cwd, state: .waiting, detail: message ?? "等待確認指令", ttlSeconds: 180)
             }
-            if notifLower.contains("elicitation") || notifLower.contains("question") || msgLower.contains("question") {
+            if notifLower.contains("elicitation") || notifLower.contains("question")
+                || notifLower.contains("input") || msgLower.contains("question") {
                 return HookEvent(pid: pid, providerId: "claude", cwd: cwd, state: .waiting, detail: message ?? "等待使用者回答", ttlSeconds: 180)
             }
             if notifLower.contains("idle") {
                 return HookEvent(pid: pid, providerId: "claude", cwd: cwd, state: .idle, detail: message ?? "回合完成，等待輸入", ttlSeconds: 30)
             }
-            return HookEvent(pid: pid, providerId: "claude", cwd: cwd, state: .waiting, detail: message ?? "等待使用者確認", ttlSeconds: 120)
+            return nil
 
         case "stop", "stopfailure", "stop_failure", "interrupt":
             let detail = lowerEvent.contains("interrupt") ? "已中斷" : "回合完成，等待輸入"

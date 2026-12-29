@@ -164,6 +164,13 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
         guard let sid = sessionId else { throw WorkerTransportError.notStarted }
         guard client.isRunning else { throw WorkerTransportError.alreadyStopped }
 
+        let priorTask: Task<Void, Never>? = lock.withLock {
+            let previous = activePromptTask
+            activePromptTask = nil
+            return previous
+        }
+        priorTask?.cancel()
+
         continuation.yield(.stateChanged(.working))
 
         // ACP `session/prompt` stays open until the turn finishes; dispatch asynchronously so
@@ -184,28 +191,36 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
                     ] as [String: Any],
                     timeout: 0 // Turn duration is unbounded (can wait for human approval)
                 )
+                guard !Task.isCancelled else { return }
                 let directText = (resultBox.dictionary?["result"] as? String) ?? ""
                 self.continuation.yield(.turnCompleted(result: directText))
                 self.continuation.yield(.stateChanged(.idle))
             } catch {
                 let stopped = self.lock.withLock { self._stopped }
-                if !stopped {
+                if !stopped && !Task.isCancelled {
                     self.continuation.yield(.turnCompleted(result: "（ACP 錯誤：\(error.localizedDescription)）"))
                     self.continuation.yield(.stateChanged(.idle))
                 }
             }
         }
 
-        lock.withLock {
+        let superseded: Task<Void, Never>? = lock.withLock {
+            let previous = activePromptTask
             activePromptTask = task
+            return previous
         }
+        superseded?.cancel()
     }
 
     public func respondApproval(requestId: String, allow: Bool) async throws {
         let pending: PendingPermission = try lock.withLock {
-            guard let item = pendingPermissions.removeValue(forKey: requestId) else {
+            guard let item = pendingPermissions[requestId] else {
                 throw WorkerTransportError.approvalNotPending(requestId)
             }
+            if allow && item.allowOptionId == nil {
+                throw WorkerTransportError.protocolError("ACP 權限請求缺少可允許的選項（allow optionId）")
+            }
+            pendingPermissions.removeValue(forKey: requestId)
             return item
         }
 

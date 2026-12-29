@@ -287,8 +287,10 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
             if entry.pendingApproval?.id == requestId {
                 entry.pendingApproval = nil
             }
-            entry.state = allow ? .working : .idle
-            entry.statusDetail = allow ? "使用者已核准，繼續執行中" : "使用者已拒絕此操作"
+            if entry.state == .waiting {
+                entry.state = allow ? .working : .idle
+                entry.statusDetail = allow ? "使用者已核准，繼續執行中" : "使用者已拒絕此操作"
+            }
             entry.lastActivity = Date()
         }
 
@@ -486,6 +488,9 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
             if !fallbackText.isEmpty {
                 if entry.messages.last?.role != .assistant || entry.messages.last?.text != fallbackText {
                     entry.messages.append(ChatMessage(role: .assistant, text: fallbackText, timestamp: now))
+                    if entry.messages.count > 200 {
+                        entry.messages.removeFirst(entry.messages.count - 200)
+                    }
                 }
             }
             if entry.pendingApproval == nil {

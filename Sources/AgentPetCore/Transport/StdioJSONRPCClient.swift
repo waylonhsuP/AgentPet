@@ -124,10 +124,17 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
             let code = finished.terminationStatus
             self.lock.lock()
             self._stopped = true
-            self.stdoutPipe?.fileHandleForReading.readabilityHandler = nil
-            self.stderrPipe?.fileHandleForReading.readabilityHandler = nil
+            let outPipe = self.stdoutPipe
+            let errPipe = self.stderrPipe
+            self.stdoutPipe = nil
+            self.stderrPipe = nil
             let exitCallback = self.onExit
             self.lock.unlock()
+
+            outPipe?.fileHandleForReading.readabilityHandler = nil
+            errPipe?.fileHandleForReading.readabilityHandler = nil
+            try? outPipe?.fileHandleForReading.close()
+            try? errPipe?.fileHandleForReading.close()
 
             self.failAllPending(with: WorkerTransportError.alreadyStopped)
             exitCallback?(code)
@@ -139,9 +146,15 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
             lock.lock()
             self._stopped = true
             self.process = nil
+            self.stdinPipe = nil
+            self.stdoutPipe = nil
+            self.stderrPipe = nil
             lock.unlock()
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             throw WorkerTransportError.protocolError("無法啟動 JSON-RPC 子行程：\(error.localizedDescription)")
         }
 
@@ -231,13 +244,20 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
     }
 
     public func stop(force: Bool) async {
-        let (proc, inPipe): (Process?, Pipe?) = lock.withLock {
+        let (proc, inPipe, outPipe, errPipe): (Process?, Pipe?, Pipe?, Pipe?) = lock.withLock {
             let p = process
-            let pipe = stdinPipe
+            let i = stdinPipe
+            let o = stdoutPipe
+            let e = stderrPipe
             _stopped = true
-            return (p, pipe)
+            stdinPipe = nil
+            stdoutPipe = nil
+            stderrPipe = nil
+            return (p, i, o, e)
         }
 
+        outPipe?.fileHandleForReading.readabilityHandler = nil
+        errPipe?.fileHandleForReading.readabilityHandler = nil
         failAllPending(with: WorkerTransportError.alreadyStopped)
 
         writeLock.withLock {
@@ -252,6 +272,9 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
                 }
             }
         }
+
+        try? outPipe?.fileHandleForReading.close()
+        try? errPipe?.fileHandleForReading.close()
     }
 
     // MARK: - Internal NDJSON I/O

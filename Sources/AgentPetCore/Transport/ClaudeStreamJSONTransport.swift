@@ -25,6 +25,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     private var stdoutBuffer = Data()
     private var stderrTail = ""
     private var pendingControlRequests: [String: [String: Any]] = [:]
+    private var pendingResultDenials: [String: String] = [:]
 
     private let continuation: AsyncStream<WorkerEvent>.Continuation
     public let events: AsyncStream<WorkerEvent>
@@ -165,11 +166,20 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             guard let self else { return }
             self.flushStdoutRemainder()
             let code = finishedProc.terminationStatus
-            self.lock.withLock {
+            let (outP, errP): (Pipe?, Pipe?) = self.lock.withLock {
                 self._stopped = true
-                self.stdoutPipe?.fileHandleForReading.readabilityHandler = nil
-                self.stderrPipe?.fileHandleForReading.readabilityHandler = nil
+                self.pendingControlRequests.removeAll()
+                self.pendingResultDenials.removeAll()
+                let o = self.stdoutPipe
+                let e = self.stderrPipe
+                self.stdoutPipe = nil
+                self.stderrPipe = nil
+                return (o, e)
             }
+            outP?.fileHandleForReading.readabilityHandler = nil
+            errP?.fileHandleForReading.readabilityHandler = nil
+            try? outP?.fileHandleForReading.close()
+            try? errP?.fileHandleForReading.close()
             self.continuation.yield(.exited(exitCode: code))
             self.continuation.finish()
         }
@@ -181,9 +191,15 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
                 _started = false
                 _stopped = true
                 self.process = nil
+                self.stdinPipe = nil
+                self.stdoutPipe = nil
+                self.stderrPipe = nil
             }
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             throw WorkerTransportError.protocolError("無法啟動 claude stream-json：\(error.localizedDescription)")
         }
 
@@ -214,11 +230,17 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     }
 
     public func respondApproval(requestId: String, allow: Bool) async throws {
-        let pendingInput: [String: Any]? = lock.withLock {
-            pendingControlRequests.removeValue(forKey: requestId)
+        let lookup: (controlInput: [String: Any]?, resultDenial: String?) = lock.withLock {
+            if let input = pendingControlRequests.removeValue(forKey: requestId) {
+                return (input, nil)
+            }
+            if let denial = pendingResultDenials.removeValue(forKey: requestId) {
+                return (nil, denial)
+            }
+            return (nil, nil)
         }
 
-        if let pendingInput {
+        if let pendingInput = lookup.controlInput {
             let decisionBody: [String: Any]
             if allow {
                 decisionBody = [
@@ -245,19 +267,33 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             return
         }
 
-        // If approval came from a permission_denials report rather than an active control_request,
-        // clear the waiting state cleanly so callers are not blocked.
+        if lookup.resultDenial != nil {
+            // `permission_denials` arrives on a completed `result` event (there is no open
+            // `control_request` to answer via stdin). Clear the waiting state cleanly back to `.idle`.
+            continuation.yield(.stateChanged(.idle))
+            return
+        }
+
         throw WorkerTransportError.approvalNotPending(requestId)
     }
 
     public func stop(force: Bool) async throws {
-        let (proc, inPipe): (Process?, Pipe?) = lock.withLock {
+        let (proc, inPipe, outPipe, errPipe): (Process?, Pipe?, Pipe?, Pipe?) = lock.withLock {
             let p = process
-            let pipe = stdinPipe
+            let i = stdinPipe
+            let o = stdoutPipe
+            let e = stderrPipe
             _stopped = true
+            stdinPipe = nil
+            stdoutPipe = nil
+            stderrPipe = nil
             pendingControlRequests.removeAll()
-            return (p, pipe)
+            pendingResultDenials.removeAll()
+            return (p, i, o, e)
         }
+
+        outPipe?.fileHandleForReading.readabilityHandler = nil
+        errPipe?.fileHandleForReading.readabilityHandler = nil
 
         // Close stdin first to signal clean EOF before sending signals.
         writeLock.withLock {
@@ -272,6 +308,9 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
                 }
             }
         }
+
+        try? outPipe?.fileHandleForReading.close()
+        try? errPipe?.fileHandleForReading.close()
         continuation.finish()
     }
 
@@ -350,9 +389,13 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
                 _sessionId = sid
                 lock.unlock()
             }
-            if case .approvalRequired(let req) = event, let controlInput = parsed.controlRequestInput {
+            if case .approvalRequired(let req) = event {
                 lock.lock()
-                pendingControlRequests[req.id] = controlInput
+                if let controlInput = parsed.controlRequestInput {
+                    pendingControlRequests[req.id] = controlInput
+                } else {
+                    pendingResultDenials[req.id] = req.detail
+                }
                 lock.unlock()
             }
             continuation.yield(event)
@@ -425,6 +468,15 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         case "control_request":
             let reqId = (json["request_id"] as? String) ?? UUID().uuidString
             let request = (json["request"] as? [String: Any]) ?? [:]
+            let subtype = ((request["subtype"] as? String) ?? (json["subtype"] as? String) ?? "").lowercased()
+            let isPermissionSubtype = subtype == "can_use_tool"
+                || subtype.contains("permission")
+                || subtype.contains("approval")
+                || subtype.contains("elicitation")
+                || subtype.contains("question")
+            guard isPermissionSubtype else {
+                return ([], nil)
+            }
             let toolName = (request["tool_name"] as? String) ?? (request["toolName"] as? String)
             let input = (request["input"] as? [String: Any]) ?? [:]
             let detail = toolName.map { summarizeToolInput(name: $0, input: input) }
@@ -441,15 +493,42 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             }
             let resultText = (json["result"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if let denials = json["permission_denials"] as? [[String: Any]], !denials.isEmpty {
-                let first = denials[0]
-                let tool = (first["tool_name"] as? String) ?? (first["toolName"] as? String) ?? "Tool"
-                let reqId = (first["tool_use_id"] as? String) ?? "denial-\(UUID().uuidString.prefix(8))"
-                let summary = summarizeToolInput(name: tool, input: first["tool_input"] as? [String: Any])
+                var toolNames: [String] = []
+                var summaries: [String] = []
+                var firstReqId: String?
+
+                for denial in denials {
+                    let tool = (denial["tool_name"] as? String) ?? (denial["toolName"] as? String) ?? "Tool"
+                    if firstReqId == nil, let rawId = denial["tool_use_id"] as? String, !rawId.isEmpty {
+                        firstReqId = rawId
+                    }
+                    if !toolNames.contains(tool) {
+                        toolNames.append(tool)
+                    }
+                    let summary = summarizeToolInput(name: tool, input: denial["tool_input"] as? [String: Any])
+                    summaries.append(summary)
+                }
+
+                let firstTool = toolNames.first ?? "Tool"
+                let reqId = firstReqId ?? "denial-\(UUID().uuidString.prefix(8))"
+                let title: String
+                let detail: String
+                let toolLabel: String
+                if denials.count == 1 {
+                    title = "權限受阻（\(firstTool)）"
+                    detail = summaries[0]
+                    toolLabel = firstTool
+                } else {
+                    title = "權限受阻（\(firstTool) 等 \(denials.count) 項）"
+                    detail = summaries.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+                    toolLabel = toolNames.joined(separator: ", ")
+                }
+
                 emitted.append(.approvalRequired(ApprovalRequest(
                     id: reqId,
-                    title: "權限受阻（\(tool)）",
-                    toolName: tool,
-                    detail: summary
+                    title: title,
+                    toolName: toolLabel,
+                    detail: detail
                 )))
                 emitted.append(.stateChanged(.waiting))
                 if !resultText.isEmpty {

@@ -23,17 +23,29 @@ public struct AgyAgentProvider: AgentProvider {
         if LogTailReader.ignoredExecutables.contains(commBase) { return false }
 
         let tokens = process.argTokens
-        if tokens.contains("-p") || tokens.contains("--print") || tokens.dropFirst().contains("acp") { return false }
-        if commBase == "agy" || commBase == "antigravity-cli" { return true }
+        if tokens.contains("-p") || tokens.contains("--print") { return false }
+
+        let ignoredSubcommands: Set<String> = ["acp"]
+        if commBase == "agy" || commBase == "antigravity-cli" {
+            guard let sub = tokens.dropFirst().first else { return true }
+            return !ignoredSubcommands.contains(sub)
+        }
 
         guard let firstToken = tokens.first else { return false }
         let firstBase = URL(fileURLWithPath: firstToken).lastPathComponent.lowercased()
-        if firstBase == "agy" || firstBase == "antigravity-cli" { return true }
+        if firstBase == "agy" || firstBase == "antigravity-cli" {
+            guard let sub = tokens.dropFirst().first else { return true }
+            return !ignoredSubcommands.contains(sub)
+        }
 
         if Self.scriptRuntimes.contains(commBase) || Self.scriptRuntimes.contains(firstBase) {
-            for token in tokens.dropFirst() where !token.hasPrefix("-") {
-                let scriptBase = URL(fileURLWithPath: token).lastPathComponent.lowercased()
-                return scriptBase == "agy" || scriptBase == "antigravity-cli"
+            for idx in tokens.indices.dropFirst() where !tokens[idx].hasPrefix("-") {
+                let scriptBase = URL(fileURLWithPath: tokens[idx]).lastPathComponent.lowercased()
+                if scriptBase == "agy" || scriptBase == "antigravity-cli" {
+                    let nextIdx = tokens.index(after: idx)
+                    return nextIdx >= tokens.endIndex || !ignoredSubcommands.contains(tokens[nextIdx])
+                }
+                break
             }
         }
         return false
