@@ -154,7 +154,7 @@ public enum AgentPermissionMode: String, CaseIterable, Codable, Equatable, Senda
 }
 
 /// Unified abstraction over structured CLI worker transports (`claude -p stream-json`,
-/// `codex app-server`, `agy acp`) and the `LegacyPTYTransport` compatibility fallback.
+/// `codex app-server`, `agy acp`).
 public protocol AgentWorkerTransport: Sendable {
     var providerId: String { get }
     var pid: Int32? { get }
@@ -170,26 +170,6 @@ public protocol AgentWorkerTransport: Sendable {
 
 public extension AgentWorkerTransport {
     func setPermissionMode(_ mode: AgentPermissionMode) async throws {}
-}
-
-/// Selects how `AgentControlService` spawns managed orchestrator workers.
-public enum WorkerBackendMode: String, Codable, Equatable, Sendable {
-    /// Structured protocol transports (`claude stream-json`, `codex app-server`, `agy acp`).
-    case structured
-    /// Legacy built-in PTY (`ManagedPTYManager`) fallback.
-    case pty
-
-    public static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> WorkerBackendMode {
-        let raw = (env["AGENTPET_WORKER_BACKEND"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch raw {
-        case "pty", "legacy", "legacy-pty":
-            return .pty
-        case "structured", "stream-json", "protocol", "":
-            return .structured
-        default:
-            return .structured
-        }
-    }
 }
 
 /// Guaranteed process-tree termination helper shared by structured transports so neither

@@ -134,8 +134,8 @@ struct AgentBuddyCard: View {
         }
 
         menu.addItem(.separator())
-        menu.addItem(ActionMenuItem(title: "關閉此進程 (PID \(agent.pid))", enabled: !agent.isDemo) { onTerminateAgent(agent, false) })
-        menu.addItem(ActionMenuItem(title: "強制結束進程 (SIGKILL)", enabled: !agent.isDemo) { onTerminateAgent(agent, true) })
+        menu.addItem(ActionMenuItem(title: "關閉此進程 (PID \(agent.pid))") { onTerminateAgent(agent, false) })
+        menu.addItem(ActionMenuItem(title: "強制結束進程 (SIGKILL)") { onTerminateAgent(agent, true) })
 
         NSMenu.popUpContextMenu(menu, with: event, for: view)
     }

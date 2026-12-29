@@ -2,11 +2,11 @@ import Foundation
 import Combine
 import Darwin
 
-/// Coordinates periodic 2-second polling of live AI CLI agents and merges real-time Hook overrides.
+/// Coordinates periodic 2-second polling of live AI CLI agents and merges real-time Hook overrides
+/// together with structured workers managed by `StructuredWorkerRegistry`.
 @MainActor
 public final class AgentMonitor: ObservableObject {
     @Published public private(set) var agents: [AgentInstance] = []
-    @Published public var demoModeEnabled: Bool = false { didSet { refreshDisplayList() } }
     @Published public var avatarStyleMode: AvatarStyleMode {
         didSet {
             UserDefaults.standard.set(avatarStyleMode.rawValue, forKey: Self.avatarStyleModeKey)
@@ -51,13 +51,6 @@ public final class AgentMonitor: ObservableObject {
         private var value: [AgentInstance] = []
         func get() -> [AgentInstance] { lock.lock(); defer { lock.unlock() }; return value }
         func set(_ newValue: [AgentInstance]) { lock.lock(); value = newValue; lock.unlock() }
-    }
-
-    private final class ObserverTokenBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var token: UUID?
-        func set(_ newToken: UUID?) { lock.lock(); token = newToken; lock.unlock() }
-        func take() -> UUID? { lock.lock(); defer { lock.unlock() }; let t = token; token = nil; return t }
     }
 
     private var avatarByAgentId: [String: PetAvatar] = [:]
@@ -217,7 +210,7 @@ public final class AgentMonitor: ObservableObject {
 
     @discardableResult
     public func terminateAgent(_ agent: AgentInstance, force: Bool = false) -> Bool {
-        guard !agent.isDemo, agent.pid > 1, agent.pid != ProcessInfo.processInfo.processIdentifier else { return false }
+        guard agent.pid > 1, agent.pid != ProcessInfo.processInfo.processIdentifier else { return false }
         let targetPid = agent.pid
         if StructuredWorkerRegistry.shared.isStructuredWorker(pid: targetPid) {
             removeAgent(pid: targetPid)
@@ -230,10 +223,7 @@ public final class AgentMonitor: ObservableObject {
             }
             return true
         }
-        let terminatedManaged = ManagedPTYManager.shared.terminate(pid: targetPid, force: force)
-        if !terminatedManaged {
-            guard Darwin.kill(targetPid, force ? SIGKILL : SIGTERM) == 0 else { return false }
-        }
+        guard Darwin.kill(targetPid, force ? SIGKILL : SIGTERM) == 0 else { return false }
         removeAgent(pid: targetPid)
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -246,18 +236,14 @@ public final class AgentMonitor: ObservableObject {
 
     public func refreshDisplayList(now: Date = Date()) {
         hookOverrides.removeAll { $0.expiresAt <= now }
-        let baseList: [AgentInstance]
-        if demoModeEnabled {
-            baseList = Self.demoAgents(now: now)
-        } else {
-            let structured = StructuredWorkerRegistry.shared.activeAgentInstances()
-            let structuredPids = Set(structured.map(\.pid))
-            let combined = structured + liveAgents.filter { !structuredPids.contains($0.pid) }
-            baseList = combined.sorted { $0.providerId != $1.providerId ? $0.providerId < $1.providerId : $0.pid < $1.pid }
-        }
+        let structured = StructuredWorkerRegistry.shared.activeAgentInstances()
+        let structuredPids = Set(structured.map(\.pid))
+        let baseList = (structured + liveAgents.filter { !structuredPids.contains($0.pid) })
+            .sorted { $0.providerId != $1.providerId ? $0.providerId < $1.providerId : $0.pid < $1.pid }
+
         let activeIds = Set(baseList.map(\.id))
         avatarByAgentId = avatarByAgentId.filter { activeIds.contains($0.key) }
-        if !demoModeEnabled { unreadTracker.prune(keeping: activeIds) }
+        unreadTracker.prune(keeping: activeIds)
 
         agents = baseList.map { raw in
             var copy = raw
@@ -274,9 +260,11 @@ public final class AgentMonitor: ObservableObject {
                 copy.lastActivity = matched.receivedAt
             }
             copy.hasUnread = unreadTracker.evaluate(
-                agentId: copy.id, state: copy.state, lastActivity: copy.lastActivity,
-                isDemo: copy.isDemo, demoDefaultUnread: copy.hasUnread,
-                isCurrentlyViewing: activeViewingAgentId == copy.id, now: now
+                agentId: copy.id,
+                state: copy.state,
+                lastActivity: copy.lastActivity,
+                isCurrentlyViewing: activeViewingAgentId == copy.id,
+                now: now
             )
             return copy
         }
@@ -288,25 +276,5 @@ public final class AgentMonitor: ObservableObject {
         let picked = PetAvatar.random(mode: avatarStyleMode, avoiding: Set(avatarByAgentId.values))
         avatarByAgentId[id] = picked
         return picked
-    }
-
-    public static func demoAgents(now: Date = Date()) -> [AgentInstance] {
-        [
-            AgentInstance(pid: 10001, providerId: "claude", cliDisplayName: "Claude Code", theme: .claude,
-                          cwd: "/Users/demo/Workspace/AgentPet", projectLabel: "AgentPet",
-                          state: .working, statusDetail: "呼叫 Edit（1s 前）", statusSource: "demo", lastActivity: now, isDemo: true),
-            AgentInstance(pid: 10002, providerId: "agy", cliDisplayName: "Antigravity (agy)", theme: .agy,
-                          cwd: "/Users/demo/Workspace/api-server", projectLabel: "api-server",
-                          state: .waiting, statusDetail: "等待確認指令（14s 前）", statusSource: "demo",
-                          lastActivity: now.addingTimeInterval(-14), hasUnread: true, isDemo: true),
-            AgentInstance(pid: 10003, providerId: "codex", cliDisplayName: "Codex CLI", theme: .codex,
-                          cwd: "/Users/demo/Workspace/notify-server", projectLabel: "notify-server",
-                          state: .idle, statusDetail: "有未讀回覆（2m 前）", statusSource: "demo",
-                          lastActivity: now.addingTimeInterval(-120), hasUnread: true, isDemo: true),
-            AgentInstance(pid: 10004, providerId: "claude", cliDisplayName: "Claude Code", theme: .claude,
-                          cwd: "/Users/demo/Workspace/docs-site", projectLabel: "docs-site",
-                          state: .idle, statusDetail: "已閒置（6m 前）", statusSource: "demo",
-                          lastActivity: now.addingTimeInterval(-360), isDemo: true)
-        ]
     }
 }

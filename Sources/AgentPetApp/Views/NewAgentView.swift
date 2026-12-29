@@ -5,7 +5,6 @@ import AgentPetCore
 /// Result of a successful launch initiated from `NewAgentView`.
 enum NewAgentLaunchOutcome: Sendable {
     case structured(StructuredWorkerSnapshot)
-    case legacyPTY(pid: Int32?)
     case terminalWindow
 }
 
@@ -13,7 +12,6 @@ enum NewAgentLaunchOutcome: Sendable {
 struct NewAgentView: View {
     private enum LaunchTarget: Equatable {
         case structured
-        case managedPTY
         case terminalWindow
     }
 
@@ -468,7 +466,7 @@ struct NewAgentView: View {
                     .padding(.horizontal, 6.5).padding(.vertical, 2)
                     .glassPill(fill: Color(hex: 0x5CE1E6, opacity: 0.16), stroke: Color(hex: 0x5CE1E6, opacity: 0.48), lineWidth: 0.8)
             }
-            Text("\(info.summary)；首次 OAuth 登入或需使用 /login、/mcp、/resume 原生選單，請改用「終端模式 (PTY)」。")
+            Text("\(info.summary)；首次 OAuth 登入或需使用 /login、/mcp 原生選單，請改用「外部 Terminal.app」。")
                 .font(.system(size: 9.5))
                 .foregroundColor(.white.opacity(0.62))
                 .fixedSize(horizontal: false, vertical: true)
@@ -489,18 +487,18 @@ struct NewAgentView: View {
 
             Spacer(minLength: 4)
 
-            Button(action: { launchAgent(via: .managedPTY) }) {
+            Button(action: { launchAgent(via: .terminalWindow) }) {
                 HStack(spacing: 4) {
-                    if launchingTarget == .managedPTY {
+                    if launchingTarget == .terminalWindow {
                         ProgressView().controlSize(.mini).scaleEffect(0.7)
                     } else {
-                        Image(systemName: "terminal").font(.system(size: 9.5, weight: .semibold))
+                        Image(systemName: "macwindow").font(.system(size: 9.5, weight: .semibold))
                     }
-                    Text(launchingTarget == .managedPTY ? "啟動中..." : "終端模式 (PTY)")
+                    Text(launchingTarget == .terminalWindow ? "開啟中..." : "外部 Terminal.app")
                         .font(.system(size: 10.5, weight: .semibold))
                         .lineLimit(1)
                 }
-                .foregroundColor(disabled ? .white.opacity(0.4) : .white.opacity(0.9))
+                .foregroundColor(disabled ? .white.opacity(0.4) : .white.opacity(0.88))
                 .padding(.horizontal, 9.5).padding(.vertical, 6)
                 .glassBox(
                     radius: 8,
@@ -511,28 +509,7 @@ struct NewAgentView: View {
             }
             .buttonStyle(.plain)
             .disabled(disabled)
-            .help("以內建終端模式（PTY）啟動，保留 CLI 原生互動畫面，適合首次 OAuth 登入或 /login、/mcp、/resume 選單")
-
-            Button(action: { launchAgent(via: .terminalWindow) }) {
-                Group {
-                    if launchingTarget == .terminalWindow {
-                        ProgressView().controlSize(.mini).scaleEffect(0.7)
-                    } else {
-                        Image(systemName: "macwindow").font(.system(size: 10.5, weight: .semibold))
-                    }
-                }
-                .foregroundColor(disabled ? .white.opacity(0.35) : .white.opacity(0.78))
-                .frame(width: 28, height: 27)
-                .glassBox(
-                    radius: 8,
-                    fill: Color.white.opacity(disabled ? 0.04 : 0.09),
-                    stroke: Color.white.opacity(disabled ? 0.07 : 0.20),
-                    lineWidth: 0.8
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(disabled)
-            .help("另開外部 Terminal.app 視窗啟動")
+            .help("另開外部 Terminal.app 視窗啟動，適合首次 OAuth /login 或 /mcp 互動選單")
 
             Button(action: { launchAgent(via: .structured) }) {
                 HStack(spacing: 5) {
@@ -654,11 +631,11 @@ struct NewAgentView: View {
                 }
             }
 
-        case .managedPTY, .terminalWindow:
+        case .terminalWindow:
             let request = AgentLaunchRequest(
                 providerId: providerId,
                 directoryPath: folder,
-                mode: target == .managedPTY ? .backgroundBuiltIn : .terminalWindow,
+                mode: .terminalWindow,
                 model: model,
                 ownerPid: nil,
                 resumeSessionId: resumeSessionId,
@@ -670,7 +647,7 @@ struct NewAgentView: View {
                     launchingTarget = nil
                     if result.success {
                         RecentFoldersStore.record(request.directoryPath)
-                        onLaunched(target == .managedPTY ? .legacyPTY(pid: result.launchedPid) : .terminalWindow)
+                        onLaunched(.terminalWindow)
                     } else {
                         errorMessage = result.errorMessage ?? "啟動失敗"
                     }

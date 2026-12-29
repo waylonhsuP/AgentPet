@@ -7,7 +7,6 @@ public struct UnreadStateTracker: Sendable {
     private var previousStateById: [String: AgentState] = [:]
     private var lastReadActivityById: [String: Date] = [:]
     private var unreadIds: Set<String> = []
-    private var dismissedDemoUnreadIds: Set<String> = []
 
     public init() {}
 
@@ -16,22 +15,9 @@ public struct UnreadStateTracker: Sendable {
         agentId: String,
         state: AgentState,
         lastActivity: Date?,
-        isDemo: Bool,
-        demoDefaultUnread: Bool,
         isCurrentlyViewing: Bool,
         now: Date = Date()
     ) -> Bool {
-        if isDemo {
-            if isCurrentlyViewing {
-                dismissedDemoUnreadIds.insert(agentId)
-                return false
-            }
-            if demoDefaultUnread && !dismissedDemoUnreadIds.contains(agentId) {
-                return true
-            }
-            return false
-        }
-
         // First observation of a live process: record baseline without firing false unread alerts
         // for sessions that were already sitting idle before AgentPet launched.
         if !seenIds.contains(agentId) {
@@ -81,7 +67,6 @@ public struct UnreadStateTracker: Sendable {
     /// Marks a single agent as read up through its latest activity.
     public mutating func markAsRead(agentId: String, lastActivity: Date?, now: Date = Date()) {
         unreadIds.remove(agentId)
-        dismissedDemoUnreadIds.insert(agentId)
         let baseline = max(lastActivity ?? now, now)
         lastReadActivityById[agentId] = max(lastReadActivityById[agentId] ?? .distantPast, baseline)
     }
@@ -90,9 +75,6 @@ public struct UnreadStateTracker: Sendable {
     public mutating func markAllAsRead(agents: [AgentInstance], now: Date = Date()) {
         unreadIds.removeAll()
         for agent in agents {
-            if agent.isDemo {
-                dismissedDemoUnreadIds.insert(agent.id)
-            }
             let baseline = max(agent.lastActivity ?? now, now)
             lastReadActivityById[agent.id] = max(lastReadActivityById[agent.id] ?? .distantPast, baseline)
         }

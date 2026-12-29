@@ -1,145 +1,17 @@
 import Foundation
 import Darwin
 
-/// Manages the local bearer token file (`~/.config/agentpet/control.token`, chmod `0600`)
-/// used to authenticate control-plane requests to `LocalHookServer`.
-public enum ControlTokenStore {
-    public static var defaultTokenPath: String {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/agentpet/control.token")
-            .path
-    }
-
-    /// Generates a cryptographically strong random hex token (default: 32 bytes = 64 hex chars).
-    public static func generateToken(byteCount: Int = 32) -> String {
-        var rng = SystemRandomNumberGenerator()
-        let count = max(16, byteCount)
-        var hex = String()
-        hex.reserveCapacity(count * 2)
-        let alphabet: [Character] = Array("0123456789abcdef")
-        for _ in 0..<count {
-            let byte = UInt8.random(in: 0...255, using: &rng)
-            hex.append(alphabet[Int(byte >> 4)])
-            hex.append(alphabet[Int(byte & 0x0F)])
-        }
-        return hex
-    }
-
-    /// Atomically writes `token` to `path` with strict `0600` file permissions.
-    public static func writeToken(_ token: String, to path: String = defaultTokenPath) throws {
-        let targetURL = URL(fileURLWithPath: path)
-        let parentURL = targetURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: parentURL,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-
-        let tmpPath = parentURL
-            .appendingPathComponent(".control.token.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)")
-            .path
-        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
-        guard fd >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
-                NSLocalizedDescriptionKey: "Failed to create control token file at \(tmpPath)"
-            ])
-        }
-
-        var writeError: Int32 = 0
-        _ = Darwin.fchmod(fd, S_IRUSR | S_IWUSR)
-        let bytes = Array((token + "\n").utf8)
-        bytes.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            var written = 0
-            while written < buf.count {
-                let n = Darwin.write(fd, base.advanced(by: written), buf.count - written)
-                if n > 0 {
-                    written += n
-                } else if n < 0 {
-                    let err = errno
-                    if err == EINTR { continue }
-                    writeError = err
-                    break
-                } else {
-                    writeError = EIO
-                    break
-                }
-            }
-        }
-        Darwin.close(fd)
-
-        if writeError != 0 {
-            Darwin.unlink(tmpPath)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeError), userInfo: [
-                NSLocalizedDescriptionKey: "Failed to write control token file"
-            ])
-        }
-
-        if Darwin.rename(tmpPath, path) != 0 {
-            let err = errno
-            Darwin.unlink(tmpPath)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
-                NSLocalizedDescriptionKey: "Failed to install control token file at \(path)"
-            ])
-        }
-        _ = Darwin.chmod(path, S_IRUSR | S_IWUSR)
-    }
-
-    /// Reads and trims the bearer token from `path`, returning `nil` if absent or empty.
-    public static func readToken(from path: String = defaultTokenPath) -> String? {
-        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    /// Removes the token file at `path`. If `expectedToken` is provided, only deletes when contents still match.
-    public static func removeToken(at path: String = defaultTokenPath, matching expectedToken: String? = nil) {
-        if let expectedToken {
-            guard let current = readToken(from: path), current == expectedToken else { return }
-        }
-        _ = Darwin.unlink(path)
-    }
-}
-
-/// Lightweight snapshot of a live `ManagedPTYSession` for control-plane orchestration.
-public struct ManagedSessionSummary: Equatable, Sendable {
-    public let pid: Int32
-    public let sessionId: String
-    public let providerId: String
-    public let directoryPath: String
-    public let ownerPid: Int32?
-    public let cliSessionId: String?
-
-    public init(
-        pid: Int32,
-        sessionId: String,
-        providerId: String,
-        directoryPath: String,
-        ownerPid: Int32? = nil,
-        cliSessionId: String? = nil
-    ) {
-        self.pid = pid
-        self.sessionId = sessionId
-        self.providerId = providerId
-        self.directoryPath = directoryPath
-        self.ownerPid = ownerPid
-        self.cliSessionId = cliSessionId
-    }
-}
-
 /// Local multi-agent orchestration control plane mounted onto `LocalHookServer`.
-/// Enforces per-manager worker quotas, ownership boundaries, and Human-in-the-Loop approval safety.
+/// Manages structured workers via `StructuredWorkerRegistry` while enforcing per-manager
+/// worker quotas, ownership boundaries, and Human-in-the-Loop approval safety.
 public final class AgentControlService: @unchecked Sendable {
     public struct Configuration: Sendable {
         public var maxWorkersPerManager: Int
-        public var spawnReadyTimeoutSeconds: TimeInterval
-        public var spawnPollIntervalSeconds: TimeInterval
         public var waitPollIntervalSeconds: TimeInterval
         public var minWaitTimeoutSeconds: TimeInterval
         public var maxWaitTimeoutSeconds: TimeInterval
         public var defaultWaitTimeoutSeconds: TimeInterval
         public var allowedProviders: Set<String>
-        public var workerBackend: WorkerBackendMode
 
         public var maxManagedSessions: Int {
             get { maxWorkersPerManager }
@@ -148,24 +20,18 @@ public final class AgentControlService: @unchecked Sendable {
 
         public init(
             maxWorkersPerManager: Int = 6,
-            spawnReadyTimeoutSeconds: TimeInterval = 8.0,
-            spawnPollIntervalSeconds: TimeInterval = 0.2,
             waitPollIntervalSeconds: TimeInterval = 0.5,
             minWaitTimeoutSeconds: TimeInterval = 5.0,
             maxWaitTimeoutSeconds: TimeInterval = 300.0,
             defaultWaitTimeoutSeconds: TimeInterval = 120.0,
-            allowedProviders: Set<String> = ["claude", "codex", "agy"],
-            workerBackend: WorkerBackendMode = WorkerBackendMode.fromEnvironment()
+            allowedProviders: Set<String> = ["claude", "codex", "agy"]
         ) {
             self.maxWorkersPerManager = maxWorkersPerManager
-            self.spawnReadyTimeoutSeconds = spawnReadyTimeoutSeconds
-            self.spawnPollIntervalSeconds = spawnPollIntervalSeconds
             self.waitPollIntervalSeconds = waitPollIntervalSeconds
             self.minWaitTimeoutSeconds = minWaitTimeoutSeconds
             self.maxWaitTimeoutSeconds = maxWaitTimeoutSeconds
             self.defaultWaitTimeoutSeconds = defaultWaitTimeoutSeconds
             self.allowedProviders = allowedProviders
-            self.workerBackend = workerBackend
         }
     }
 
@@ -173,32 +39,16 @@ public final class AgentControlService: @unchecked Sendable {
         public var listMonitorAgents: @Sendable () -> [AgentInstance]
         public var triggerScan: @Sendable () -> Void
         public var onAgentTerminated: @Sendable (Int32) -> Void
-        public var activeManagedSessions: @Sendable () -> [ManagedSessionSummary]
-        public var isManagedPTY: @Sendable (Int32) -> Bool
-        public var captureVisibleScreen: @Sendable (Int32) -> String?
-        public var detectChannel: @Sendable (Int32) -> ChatDeliveryChannel
-        public var sendText: @Sendable (String, ChatDeliveryChannel) -> String?
-        public var launchAgent: @Sendable (AgentLaunchRequest) -> AgentLaunchResult
-        public var terminateManagedPTY: @Sendable (Int32, Bool) -> Bool
         public var loadHistory: @Sendable (AgentInstance, Int) -> ChatSessionHistory
         public var isProcessAlive: @Sendable (Int32) -> Bool
         public var resolveAncestors: @Sendable (Int32) -> [Int32]
         public var currentProcessPid: @Sendable () -> Int32
-        public var structuredRegistry: StructuredWorkerRegistry?
+        public var structuredRegistry: StructuredWorkerRegistry
 
         public init(
             listMonitorAgents: @escaping @Sendable () -> [AgentInstance],
             triggerScan: @escaping @Sendable () -> Void = {},
             onAgentTerminated: @escaping @Sendable (Int32) -> Void = { _ in },
-            activeManagedSessions: @escaping @Sendable () -> [ManagedSessionSummary] = { [] },
-            isManagedPTY: @escaping @Sendable (Int32) -> Bool = { _ in false },
-            captureVisibleScreen: @escaping @Sendable (Int32) -> String? = { _ in nil },
-            detectChannel: @escaping @Sendable (Int32) -> ChatDeliveryChannel = { _ in .resumeFallback },
-            sendText: @escaping @Sendable (String, ChatDeliveryChannel) -> String? = { _, _ in nil },
-            launchAgent: @escaping @Sendable (AgentLaunchRequest) -> AgentLaunchResult = { _ in
-                AgentLaunchResult(success: false, errorMessage: "Launcher unavailable")
-            },
-            terminateManagedPTY: @escaping @Sendable (Int32, Bool) -> Bool = { _, _ in false },
             loadHistory: @escaping @Sendable (AgentInstance, Int) -> ChatSessionHistory = { _, _ in
                 ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [])
             },
@@ -213,18 +63,11 @@ public final class AgentControlService: @unchecked Sendable {
             currentProcessPid: @escaping @Sendable () -> Int32 = {
                 ProcessInfo.processInfo.processIdentifier
             },
-            structuredRegistry: StructuredWorkerRegistry? = nil
+            structuredRegistry: StructuredWorkerRegistry = .shared
         ) {
             self.listMonitorAgents = listMonitorAgents
             self.triggerScan = triggerScan
             self.onAgentTerminated = onAgentTerminated
-            self.activeManagedSessions = activeManagedSessions
-            self.isManagedPTY = isManagedPTY
-            self.captureVisibleScreen = captureVisibleScreen
-            self.detectChannel = detectChannel
-            self.sendText = sendText
-            self.launchAgent = launchAgent
-            self.terminateManagedPTY = terminateManagedPTY
             self.loadHistory = loadHistory
             self.isProcessAlive = isProcessAlive
             self.resolveAncestors = resolveAncestors
@@ -247,40 +90,6 @@ public final class AgentControlService: @unchecked Sendable {
                         monitor?.removeAgent(pid: pid)
                         monitor?.scanOnce()
                     }
-                },
-                activeManagedSessions: {
-                    ManagedPTYManager.shared.activeSessions().map {
-                        ManagedSessionSummary(
-                            pid: $0.pid,
-                            sessionId: $0.sessionId,
-                            providerId: $0.providerId,
-                            directoryPath: $0.directoryPath,
-                            ownerPid: $0.ownerPid,
-                            cliSessionId: $0.cliSessionId
-                        )
-                    }
-                },
-                isManagedPTY: { pid in
-                    ManagedPTYManager.shared.isManaged(pid: pid)
-                },
-                captureVisibleScreen: { pid in
-                    ManagedPTYManager.shared.captureVisibleScreen(for: pid)
-                },
-                detectChannel: { pid in
-                    TerminalInputInjector.detectChannel(for: pid)
-                },
-                sendText: { text, channel in
-                    TerminalInputInjector.sendText(text, via: channel)
-                },
-                launchAgent: { request in
-                    AgentLauncher.launch(request)
-                },
-                terminateManagedPTY: { pid, force in
-                    ManagedPTYManager.shared.terminate(
-                        pid: pid,
-                        force: force,
-                        waitForExitTimeout: force ? 2.0 : 3.0
-                    )
                 },
                 loadHistory: { agent, limit in
                     ChatTranscriptReader.loadHistory(for: agent, maxMessages: limit)
@@ -321,7 +130,7 @@ public final class AgentControlService: @unchecked Sendable {
             return handleListAgents()
 
         case ("POST", 2) where segments[1] == "spawn":
-            return handleSpawnAgent(request: request, shouldCancel: shouldCancel)
+            return handleSpawnAgent(request: request)
 
         case ("POST", 2) where segments[1] == "wait":
             return handleWaitAgents(request: request, pathPid: nil, shouldCancel: shouldCancel)
@@ -358,17 +167,9 @@ public final class AgentControlService: @unchecked Sendable {
     // MARK: - GET /agents
 
     private func handleListAgents() -> LocalHTTPResponse {
-        let managedSessions = allManagedSessions()
-        var ownerByPid: [Int32: Int32] = [:]
-        for session in managedSessions {
-            if let owner = session.ownerPid {
-                ownerByPid[session.pid] = owner
-            }
-        }
-
         let agents = resolvedAgents()
         let items = agents.map { agent -> AgentDTO in
-            if let structured = deps.structuredRegistry?.snapshot(for: agent.pid) {
+            if let structured = deps.structuredRegistry.snapshot(for: agent.pid) {
                 let waiting = structured.isWaitingApproval
                 let effectiveState = waiting ? "waiting_approval" : structured.state.rawValue
                 let detail = structured.pendingApproval.map { "等待確認：\($0.title)" } ?? structured.statusDetail
@@ -388,45 +189,19 @@ public final class AgentControlService: @unchecked Sendable {
                 )
             }
 
-            let isManaged = deps.isManagedPTY(agent.pid)
-            let screen = isManaged ? deps.captureVisibleScreen(agent.pid) : nil
-            let liveActivity = screen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
-            let waitingApproval = isWaitingApproval(agent: agent, liveActivity: liveActivity)
-
-            var effectiveState = agent.state.rawValue
-            var effectiveDetail = agent.statusDetail
-            if waitingApproval {
-                effectiveState = "waiting_approval"
-                if let d = liveActivity?.detailText, !d.isEmpty {
-                    effectiveDetail = d
-                }
-            } else if let liveActivity {
-                switch liveActivity.kind {
-                case .working(let d):
-                    effectiveState = AgentState.working.rawValue
-                    if !d.isEmpty { effectiveDetail = d }
-                case .idlePrompt:
-                    effectiveState = AgentState.idle.rawValue
-                case .waitingApproval(let d):
-                    effectiveState = "waiting_approval"
-                    if !d.isEmpty { effectiveDetail = d }
-                case .unknown:
-                    break
-                }
-            }
-
+            let waitingApproval = (agent.state == .waiting && Self.isApprovalStatusDetail(agent.statusDetail))
             return AgentDTO(
                 pid: agent.pid,
                 providerId: agent.providerId,
                 cwd: agent.cwd,
                 projectLabel: agent.projectLabel,
-                state: effectiveState,
-                statusDetail: effectiveDetail,
-                isManagedPTY: isManaged,
+                state: waitingApproval ? "waiting_approval" : agent.state.rawValue,
+                statusDetail: agent.statusDetail,
+                isManagedPTY: false,
                 isWaitingApproval: waitingApproval,
-                ownerPid: ownerByPid[agent.pid],
+                ownerPid: nil,
                 lastActivity: agent.lastActivity.map(Self.formatISO8601),
-                transportMode: isManaged ? "pty" : "external",
+                transportMode: "external",
                 pendingApproval: nil
             )
         }
@@ -437,10 +212,7 @@ public final class AgentControlService: @unchecked Sendable {
 
     // MARK: - POST /agents/spawn
 
-    private func handleSpawnAgent(
-        request: LocalHookServer.ParsedHTTPRequest,
-        shouldCancel: @escaping @Sendable () -> Bool
-    ) -> LocalHTTPResponse {
+    private func handleSpawnAgent(request: LocalHookServer.ParsedHTTPRequest) -> LocalHTTPResponse {
         guard let body = try? JSONDecoder().decode(SpawnRequest.self, from: request.body) else {
             return .error(400, "Bad Request", code: "invalid_json", message: "Invalid spawn request JSON body")
         }
@@ -461,7 +233,9 @@ public final class AgentControlService: @unchecked Sendable {
 
         let managerPid = resolveManagerPid(from: request, bodyCallerPid: body.callerPid)
         if let managerPid {
-            let managerWorkerCount = allManagedSessions().filter { $0.ownerPid == managerPid }.count
+            let managerWorkerCount = deps.structuredRegistry.activeSessionSummaries()
+                .filter { $0.ownerPid == managerPid }
+                .count
             guard managerWorkerCount < configuration.maxWorkersPerManager else {
                 return .error(
                     429,
@@ -472,225 +246,43 @@ public final class AgentControlService: @unchecked Sendable {
             }
         }
 
-        let effectiveBackend: WorkerBackendMode
-        if let rawBackend = body.backend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           let parsed = WorkerBackendMode(rawValue: rawBackend) {
-            effectiveBackend = parsed
-        } else {
-            effectiveBackend = configuration.workerBackend
-        }
-
         let trimmedPrompt = body.initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        // Structured protocol backend (default in live mode when a StructuredWorkerRegistry is attached).
-        if effectiveBackend == .structured, let registry = deps.structuredRegistry {
-            let spawnRes = registry.spawnSync(
-                providerId: providerId,
-                directoryPath: expandedDir,
-                model: body.model,
-                initialPrompt: trimmedPrompt.isEmpty ? nil : trimmedPrompt,
-                ownerPid: managerPid,
-                resumeSessionId: body.resumeSessionId
-            )
-            switch spawnRes {
-            case .failure(let error):
-                return .error(
-                    500,
-                    "Internal Server Error",
-                    code: "spawn_failed",
-                    message: error.localizedDescription
-                )
-            case .success(let snapshot):
-                clearTerminated(pid: snapshot.pid)
-                deps.triggerScan()
-                let waiting = snapshot.isWaitingApproval
-                let stateStr = waiting ? "waiting_approval" : snapshot.state.rawValue
-                let response = SpawnResponse(
-                    ok: true,
-                    pid: snapshot.pid,
-                    sessionId: snapshot.sessionId,
-                    cliSessionId: snapshot.cliSessionId,
-                    ownerPid: managerPid,
-                    state: stateStr,
-                    promptSent: !trimmedPrompt.isEmpty,
-                    needsHumanApproval: waiting ? true : nil,
-                    interactivePrompt: nil,
-                    screenExcerpt: nil,
-                    transportMode: "structured",
-                    pendingApproval: snapshot.pendingApproval
-                )
-                return .encodable(200, "OK", response)
-            }
-        }
-
-        let launchRequest = AgentLaunchRequest(
+        let spawnRes = deps.structuredRegistry.spawnSync(
             providerId: providerId,
             directoryPath: expandedDir,
-            mode: .backgroundBuiltIn,
             model: body.model,
+            initialPrompt: trimmedPrompt.isEmpty ? nil : trimmedPrompt,
             ownerPid: managerPid,
             resumeSessionId: body.resumeSessionId
         )
-        let launchResult = deps.launchAgent(launchRequest)
-        guard launchResult.success, let pid = launchResult.launchedPid else {
+
+        switch spawnRes {
+        case .failure(let error):
             return .error(
                 500,
                 "Internal Server Error",
                 code: "spawn_failed",
-                message: launchResult.errorMessage ?? "Failed to launch worker agent"
+                message: error.localizedDescription
             )
-        }
-
-        let sessionId = launchResult.sessionName ?? "ap-pty-\(pid)"
-        let cliSessionId = launchResult.cliSessionId
-        clearTerminated(pid: pid)
-        deps.triggerScan()
-
-        if trimmedPrompt.isEmpty {
-            let initialScreen = deps.captureVisibleScreen(pid)
-            let initialActivity = initialScreen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
-            let initialState: String
-            let needsApproval: Bool
-            if let initialActivity, initialActivity.isWaitingApproval || initialActivity.needsLogin {
-                initialState = "waiting_approval"
-                needsApproval = true
-            } else if initialActivity?.kind == .idlePrompt {
-                initialState = "idle"
-                needsApproval = false
-            } else {
-                initialState = "starting"
-                needsApproval = false
-            }
-
+        case .success(let snapshot):
+            clearTerminated(pid: snapshot.pid)
+            deps.triggerScan()
+            let waiting = snapshot.isWaitingApproval
+            let stateStr = waiting ? "waiting_approval" : snapshot.state.rawValue
             let response = SpawnResponse(
                 ok: true,
-                pid: pid,
-                sessionId: sessionId,
-                cliSessionId: cliSessionId,
+                pid: snapshot.pid,
+                sessionId: snapshot.sessionId,
+                cliSessionId: snapshot.cliSessionId,
                 ownerPid: managerPid,
-                state: initialState,
-                promptSent: false,
-                needsHumanApproval: needsApproval ? true : nil,
-                interactivePrompt: initialActivity?.interactivePrompt.map(InteractivePromptDTO.init),
-                screenExcerpt: needsApproval ? (initialActivity?.rawPaneTail ?? initialScreen) : nil
+                state: stateStr,
+                promptSent: !trimmedPrompt.isEmpty,
+                needsHumanApproval: waiting ? true : nil,
+                transportMode: "structured",
+                pendingApproval: snapshot.pendingApproval
             )
             return .encodable(200, "OK", response)
         }
-
-        // Wait up to `spawnReadyTimeoutSeconds` (default 8s) for PTY to become input-ready,
-        // aborting immediately if a folderTrust / permission / login screen appears (Human-in-the-Loop).
-        let deadline = Date().addingTimeInterval(configuration.spawnReadyTimeoutSeconds)
-        let pollInterval = max(0.05, configuration.spawnPollIntervalSeconds)
-        var lastScreen = ""
-
-        while Date() < deadline && !shouldCancel() {
-            if !deps.isManagedPTY(pid) && !deps.isProcessAlive(pid) {
-                let response = SpawnResponse(
-                    ok: true,
-                    pid: pid,
-                    sessionId: sessionId,
-                    cliSessionId: cliSessionId,
-                    ownerPid: managerPid,
-                    state: "exited",
-                    promptSent: false,
-                    needsHumanApproval: nil,
-                    interactivePrompt: nil,
-                    screenExcerpt: lastScreen.isEmpty ? nil : lastScreen
-                )
-                return .encodable(200, "OK", response)
-            }
-
-            if let screen = deps.captureVisibleScreen(pid) {
-                lastScreen = screen
-                if !screen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let activity = TerminalInputInjector.parsePaneActivity(paneTail: screen)
-                    if activity.isWaitingApproval || activity.needsLogin {
-                        let response = SpawnResponse(
-                            ok: true,
-                            pid: pid,
-                            sessionId: sessionId,
-                            cliSessionId: cliSessionId,
-                            ownerPid: managerPid,
-                            state: "waiting_approval",
-                            promptSent: false,
-                            needsHumanApproval: true,
-                            interactivePrompt: activity.interactivePrompt.map(InteractivePromptDTO.init),
-                            screenExcerpt: activity.rawPaneTail ?? screen
-                        )
-                        return .encodable(200, "OK", response)
-                    }
-                    if activity.kind == .idlePrompt {
-                        break
-                    }
-                }
-            }
-
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0 { break }
-            Thread.sleep(forTimeInterval: min(pollInterval, remaining))
-        }
-
-        // Final safety check before sending `initialPrompt`.
-        if !deps.isManagedPTY(pid) && !deps.isProcessAlive(pid) {
-            let response = SpawnResponse(
-                ok: true,
-                pid: pid,
-                sessionId: sessionId,
-                cliSessionId: cliSessionId,
-                ownerPid: managerPid,
-                state: "exited",
-                promptSent: false,
-                needsHumanApproval: nil,
-                interactivePrompt: nil,
-                screenExcerpt: lastScreen.isEmpty ? nil : lastScreen
-            )
-            return .encodable(200, "OK", response)
-        }
-
-        if let finalScreen = deps.captureVisibleScreen(pid),
-           !finalScreen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let activity = TerminalInputInjector.parsePaneActivity(paneTail: finalScreen)
-            if activity.isWaitingApproval || activity.needsLogin {
-                let response = SpawnResponse(
-                    ok: true,
-                    pid: pid,
-                    sessionId: sessionId,
-                    cliSessionId: cliSessionId,
-                    ownerPid: managerPid,
-                    state: "waiting_approval",
-                    promptSent: false,
-                    needsHumanApproval: true,
-                    interactivePrompt: activity.interactivePrompt.map(InteractivePromptDTO.init),
-                    screenExcerpt: activity.rawPaneTail ?? finalScreen
-                )
-                return .encodable(200, "OK", response)
-            }
-        }
-
-        let channel = ChatDeliveryChannel.managedPTY(pid: pid, sessionId: sessionId)
-        if let sendError = deps.sendText(trimmedPrompt, channel) {
-            return .error(
-                500,
-                "Internal Server Error",
-                code: "initial_prompt_send_failed",
-                message: sendError
-            )
-        }
-
-        deps.triggerScan()
-        let response = SpawnResponse(
-            ok: true,
-            pid: pid,
-            sessionId: sessionId,
-            cliSessionId: cliSessionId,
-            ownerPid: managerPid,
-            state: "working",
-            promptSent: true,
-            needsHumanApproval: nil,
-            interactivePrompt: nil,
-            screenExcerpt: nil
-        )
-        return .encodable(200, "OK", response)
     }
 
     // MARK: - POST /agents/{pid}/send
@@ -717,7 +309,7 @@ public final class AgentControlService: @unchecked Sendable {
                 400,
                 "Bad Request",
                 code: "interactive_tui_command_blocked",
-                message: "Command '/resume' cannot be injected directly into a running worker PTY; use the AgentPet UI session picker or spawn a dedicated session instead."
+                message: "Command '/resume' cannot be injected directly into a running worker; use the AgentPet UI session picker or spawn with resumeSessionId instead."
             )
         case .allow, .routeToModelSwitch:
             break
@@ -733,8 +325,7 @@ public final class AgentControlService: @unchecked Sendable {
             }
         }
 
-        // Structured worker fast-path (in-memory transport, zero PTY scraping).
-        if let registry = deps.structuredRegistry, let snap = registry.snapshot(for: pid), !snap.exited {
+        if let snap = deps.structuredRegistry.snapshot(for: pid), !snap.exited {
             if snap.isWaitingApproval {
                 return .error(
                     409,
@@ -743,7 +334,7 @@ public final class AgentControlService: @unchecked Sendable {
                     message: "Target agent \(pid) is waiting for human approval. Please ask the user to confirm Allow/Deny in AgentPet's desktop UI."
                 )
             }
-            if let sendError = registry.sendSync(pid: pid, prompt: trimmed) {
+            if let sendError = deps.structuredRegistry.sendSync(pid: pid, prompt: trimmed) {
                 return .error(500, "Internal Server Error", code: "send_failed", message: sendError)
             }
             deps.triggerScan()
@@ -751,46 +342,16 @@ public final class AgentControlService: @unchecked Sendable {
             return .encodable(200, "OK", payload)
         }
 
-        let channel: ChatDeliveryChannel
-        if let managed = deps.activeManagedSessions().first(where: { $0.pid == pid }) {
-            channel = .managedPTY(pid: managed.pid, sessionId: managed.sessionId)
-        } else if deps.isManagedPTY(pid) {
-            channel = .managedPTY(pid: pid, sessionId: "ap-pty-\(pid)")
-        } else if resolvedAgents().contains(where: { $0.pid == pid }) {
-            let detected = deps.detectChannel(pid)
-            guard detected.isLiveOriginalProcess else {
-                return .error(
-                    409,
-                    "Conflict",
-                    code: "no_live_channel",
-                    message: "Target agent \(pid) does not have a live terminal channel (managedPTY / tmux / iTerm2 / Terminal)."
-                )
-            }
-            channel = detected
-        } else {
-            return .error(404, "Not Found", code: "agent_not_found", message: "No active agent found with PID \(pid)")
+        if resolvedAgents().contains(where: { $0.pid == pid }) {
+            return .error(
+                409,
+                "Conflict",
+                code: "no_live_channel",
+                message: "Target agent \(pid) is an external terminal session and cannot receive programmatic messages."
+            )
         }
 
-        // Enforce Human-in-the-Loop: refuse to send input while target is showing an approval/question prompt.
-        if let screen = deps.captureVisibleScreen(pid) {
-            let activity = TerminalInputInjector.parsePaneActivity(paneTail: screen)
-            if activity.isWaitingApproval || activity.needsLogin {
-                return .error(
-                    409,
-                    "Conflict",
-                    code: "waiting_approval",
-                    message: "Target agent \(pid) is waiting for human approval or login confirmation. Please ask the user to confirm in AgentPet's desktop UI."
-                )
-            }
-        }
-
-        if let sendError = deps.sendText(trimmed, channel) {
-            return .error(500, "Internal Server Error", code: "send_failed", message: sendError)
-        }
-
-        deps.triggerScan()
-        let payload = SendResponse(ok: true, pid: pid, channel: Self.channelName(channel))
-        return .encodable(200, "OK", payload)
+        return .error(404, "Not Found", code: "agent_not_found", message: "No active agent found with PID \(pid)")
     }
 
     // MARK: - GET /agents/{pid}/output
@@ -799,9 +360,7 @@ public final class AgentControlService: @unchecked Sendable {
         let rawLimit = request.queryItems["limit"].flatMap(Int.init) ?? 15
         let limit = min(max(rawLimit, 1), 200)
 
-        // Structured worker fast-path: serve directly from the worker's in-memory message cache
-        // (zero `.jsonl` guessing and zero cross-session bleed).
-        if let snap = deps.structuredRegistry?.snapshot(for: pid), !snap.exited {
+        if let snap = deps.structuredRegistry.snapshot(for: pid), !snap.exited {
             var allMessages = snap.messages
             let streaming = snap.streamingText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !streaming.isEmpty {
@@ -824,9 +383,6 @@ public final class AgentControlService: @unchecked Sendable {
                 sessionId: snap.cliSessionId ?? snap.sessionId,
                 currentModel: snap.model,
                 messages: dtoMessages,
-                screen: nil,
-                interactivePrompt: nil,
-                liveActivity: nil,
                 transportMode: "structured",
                 pendingApproval: snap.pendingApproval
             )
@@ -837,8 +393,6 @@ public final class AgentControlService: @unchecked Sendable {
             return .error(404, "Not Found", code: "agent_not_found", message: "No active agent found with PID \(pid)")
         }
 
-        let includeScreen = Self.parseBoolQuery(request.queryItems["includeScreen"], defaultValue: true)
-
         let history = deps.loadHistory(agent, limit)
         let messages = history.messages.suffix(limit).map { msg in
             TranscriptMessageDTO(
@@ -848,59 +402,16 @@ public final class AgentControlService: @unchecked Sendable {
                 timestamp: msg.timestamp.map(Self.formatISO8601)
             )
         }
-
-        let isManaged = deps.isManagedPTY(pid)
-        let liveScreen: String? = isManaged ? deps.captureVisibleScreen(pid) : nil
-        let liveActivity = liveScreen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
-        let waitingApproval = isWaitingApproval(agent: agent, liveActivity: liveActivity)
-
-        var effectiveState = agent.state.rawValue
-        if waitingApproval {
-            effectiveState = "waiting_approval"
-        } else if let liveActivity {
-            switch liveActivity.kind {
-            case .working:
-                effectiveState = AgentState.working.rawValue
-            case .idlePrompt:
-                effectiveState = AgentState.idle.rawValue
-            case .waitingApproval:
-                effectiveState = "waiting_approval"
-            case .unknown:
-                break
-            }
-        }
-
-        let returnedScreen: String? = includeScreen ? liveScreen : nil
-        let promptDTO: InteractivePromptDTO?
-        let liveActivityDTO: LiveActivityDTO?
-        if let returnedScreen, let activity = liveActivity {
-            promptDTO = (activity.interactivePrompt ?? TerminalInputInjector.parseInteractivePrompt(paneTail: returnedScreen))
-                .map(InteractivePromptDTO.init)
-            liveActivityDTO = LiveActivityDTO(
-                kind: Self.activityKindLabel(activity.kind),
-                detail: activity.detailText,
-                isBusy: activity.isBusy,
-                isWaitingApproval: activity.isWaitingApproval,
-                needsLogin: activity.needsLogin
-            )
-        } else {
-            promptDTO = nil
-            liveActivityDTO = nil
-        }
-
-        let managedSession = deps.activeManagedSessions().first(where: { $0.pid == pid })
+        let waitingApproval = (agent.state == .waiting && Self.isApprovalStatusDetail(agent.statusDetail))
         let response = AgentOutputResponse(
             ok: true,
             pid: agent.pid,
             providerId: agent.providerId,
-            state: effectiveState,
-            sessionId: history.sessionId ?? managedSession?.cliSessionId,
+            state: waitingApproval ? "waiting_approval" : agent.state.rawValue,
+            sessionId: history.sessionId,
             currentModel: history.currentModel,
             messages: messages,
-            screen: returnedScreen,
-            interactivePrompt: promptDTO,
-            liveActivity: liveActivityDTO,
-            transportMode: isManaged ? "pty" : "external",
+            transportMode: "external",
             pendingApproval: nil
         )
         return .encodable(200, "OK", response)
@@ -992,7 +503,6 @@ public final class AgentControlService: @unchecked Sendable {
                 statusDetail: eval.statusDetail,
                 isWaitingApproval: eval.isWaitingApproval,
                 lastAssistantMessage: lastAssistantSummary,
-                interactivePrompt: eval.interactivePrompt.map(InteractivePromptDTO.init),
                 pendingApproval: eval.pendingApproval
             )
         }
@@ -1010,10 +520,7 @@ public final class AgentControlService: @unchecked Sendable {
     // MARK: - DELETE /agents/{pid}
 
     private func handleDeleteAgent(pid: Int32, request: LocalHookServer.ParsedHTTPRequest) -> LocalHTTPResponse {
-        let isStructured = deps.structuredRegistry?.isStructuredWorker(pid: pid) == true
-        let isPTY = deps.isManagedPTY(pid)
-
-        guard isStructured || isPTY else {
+        guard deps.structuredRegistry.isStructuredWorker(pid: pid) else {
             return .error(
                 403,
                 "Forbidden",
@@ -1023,7 +530,7 @@ public final class AgentControlService: @unchecked Sendable {
         }
 
         if let managerPid = resolveManagerPid(from: request, bodyCallerPid: nil) {
-            let session = allManagedSessions().first(where: { $0.pid == pid })
+            let session = deps.structuredRegistry.activeSessionSummaries().first(where: { $0.pid == pid })
             guard let ownerPid = session?.ownerPid else {
                 return .error(
                     403,
@@ -1043,12 +550,7 @@ public final class AgentControlService: @unchecked Sendable {
         }
 
         let force = Self.parseBoolQuery(request.queryItems["force"], defaultValue: false)
-        let terminated: Bool
-        if isStructured, let registry = deps.structuredRegistry {
-            terminated = registry.stopSync(pid: pid, force: force)
-        } else {
-            terminated = deps.terminateManagedPTY(pid, force)
-        }
+        let terminated = deps.structuredRegistry.stopSync(pid: pid, force: force)
         if terminated {
             markTerminated(pid: pid)
             deps.onAgentTerminated(pid)
@@ -1060,15 +562,6 @@ public final class AgentControlService: @unchecked Sendable {
     }
 
     // MARK: - Internal Helpers
-
-    private func allManagedSessions() -> [ManagedSessionSummary] {
-        var combined: [ManagedSessionSummary] = deps.structuredRegistry?.activeSessionSummaries() ?? []
-        var seen = Set(combined.map(\.pid))
-        for session in deps.activeManagedSessions() where seen.insert(session.pid).inserted {
-            combined.append(session)
-        }
-        return combined
-    }
 
     private func markTerminated(pid: Int32, now: Date = Date()) {
         terminatedLock.lock()
@@ -1098,12 +591,11 @@ public final class AgentControlService: @unchecked Sendable {
         let statusDetail: String?
         let isWaitingApproval: Bool
         let isTerminal: Bool
-        let interactivePrompt: InteractivePromptSnapshot?
         let pendingApproval: ApprovalRequest?
     }
 
     private func evaluateWaitTarget(pid: Int32, agent: AgentInstance?) -> WaitEvaluation {
-        if let structured = deps.structuredRegistry?.snapshot(for: pid) {
+        if let structured = deps.structuredRegistry.snapshot(for: pid) {
             let syntheticAgent = agent ?? structured.toAgentInstance()
             if structured.exited {
                 return WaitEvaluation(
@@ -1114,7 +606,6 @@ public final class AgentControlService: @unchecked Sendable {
                     statusDetail: structured.statusDetail,
                     isWaitingApproval: false,
                     isTerminal: true,
-                    interactivePrompt: nil,
                     pendingApproval: nil
                 )
             }
@@ -1127,7 +618,6 @@ public final class AgentControlService: @unchecked Sendable {
                     statusDetail: structured.pendingApproval.map { "等待確認：\($0.title)" } ?? structured.statusDetail,
                     isWaitingApproval: true,
                     isTerminal: true,
-                    interactivePrompt: nil,
                     pendingApproval: structured.pendingApproval
                 )
             }
@@ -1140,7 +630,6 @@ public final class AgentControlService: @unchecked Sendable {
                     statusDetail: structured.statusDetail,
                     isWaitingApproval: false,
                     isTerminal: true,
-                    interactivePrompt: nil,
                     pendingApproval: nil
                 )
             }
@@ -1152,13 +641,11 @@ public final class AgentControlService: @unchecked Sendable {
                 statusDetail: structured.statusDetail,
                 isWaitingApproval: false,
                 isTerminal: false,
-                interactivePrompt: nil,
                 pendingApproval: nil
             )
         }
 
-        let isManaged = deps.isManagedPTY(pid)
-        if agent == nil && !isManaged && !deps.isProcessAlive(pid) {
+        if agent == nil && !deps.isProcessAlive(pid) {
             return WaitEvaluation(
                 pid: pid,
                 agent: nil,
@@ -1167,31 +654,25 @@ public final class AgentControlService: @unchecked Sendable {
                 statusDetail: "進程已結束",
                 isWaitingApproval: false,
                 isTerminal: true,
-                interactivePrompt: nil,
                 pendingApproval: nil
             )
         }
 
-        let screen = isManaged ? deps.captureVisibleScreen(pid) : nil
-        let liveActivity = screen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
-        let waitingApproval = isWaitingApproval(agent: agent, liveActivity: liveActivity)
-
+        let waitingApproval = (agent?.state == .waiting && Self.isApprovalStatusDetail(agent?.statusDetail ?? ""))
         if waitingApproval {
-            let detail = liveActivity?.detailText ?? agent?.statusDetail ?? "等待使用者確認"
             return WaitEvaluation(
                 pid: pid,
                 agent: agent,
                 state: "waiting_approval",
                 reason: "waiting_approval",
-                statusDetail: detail,
+                statusDetail: agent?.statusDetail ?? "等待使用者確認",
                 isWaitingApproval: true,
                 isTerminal: true,
-                interactivePrompt: liveActivity?.interactivePrompt,
                 pendingApproval: nil
             )
         }
 
-        if agent?.state == .idle || (liveActivity?.kind == .idlePrompt && agent?.state != .working) {
+        if agent?.state == .idle {
             return WaitEvaluation(
                 pid: pid,
                 agent: agent,
@@ -1200,131 +681,35 @@ public final class AgentControlService: @unchecked Sendable {
                 statusDetail: agent?.statusDetail ?? "回合完成",
                 isWaitingApproval: false,
                 isTerminal: true,
-                interactivePrompt: nil,
                 pendingApproval: nil
             )
         }
 
-        let stateStr = agent?.state.rawValue ?? (liveActivity?.isBusy == true ? AgentState.working.rawValue : "working")
-        let detail = liveActivity?.detailText ?? agent?.statusDetail
         return WaitEvaluation(
             pid: pid,
             agent: agent,
-            state: stateStr,
+            state: agent?.state.rawValue ?? "working",
             reason: "in_progress",
-            statusDetail: detail,
+            statusDetail: agent?.statusDetail,
             isWaitingApproval: false,
             isTerminal: false,
-            interactivePrompt: nil,
             pendingApproval: nil
         )
     }
 
     private func resolvedAgents() -> [AgentInstance] {
         let terminatedPids = activeTerminatedPids()
-        let structuredSnapshots = (deps.structuredRegistry?.activeSnapshots() ?? [])
+        let structuredSnapshots = deps.structuredRegistry.activeSnapshots()
             .filter { !terminatedPids.contains($0.pid) }
         var list: [AgentInstance] = structuredSnapshots.map { $0.toAgentInstance() }
         var seenPids = Set(list.map(\.pid))
 
-        let managedSessions = deps.activeManagedSessions().filter { !terminatedPids.contains($0.pid) }
-        let managedByPid = Dictionary(uniqueKeysWithValues: managedSessions.map { ($0.pid, $0) })
-
         for agent in deps.listMonitorAgents() where !terminatedPids.contains(agent.pid) && !seenPids.contains(agent.pid) {
             seenPids.insert(agent.pid)
-            if let session = managedByPid[agent.pid],
-               let cliSid = session.cliSessionId,
-               !cliSid.isEmpty,
-               agent.providerId.lowercased() == "claude",
-               ClaudeAgentProvider.explicitSessionId(args: agent.launchArgs) == nil {
-                let enrichedArgs = agent.launchArgs.isEmpty
-                    ? "--session-id \(cliSid)"
-                    : "\(agent.launchArgs) --session-id \(cliSid)"
-                list.append(AgentInstance(
-                    pid: agent.pid,
-                    providerId: agent.providerId,
-                    cliDisplayName: agent.cliDisplayName,
-                    theme: agent.theme,
-                    avatar: agent.avatar,
-                    cwd: agent.cwd,
-                    projectLabel: agent.projectLabel,
-                    state: agent.state,
-                    statusDetail: agent.statusDetail,
-                    statusSource: agent.statusSource,
-                    lastActivity: agent.lastActivity,
-                    startedAt: agent.startedAt,
-                    launchArgs: enrichedArgs,
-                    hasUnread: agent.hasUnread,
-                    isDemo: agent.isDemo
-                ))
-            } else {
-                list.append(agent)
-            }
-        }
-
-        for session in managedSessions where !seenPids.contains(session.pid) {
-            seenPids.insert(session.pid)
-            let screen = deps.captureVisibleScreen(session.pid)
-            let activity = screen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
-            let state: AgentState
-            let detail: String
-            if let activity {
-                if activity.isWaitingApproval || activity.needsLogin {
-                    state = .waiting
-                    detail = activity.detailText ?? "等待使用者確認"
-                } else if activity.isBusy {
-                    state = .working
-                    detail = activity.detailText ?? "運作中"
-                } else if activity.kind == .idlePrompt {
-                    state = .idle
-                    detail = "待命，可接收指令"
-                } else {
-                    state = .working
-                    detail = "啟動中"
-                }
-            } else {
-                state = .working
-                detail = "啟動中"
-            }
-
-            let syntheticArgs: String
-            if session.providerId.lowercased() == "claude", let cliSid = session.cliSessionId, !cliSid.isEmpty {
-                syntheticArgs = "claude --session-id \(cliSid)"
-            } else {
-                syntheticArgs = ""
-            }
-
-            list.append(
-                AgentInstance(
-                    pid: session.pid,
-                    providerId: session.providerId,
-                    cliDisplayName: Self.displayName(for: session.providerId),
-                    theme: Self.theme(for: session.providerId),
-                    cwd: session.directoryPath,
-                    projectLabel: CwdResolver.projectLabel(for: session.directoryPath, fallbackPid: session.pid),
-                    state: state,
-                    statusDetail: detail,
-                    statusSource: "managed-pty",
-                    lastActivity: Date(),
-                    launchArgs: syntheticArgs
-                )
-            )
+            list.append(agent)
         }
 
         return list.sorted { $0.providerId != $1.providerId ? $0.providerId < $1.providerId : $0.pid < $1.pid }
-    }
-
-    private func isWaitingApproval(agent: AgentInstance?, liveActivity: LivePaneActivity?) -> Bool {
-        if let liveActivity {
-            if liveActivity.isWaitingApproval || liveActivity.needsLogin {
-                return true
-            }
-            if liveActivity.kind == .idlePrompt || liveActivity.isBusy {
-                return false
-            }
-        }
-        guard let agent, agent.state == .waiting else { return false }
-        return Self.isApprovalStatusDetail(agent.statusDetail)
     }
 
     public static func isApprovalStatusDetail(_ detail: String) -> Bool {
@@ -1337,7 +722,7 @@ public final class AgentControlService: @unchecked Sendable {
     }
 
     private func lastAssistantExcerpt(for agent: AgentInstance, maxLength: Int = 2000) -> String? {
-        if let snap = deps.structuredRegistry?.snapshot(for: agent.pid) {
+        if let snap = deps.structuredRegistry.snapshot(for: agent.pid) {
             let candidate = snap.messages.last(where: { $0.role == .assistant })?.text
                 ?? (snap.streamingText.isEmpty ? nil : snap.streamingText)
             guard let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
@@ -1363,11 +748,11 @@ public final class AgentControlService: @unchecked Sendable {
     }
 
     /// Resolves the owning manager agent PID from an MCP subprocess `callerPid`.
-    /// Walks `resolveAncestors(callerPid)` upward to find the first matching live agent in
-    /// `resolvedAgents()` or `allManagedSessions()`, falling back to `callerPid` itself.
+    /// Walks `resolveAncestors(callerPid)` upward to find the first matching live agent,
+    /// falling back to `callerPid` itself.
     public func resolveManagerPid(for callerPid: Int32) -> Int32 {
         var knownAgentPids = Set(resolvedAgents().map(\.pid))
-        for session in allManagedSessions() {
+        for session in deps.structuredRegistry.activeSessionSummaries() {
             knownAgentPids.insert(session.pid)
         }
         for ancestorPid in deps.resolveAncestors(callerPid) {
@@ -1405,233 +790,5 @@ public final class AgentControlService: @unchecked Sendable {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter.string(from: date)
-    }
-
-    private static func displayName(for providerId: String) -> String {
-        switch providerId.lowercased() {
-        case "claude": return "Claude Code"
-        case "codex": return "Codex CLI"
-        case "agy": return "Antigravity (agy)"
-        default: return providerId
-        }
-    }
-
-    private static func theme(for providerId: String) -> AgentTheme {
-        switch providerId.lowercased() {
-        case "claude": return .claude
-        case "codex": return .codex
-        case "agy": return .agy
-        default: return .generic
-        }
-    }
-
-    private static func channelName(_ channel: ChatDeliveryChannel) -> String {
-        switch channel {
-        case .managedPTY: return "managedPTY"
-        case .tmux: return "tmux"
-        case .iTerm2: return "iTerm2"
-        case .appleTerminal: return "appleTerminal"
-        case .resumeFallback: return "resumeFallback"
-        }
-    }
-
-    private static func activityKindLabel(_ kind: LivePaneActivity.Kind) -> String {
-        switch kind {
-        case .unknown: return "unknown"
-        case .working: return "working"
-        case .waitingApproval: return "waiting_approval"
-        case .idlePrompt: return "idle_prompt"
-        }
-    }
-
-    // MARK: - Wire DTOs
-
-    private struct SpawnRequest: Decodable {
-        let providerId: String
-        let directoryPath: String
-        let model: String?
-        let initialPrompt: String?
-        let callerPid: Int32?
-        let backend: String?
-        let resumeSessionId: String?
-    }
-
-    private struct SendRequest: Decodable {
-        let text: String
-        let callerPid: Int32?
-    }
-
-    private struct WaitRequest: Decodable {
-        let pids: [Int32]?
-        let timeoutSeconds: Double?
-        let mode: String?
-    }
-
-    private struct ListAgentsResponse: Encodable {
-        let ok: Bool
-        let count: Int
-        let agents: [AgentDTO]
-    }
-
-    private struct AgentDTO: Encodable {
-        let pid: Int32
-        let providerId: String
-        let cwd: String?
-        let projectLabel: String
-        let state: String
-        let statusDetail: String
-        let isManagedPTY: Bool
-        let isWaitingApproval: Bool
-        let ownerPid: Int32?
-        let lastActivity: String?
-        let transportMode: String?
-        let pendingApproval: ApprovalRequest?
-    }
-
-    private struct SpawnResponse: Encodable {
-        let ok: Bool
-        let pid: Int32
-        let sessionId: String
-        let cliSessionId: String?
-        let ownerPid: Int32?
-        let state: String
-        let promptSent: Bool
-        let needsHumanApproval: Bool?
-        let interactivePrompt: InteractivePromptDTO?
-        let screenExcerpt: String?
-        let transportMode: String?
-        let pendingApproval: ApprovalRequest?
-
-        init(
-            ok: Bool,
-            pid: Int32,
-            sessionId: String,
-            cliSessionId: String?,
-            ownerPid: Int32?,
-            state: String,
-            promptSent: Bool,
-            needsHumanApproval: Bool?,
-            interactivePrompt: InteractivePromptDTO?,
-            screenExcerpt: String?,
-            transportMode: String? = "pty",
-            pendingApproval: ApprovalRequest? = nil
-        ) {
-            self.ok = ok
-            self.pid = pid
-            self.sessionId = sessionId
-            self.cliSessionId = cliSessionId
-            self.ownerPid = ownerPid
-            self.state = state
-            self.promptSent = promptSent
-            self.needsHumanApproval = needsHumanApproval
-            self.interactivePrompt = interactivePrompt
-            self.screenExcerpt = screenExcerpt
-            self.transportMode = transportMode
-            self.pendingApproval = pendingApproval
-        }
-    }
-
-    private struct SendResponse: Encodable {
-        let ok: Bool
-        let pid: Int32
-        let channel: String
-    }
-
-    private struct TranscriptMessageDTO: Encodable {
-        let role: String
-        let text: String
-        let toolName: String?
-        let timestamp: String?
-    }
-
-    private struct InteractivePromptOptionDTO: Encodable {
-        let id: Int
-        let number: Int?
-        let label: String
-        let description: String?
-        let isSelected: Bool
-        let isChecked: Bool?
-        let isFreeText: Bool
-
-        init(_ option: InteractivePromptOption) {
-            self.id = option.id
-            self.number = option.number
-            self.label = option.label
-            self.description = option.description
-            self.isSelected = option.isSelected
-            self.isChecked = option.isChecked
-            self.isFreeText = option.isFreeText
-        }
-    }
-
-    private struct InteractivePromptDTO: Encodable {
-        let kind: String
-        let header: String?
-        let question: String
-        let options: [InteractivePromptOptionDTO]
-        let isMultiSelect: Bool
-        let footerHint: String?
-        let summaryDetail: String
-        let rawExcerpt: String
-
-        init(_ snapshot: InteractivePromptSnapshot) {
-            self.kind = snapshot.kind.rawValue
-            self.header = snapshot.header
-            self.question = snapshot.question
-            self.options = snapshot.options.map(InteractivePromptOptionDTO.init)
-            self.isMultiSelect = snapshot.isMultiSelect
-            self.footerHint = snapshot.footerHint
-            self.summaryDetail = snapshot.summaryDetail
-            self.rawExcerpt = snapshot.rawExcerpt
-        }
-    }
-
-    private struct LiveActivityDTO: Encodable {
-        let kind: String
-        let detail: String?
-        let isBusy: Bool
-        let isWaitingApproval: Bool
-        let needsLogin: Bool
-    }
-
-    private struct AgentOutputResponse: Encodable {
-        let ok: Bool
-        let pid: Int32
-        let providerId: String
-        let state: String
-        let sessionId: String?
-        let currentModel: String?
-        let messages: [TranscriptMessageDTO]
-        let screen: String?
-        let interactivePrompt: InteractivePromptDTO?
-        let liveActivity: LiveActivityDTO?
-        let transportMode: String?
-        let pendingApproval: ApprovalRequest?
-    }
-
-    private struct WaitTargetResultDTO: Encodable {
-        let pid: Int32
-        let providerId: String?
-        let state: String
-        let reason: String
-        let statusDetail: String?
-        let isWaitingApproval: Bool
-        let lastAssistantMessage: String?
-        let interactivePrompt: InteractivePromptDTO?
-        let pendingApproval: ApprovalRequest?
-    }
-
-    private struct WaitResponse: Encodable {
-        let ok: Bool
-        let mode: String
-        let timedOut: Bool
-        let elapsedSeconds: Double
-        let results: [WaitTargetResultDTO]
-    }
-
-    private struct DeleteAgentResponse: Encodable {
-        let ok: Bool
-        let pid: Int32
-        let terminated: Bool
     }
 }
