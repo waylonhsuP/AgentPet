@@ -77,15 +77,19 @@ pub fn get_model_presets(provider_id: String) -> Vec<AgentModelOption> {
 }
 
 #[tauri::command]
-pub fn get_provider_availability() -> HashMap<String, bool> {
-    let mut map = HashMap::new();
-    for provider in ["claude", "codex", "agy"] {
-        map.insert(
-            provider.to_string(),
-            AgentLauncher::is_command_available(provider),
-        );
-    }
-    map
+pub async fn get_provider_availability() -> HashMap<String, bool> {
+    tokio::task::spawn_blocking(|| {
+        let mut map = HashMap::new();
+        for provider in ["claude", "codex", "agy"] {
+            map.insert(
+                provider.to_string(),
+                AgentLauncher::is_command_available(provider),
+            );
+        }
+        map
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -419,12 +423,12 @@ pub fn open_project_in_ide(cwd: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn open_chat_window(app: AppHandle, pid: i32) -> Result<(), String> {
+pub async fn open_chat_window(app: AppHandle, pid: i32) -> Result<(), String> {
     open_or_focus_chat_window(&app, pid)
 }
 
 #[tauri::command]
-pub fn open_new_agent_window(app: AppHandle) -> Result<(), String> {
+pub async fn open_new_agent_window(app: AppHandle) -> Result<(), String> {
     open_or_focus_new_agent_window(&app)
 }
 
