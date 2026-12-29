@@ -2666,4 +2666,418 @@ final class AgentPetCoreTests: XCTestCase {
         let exactAgyLog = agyProvider.locateLatestTranscript(for: cwd, launchArgs: "agy --resume \(agyConvId)")
         XCTAssertEqual(exactAgyLog?.standardizedFileURL, agyTranscriptURL.standardizedFileURL)
     }
+
+    func testHookSessionRegistryAtomicClaudeAndAgyTracking() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("agentpet-hooks-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let cwd = "/Users/demo/Workspace/AgentPet"
+        let claudeProjects = tempRoot.appendingPathComponent("claude-projects", isDirectory: true)
+        let projectDir = claudeProjects.appendingPathComponent(ClaudeAgentProvider.encodeProjectPath(cwd), isDirectory: true)
+        try fm.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+        let sessionA = "aaaa1111-1111-4111-8111-111111111111"
+        let sessionB = "bbbb2222-2222-4222-8222-222222222222"
+        let logA = projectDir.appendingPathComponent("\(sessionA).jsonl")
+        let logB = projectDir.appendingPathComponent("\(sessionB).jsonl")
+        try (#"{"type":"user","message":{"role":"user","content":"session A"}}"# + "\n").write(to: logA, atomically: true, encoding: .utf8)
+        try (#"{"type":"user","message":{"role":"user","content":"session B"}}"# + "\n").write(to: logB, atomically: true, encoding: .utf8)
+        // Make logA newer on disk so heuristic mtime scanning would pick logA unless hook overrides it.
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-5)], ofItemAtPath: logA.path)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-300)], ofItemAtPath: logB.path)
+
+        let registry = HookSessionRegistry()
+        let startPayload = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": sessionA,
+            "transcript_path": logA.path,
+            "cwd": cwd,
+            "pid": 44101
+        ] as [String: Any])
+        let r1 = registry.ingestClaudeHook(data: startPayload)
+        XCTAssertEqual(r1.binding?.sessionId, sessionA)
+        XCTAssertEqual(r1.event?.state, .idle)
+
+        // Simulating a real `/resume` completion via SessionStart(source: "resume") atomically updates binding to logB.
+        let resumePayload = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "SessionStart",
+            "source": "resume",
+            "session_id": sessionB,
+            "transcript_path": logB.path,
+            "cwd": cwd,
+            "pid": 44101
+        ] as [String: Any])
+        let r2 = registry.ingestClaudeHook(data: resumePayload)
+        XCTAssertEqual(r2.binding?.sessionId, sessionB)
+        XCTAssertEqual(r2.binding?.source, "resume")
+
+        let provider = ClaudeAgentProvider(projectsRootURL: claudeProjects, hookRegistry: registry)
+        let resolved = provider.locateLatestProjectLog(for: cwd, launchArgs: "claude", pid: 44101)
+        XCTAssertEqual(resolved?.standardizedFileURL, logB.standardizedFileURL)
+
+        // Permission notification maps to waiting state.
+        let notifPayload = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt",
+            "message": "Claude needs permission to run Bash",
+            "session_id": sessionB,
+            "cwd": cwd,
+            "pid": 44101
+        ] as [String: Any])
+        let r3 = registry.ingestClaudeHook(data: notifPayload)
+        XCTAssertEqual(r3.event?.state, .waiting)
+
+        // SessionEnd clears the active binding.
+        let endPayload = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "SessionEnd",
+            "session_id": sessionB,
+            "cwd": cwd,
+            "pid": 44101
+        ] as [String: Any])
+        let r4 = registry.ingestClaudeHook(data: endPayload)
+        XCTAssertNil(r4.binding)
+        XCTAssertNil(registry.resolveBinding(providerId: "claude", pid: 44101, cwd: cwd))
+
+        // Verify Agy hook ingestion as well.
+        let agyLog = tempRoot.appendingPathComponent("agy-transcript.jsonl")
+        try (#"{"role":"user","content":"hello"}"# + "\n").write(to: agyLog, atomically: true, encoding: .utf8)
+        let agyPayload = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "BeforeTool",
+            "conversation_id": "agy-conv-1",
+            "transcript_path": agyLog.path,
+            "cwd": cwd,
+            "tool_name": "run_command",
+            "pid": 44202
+        ] as [String: Any])
+        let agyRes = registry.ingestAgyHook(data: agyPayload)
+        XCTAssertEqual(agyRes.binding?.sessionId, "agy-conv-1")
+        XCTAssertEqual(agyRes.event?.state, .working)
+        XCTAssertEqual(
+            registry.resolveTranscriptURL(providerId: "agy", pid: 44202)?.standardizedFileURL,
+            agyLog.standardizedFileURL
+        )
+    }
+
+    func testStructuredTransportParsersAndSubcommandExclusions() throws {
+        // 1. Claude stream-json NDJSON parsing (fault-tolerant on unknown events).
+        let initParsed = ClaudeStreamJSONTransport.parseNDJSONLine(
+            #"{"type":"system","subtype":"init","session_id":"sid-claude-1","transcript_path":"/tmp/s1.jsonl"}"#
+        )
+        XCTAssertEqual(initParsed.events, [.sessionReady(sessionId: "sid-claude-1", transcriptPath: "/tmp/s1.jsonl")])
+
+        let deltaParsed = ClaudeStreamJSONTransport.parseNDJSONLine(
+            #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}"#
+        )
+        XCTAssertEqual(deltaParsed.events, [.assistantDelta("Hello ")])
+
+        let toolParsed = ClaudeStreamJSONTransport.parseNDJSONLine(
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"swift test"}},{"type":"text","text":"Running tests"}]}}"#
+        )
+        XCTAssertEqual(toolParsed.events, [
+            .toolActivity(name: "Bash", summary: "Bash: swift test"),
+            .assistantMessage("Running tests")
+        ])
+
+        let controlParsed = ClaudeStreamJSONTransport.parseNDJSONLine(
+            #"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf build"}}}"#
+        )
+        XCTAssertEqual(controlParsed.events.count, 2)
+        if case .approvalRequired(let req) = controlParsed.events[1] {
+            XCTAssertEqual(req.id, "req-1")
+            XCTAssertEqual(req.toolName, "Bash")
+            XCTAssertTrue(req.detail.contains("rm -rf build"))
+        } else {
+            XCTFail("Expected approvalRequired event")
+        }
+
+        let unknownParsed = ClaudeStreamJSONTransport.parseNDJSONLine(#"{"type":"future_event_v9","foo":"bar"}"#)
+        XCTAssertTrue(unknownParsed.events.isEmpty)
+
+        // 2. Codex App Server notification & approval parsers.
+        let codexDelta = CodexAppServerTransport.parseNotification(method: "item/agentMessage/delta", params: ["delta": "Hi"])
+        XCTAssertEqual(codexDelta, [.assistantDelta("Hi")])
+        let codexDone = CodexAppServerTransport.parseNotification(method: "turn/completed", params: ["result": "All done"])
+        XCTAssertEqual(codexDone, [.turnCompleted(result: "All done"), .stateChanged(.idle)])
+        let codexApproval = CodexAppServerTransport.parseApprovalRequest(
+            rpcId: JSONValueBox(99),
+            method: "item/commandExecution/requestApproval",
+            params: ["itemId": "cmd-99", "command": "git status"]
+        )
+        XCTAssertEqual(codexApproval.id, "cmd-99")
+        XCTAssertEqual(codexApproval.detail, "git status")
+
+        // 3. Agy ACP notification & permission parsers.
+        let acpDelta = AgyACPTransport.parseSessionUpdate([
+            "update": ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "ACP OK"] as [String: Any]] as [String: Any]
+        ])
+        XCTAssertEqual(acpDelta, [.assistantDelta("ACP OK")])
+        let acpPerm = AgyACPTransport.parsePermissionRequest(params: [
+            "toolCall": ["toolCallId": "tc-1", "title": "Execute Shell", "kind": "execute", "rawInput": ["command": "ls -la"] as [String: Any]] as [String: Any],
+            "options": [
+                ["optionId": "opt-allow", "kind": "allow_once", "name": "Allow once"] as [String: Any],
+                ["optionId": "opt-deny", "kind": "reject_once", "name": "Reject once"] as [String: Any]
+            ]
+        ])
+        XCTAssertEqual(acpPerm.request.id, "tc-1")
+        XCTAssertEqual(acpPerm.allowOptionId, "opt-allow")
+        XCTAssertEqual(acpPerm.rejectOptionId, "opt-deny")
+
+        // 4. External process matchers exclude structured transport subprocesses (`codex app-server`, `agy acp`).
+        let codexProvider = CodexAgentProvider()
+        XCTAssertFalse(codexProvider.matches(process: ProcessEntry(pid: 500, comm: "codex", args: "codex app-server")))
+        XCTAssertTrue(codexProvider.matches(process: ProcessEntry(pid: 501, comm: "codex", args: "codex")))
+        let agyProvider = AgyAgentProvider()
+        XCTAssertFalse(agyProvider.matches(process: ProcessEntry(pid: 502, comm: "agy", args: "agy acp")))
+        XCTAssertTrue(agyProvider.matches(process: ProcessEntry(pid: 503, comm: "agy", args: "agy")))
+    }
+
+    func testClaudeStreamJSONControlPlaneEndToEndWithMockSubprocess() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-mock-claude-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let mockScriptURL = tempDir.appendingPathComponent("mock-claude.sh")
+        let mockScript = """
+        #!/bin/sh
+        printf '{"type":"system","subtype":"init","session_id":"mock-claude-sid-001"}\\n'
+        while IFS= read -r line; do
+          case "$line" in
+            *'"type":"user"'*)
+              printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Working... "}}}\\n'
+              printf '{"type":"control_request","request_id":"perm-42","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo hi"}}}\\n'
+              ;;
+            *'"type":"control_response"'*)
+              printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"echo hi"}},{"type":"text","text":"APPROVED-AND-DONE"}]}}\\n'
+              printf '{"type":"result","subtype":"success","result":"APPROVED-AND-DONE","session_id":"mock-claude-sid-001"}\\n'
+              ;;
+          esac
+        done
+        """
+        try mockScript.write(to: mockScriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockScriptURL.path)
+
+        let registry = StructuredWorkerRegistry { _, _ in
+            ClaudeStreamJSONTransport(executableURL: mockScriptURL)
+        }
+        let control = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [] },
+                structuredRegistry: registry
+            ),
+            configuration: .init(
+                waitPollIntervalSeconds: 0.05,
+                minWaitTimeoutSeconds: 0.5,
+                workerBackend: .structured
+            )
+        )
+
+        let managerPid: Int32 = 90001
+        let spawnRes = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/spawn",
+                headers: ["x-agentpet-caller-pid": "\(managerPid)"],
+                body: try JSONSerialization.data(withJSONObject: [
+                    "providerId": "claude",
+                    "directoryPath": tempDir.path,
+                    "initialPrompt": "Run echo hi"
+                ] as [String: Any])
+            )
+        )
+        XCTAssertEqual(spawnRes.statusCode, 200)
+        let spawnJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: spawnRes.body) as? [String: Any])
+        XCTAssertEqual(spawnJSON["transportMode"] as? String, "structured")
+        let workerPid = Int32(try XCTUnwrap(spawnJSON["pid"] as? Int))
+
+        // Wait should return immediately with waiting_approval once control_request arrives.
+        let wait1 = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/wait",
+                body: try JSONSerialization.data(withJSONObject: ["pids": [Int(workerPid)], "timeoutSeconds": 3.0] as [String: Any])
+            )
+        )
+        XCTAssertEqual(wait1.statusCode, 200)
+        let wait1JSON = try XCTUnwrap(JSONSerialization.jsonObject(with: wait1.body) as? [String: Any])
+        let wait1Results = try XCTUnwrap(wait1JSON["results"] as? [[String: Any]])
+        XCTAssertEqual(wait1Results.first?["state"] as? String, "waiting_approval")
+        XCTAssertEqual(wait1Results.first?["reason"] as? String, "waiting_approval")
+
+        // Sending a new prompt while waiting for human approval must be blocked with 409.
+        let blockedSend = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/\(workerPid)/send",
+                headers: ["x-agentpet-caller-pid": "\(managerPid)"],
+                body: try JSONSerialization.data(withJSONObject: ["text": "bypass"] as [String: Any])
+            )
+        )
+        XCTAssertEqual(blockedSend.statusCode, 409)
+
+        // Human clicks Allow in AgentPet desktop UI -> worker completes turn cleanly.
+        try await registry.respondApproval(pid: workerPid, requestId: "perm-42", allow: true)
+
+        let wait2 = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/wait",
+                body: try JSONSerialization.data(withJSONObject: ["pids": [Int(workerPid)], "timeoutSeconds": 3.0] as [String: Any])
+            )
+        )
+        XCTAssertEqual(wait2.statusCode, 200)
+        let wait2JSON = try XCTUnwrap(JSONSerialization.jsonObject(with: wait2.body) as? [String: Any])
+        let wait2Results = try XCTUnwrap(wait2JSON["results"] as? [[String: Any]])
+        XCTAssertEqual(wait2Results.first?["reason"] as? String, "completed")
+        XCTAssertEqual(wait2Results.first?["lastAssistantMessage"] as? String, "APPROVED-AND-DONE")
+
+        // GET /agents/{pid}/output returns in-memory messages without reading any `.jsonl` on disk.
+        let outRes = control.handle(request: .init(method: "GET", path: "/agents/\(workerPid)/output", body: Data()))
+        XCTAssertEqual(outRes.statusCode, 200)
+        let outJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: outRes.body) as? [String: Any])
+        XCTAssertEqual(outJSON["sessionId"] as? String, "mock-claude-sid-001")
+        XCTAssertEqual(outJSON["transportMode"] as? String, "structured")
+        let outMessages = try XCTUnwrap(outJSON["messages"] as? [[String: Any]])
+        XCTAssertTrue(outMessages.contains { ($0["role"] as? String) == "assistant" && ($0["text"] as? String) == "APPROVED-AND-DONE" })
+
+        // Cross-manager delete is still rejected with 403.
+        let forbiddenDel = control.handle(
+            request: .init(
+                method: "DELETE",
+                path: "/agents/\(workerPid)",
+                headers: ["x-agentpet-caller-pid": "99999"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(forbiddenDel.statusCode, 403)
+
+        // Owning manager stops the worker cleanly with zero zombie process left behind.
+        let okDel = control.handle(
+            request: .init(
+                method: "DELETE",
+                path: "/agents/\(workerPid)",
+                headers: ["x-agentpet-caller-pid": "\(managerPid)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(okDel.statusCode, 200)
+        XCTAssertFalse(registry.isStructuredWorker(pid: workerPid))
+        XCTAssertFalse(ProcessTreeTerminator.isProcessAlive(workerPid))
+    }
+
+    func testCodexAndAgyJSONRPCTransportsEndToEndWithMockSubprocesses() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-mock-rpc-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // 1. Mock `codex app-server` script
+        let mockCodexURL = tempDir.appendingPathComponent("mock-codex.sh")
+        let mockCodexScript = """
+        #!/bin/sh
+        while IFS= read -r line; do
+          case "$line" in
+            *'"method":"initialize"'*)
+              printf '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"mock-codex"}}}\\n'
+              ;;
+            *'"method":"thread/start"'*)
+              printf '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-codex-001"}}}\\n'
+              ;;
+            *'"method":"turn/start"'*)
+              printf '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn-1"}}}\\n'
+              printf '{"jsonrpc":"2.0","method":"item/commandExecution/requestApproval","id":101,"params":{"itemId":"cmd-1","command":"swift build"}}\\n'
+              ;;
+            *'"decision":"accept"'*)
+              printf '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"CODEX-"}}\\n'
+              printf '{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","text":"CODEX-OK"}}}\\n'
+              printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"result":"CODEX-OK"}}\\n'
+              ;;
+          esac
+        done
+        """
+        try mockCodexScript.write(to: mockCodexURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodexURL.path)
+
+        let codexRegistry = StructuredWorkerRegistry { _, _ in
+            CodexAppServerTransport(executableURL: mockCodexURL, arguments: [])
+        }
+        let codexSnap = try await codexRegistry.spawn(
+            providerId: "codex",
+            directoryPath: tempDir.path,
+            model: "gpt-5.4",
+            initialPrompt: "Build project",
+            ownerPid: 80001
+        )
+        XCTAssertEqual(codexSnap.cliSessionId, "thr-codex-001")
+
+        // Poll briefly until approval request is recorded.
+        for _ in 0..<40 where codexRegistry.snapshot(for: codexSnap.pid)?.pendingApproval == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(codexRegistry.snapshot(for: codexSnap.pid)?.pendingApproval?.id, "cmd-1")
+
+        try await codexRegistry.respondApproval(pid: codexSnap.pid, requestId: "cmd-1", allow: true)
+        for _ in 0..<40 where codexRegistry.snapshot(for: codexSnap.pid)?.state != .idle {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let codexFinal = codexRegistry.snapshot(for: codexSnap.pid)
+        XCTAssertEqual(codexFinal?.state, .idle)
+        XCTAssertEqual(codexFinal?.messages.last(where: { $0.role == .assistant })?.text, "CODEX-OK")
+        _ = await codexRegistry.stop(pid: codexSnap.pid, force: false)
+        XCTAssertFalse(ProcessTreeTerminator.isProcessAlive(codexSnap.pid))
+
+        // 2. Mock `agy acp` script
+        let mockAgyURL = tempDir.appendingPathComponent("mock-agy.sh")
+        let mockAgyScript = """
+        #!/bin/sh
+        while IFS= read -r line; do
+          case "$line" in
+            *'"method":"initialize"'*)
+              printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\\n'
+              ;;
+            *'"method":"session/new"'*)
+              printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-sess-001"}}\\n'
+              ;;
+            *'"method":"session/prompt"'*)
+              printf '{"jsonrpc":"2.0","method":"session/request_permission","id":201,"params":{"toolCall":{"toolCallId":"tc-9","title":"Run Tests","kind":"execute"},"options":[{"optionId":"allow-once","kind":"allow_once","name":"Allow"},{"optionId":"reject-once","kind":"reject_once","name":"Deny"}]}}\\n'
+              ;;
+            *'"allow-once"'*)
+              printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"AGY-ACP-OK"}}}}\\n'
+              printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\\n'
+              ;;
+          esac
+        done
+        """
+        try mockAgyScript.write(to: mockAgyURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockAgyURL.path)
+
+        let agyRegistry = StructuredWorkerRegistry { _, _ in
+            AgyACPTransport(executableURL: mockAgyURL, arguments: [])
+        }
+        let agySnap = try await agyRegistry.spawn(
+            providerId: "agy",
+            directoryPath: tempDir.path,
+            initialPrompt: "Run tests",
+            ownerPid: 80001
+        )
+        XCTAssertEqual(agySnap.cliSessionId, "acp-sess-001")
+
+        for _ in 0..<40 where agyRegistry.snapshot(for: agySnap.pid)?.pendingApproval == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(agyRegistry.snapshot(for: agySnap.pid)?.pendingApproval?.id, "tc-9")
+
+        try await agyRegistry.respondApproval(pid: agySnap.pid, requestId: "tc-9", allow: true)
+        for _ in 0..<40 where agyRegistry.snapshot(for: agySnap.pid)?.state != .idle {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let agyFinal = agyRegistry.snapshot(for: agySnap.pid)
+        XCTAssertEqual(agyFinal?.state, .idle)
+        XCTAssertEqual(agyFinal?.messages.last(where: { $0.role == .assistant })?.text, "AGY-ACP-OK")
+        _ = await agyRegistry.stop(pid: agySnap.pid, force: false)
+        XCTAssertFalse(ProcessTreeTerminator.isProcessAlive(agySnap.pid))
+    }
 }
