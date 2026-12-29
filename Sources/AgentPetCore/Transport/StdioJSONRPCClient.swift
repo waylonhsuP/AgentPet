@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Sendable wrapper for dynamic JSON payloads (`[String: Any]`, `String`, `Int`, etc.)
 /// passed across Swift 5.9 concurrency boundaries without third-party dependencies.
@@ -24,8 +25,11 @@ public struct JSONValueBox: @unchecked Sendable {
 /// Zero-dependency JSON-RPC 2.0 over stdio (NDJSON) client shared by `CodexAppServerTransport`
 /// (`codex app-server`) and `AgyACPTransport` (`agy acp`).
 public final class StdioJSONRPCClient: @unchecked Sendable {
+    private static let maxStdoutBufferBytes = 4 * 1024 * 1024
+
     private let lock = NSLock()
     private let writeLock = NSLock()
+    private let stdoutReadLock = NSLock()
 
     private var process: Process?
     private var stdinPipe: Pipe?
@@ -33,6 +37,7 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
     private var stderrPipe: Pipe?
     private var _pid: Int32?
     private var _stopped = false
+    private var stdoutDrained = false
     private var nextId: Int = 1
     private var stdoutBuffer = Data()
     private var stderrTail = ""
@@ -61,6 +66,12 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
         return stderrTail
     }
 
+    public var pendingRequestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingRequests.count
+    }
+
     public init() {}
 
     deinit {
@@ -85,11 +96,16 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
         proc.environment = env
 
         let inPipe = Pipe()
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+
+        stdoutReadLock.lock()
+        stdoutDrained = false
+        stdoutReadLock.unlock()
 
         lock.lock()
         self.process = proc
@@ -100,13 +116,26 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
         lock.unlock()
 
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            guard let self else { return }
+            self.stdoutReadLock.lock()
+            if self.stdoutDrained {
+                handle.readabilityHandler = nil
+                self.stdoutReadLock.unlock()
+                return
+            }
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
-                self?.flushStdoutRemainder()
+                self.stdoutDrained = true
+                self.stdoutReadLock.unlock()
+                self.flushStdoutRemainder()
                 return
             }
-            self?.consumeStdoutChunk(chunk)
+            let lines = self.appendAndExtractStdoutLines(chunk)
+            self.stdoutReadLock.unlock()
+            for line in lines {
+                self.handleIncomingLine(line)
+            }
         }
 
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -120,10 +149,8 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
 
         proc.terminationHandler = { [weak self] finished in
             guard let self else { return }
-            self.flushStdoutRemainder()
             let code = finished.terminationStatus
             self.lock.lock()
-            self._stopped = true
             let outPipe = self.stdoutPipe
             let errPipe = self.stderrPipe
             self.stdoutPipe = nil
@@ -131,10 +158,17 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
             let exitCallback = self.onExit
             self.lock.unlock()
 
-            outPipe?.fileHandleForReading.readabilityHandler = nil
+            // Synchronously drain any unread bytes still buffered in the OS pipe before closing.
+            self.drainStdoutPipe(outPipe)
+            self.flushStdoutRemainder()
+
             errPipe?.fileHandleForReading.readabilityHandler = nil
             try? outPipe?.fileHandleForReading.close()
             try? errPipe?.fileHandleForReading.close()
+
+            self.lock.lock()
+            self._stopped = true
+            self.lock.unlock()
 
             self.failAllPending(with: WorkerTransportError.alreadyStopped)
             exitCallback?(code)
@@ -184,32 +218,39 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
             "params": params
         ]
 
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<JSONValueBox, Error>) in
-            let wasStopped: Bool = lock.withLock {
-                if _stopped { return true }
-                pendingRequests[key] = cont
-                return false
-            }
-            if wasStopped {
-                cont.resume(throwing: WorkerTransportError.alreadyStopped)
-                return
-            }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<JSONValueBox, Error>) in
+                let immediateError: Error? = lock.withLock {
+                    if _stopped { return WorkerTransportError.alreadyStopped }
+                    if Task.isCancelled { return CancellationError() }
+                    pendingRequests[key] = cont
+                    return nil
+                }
+                if let immediateError {
+                    cont.resume(throwing: immediateError)
+                    return
+                }
 
-            do {
-                try writeJSONLine(envelope)
-            } catch {
-                let removed = lock.withLock { pendingRequests.removeValue(forKey: key) }
-                removed?.resume(throwing: error)
-                return
-            }
+                do {
+                    try writeJSONLine(envelope)
+                } catch {
+                    let removed = lock.withLock { pendingRequests.removeValue(forKey: key) }
+                    removed?.resume(throwing: error)
+                    return
+                }
 
-            if timeout > 0 {
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
-                    guard let self else { return }
-                    let timedOut = self.lock.withLock { self.pendingRequests.removeValue(forKey: key) }
-                    timedOut?.resume(throwing: WorkerTransportError.timeout("\(method) 逾時（\(Int(timeout))s）"))
+                if timeout > 0 {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
+                        guard let self else { return }
+                        let timedOut = self.lock.withLock { self.pendingRequests.removeValue(forKey: key) }
+                        timedOut?.resume(throwing: WorkerTransportError.timeout("\(method) 逾時（\(Int(timeout))s）"))
+                    }
                 }
             }
+        } onCancel: { [weak self] in
+            guard let self else { return }
+            let cancelled = self.lock.withLock { self.pendingRequests.removeValue(forKey: key) }
+            cancelled?.resume(throwing: CancellationError())
         }
     }
 
@@ -256,7 +297,10 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
             return (p, i, o, e)
         }
 
-        outPipe?.fileHandleForReading.readabilityHandler = nil
+        stdoutReadLock.withLock {
+            stdoutDrained = true
+            outPipe?.fileHandleForReading.readabilityHandler = nil
+        }
         errPipe?.fileHandleForReading.readabilityHandler = nil
         failAllPending(with: WorkerTransportError.alreadyStopped)
 
@@ -301,7 +345,26 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
         }
     }
 
-    private func consumeStdoutChunk(_ chunk: Data) {
+    private func drainStdoutPipe(_ outPipe: Pipe?) {
+        guard let readHandle = outPipe?.fileHandleForReading else { return }
+        var drainedLines: [String] = []
+        stdoutReadLock.lock()
+        readHandle.readabilityHandler = nil
+        if !stdoutDrained {
+            stdoutDrained = true
+            while true {
+                let chunk = readHandle.availableData
+                if chunk.isEmpty { break }
+                drainedLines.append(contentsOf: appendAndExtractStdoutLines(chunk))
+            }
+        }
+        stdoutReadLock.unlock()
+        for line in drainedLines {
+            handleIncomingLine(line)
+        }
+    }
+
+    private func appendAndExtractStdoutLines(_ chunk: Data) -> [String] {
         lock.lock()
         stdoutBuffer.append(chunk)
         var lines: [String] = []
@@ -311,11 +374,11 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
             let trimmed = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { lines.append(trimmed) }
         }
-        lock.unlock()
-
-        for line in lines {
-            handleIncomingLine(line)
+        if stdoutBuffer.count > Self.maxStdoutBufferBytes {
+            stdoutBuffer.removeAll(keepingCapacity: false)
         }
+        lock.unlock()
+        return lines
     }
 
     private func flushStdoutRemainder() {

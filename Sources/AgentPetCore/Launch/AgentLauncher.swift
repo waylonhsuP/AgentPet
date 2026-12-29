@@ -90,9 +90,11 @@ public enum AgentLauncher {
             case .bypassAll: return ["--permission-mode", "bypassPermissions"]
             }
         case "codex":
+            // Codex `--sandbox` and `--ask-for-approval` are global CLI flags valid both on
+            // fresh sessions and before the `resume <id>` subcommand.
             switch mode {
             case .ask: return []
-            case .acceptEdits: return ["--sandbox", "workspace-write"]
+            case .acceptEdits: return ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]
             case .bypassAll: return ["--dangerously-bypass-approvals-and-sandbox"]
             }
         default:

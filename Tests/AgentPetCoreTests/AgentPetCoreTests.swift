@@ -3593,4 +3593,326 @@ final class AgentPetCoreTests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
     }
+
+    func testParallelApprovalQueueAndSequentialReply() async throws {
+        // 1. Claude `result` permission_denials marks ApprovalRequest as non-interactive (`isInteractive == false`).
+        let denialLine = #"{"type":"result","subtype":"success","result":"Blocked","session_id":"sid-d","permission_denials":[{"tool_name":"Bash","tool_use_id":"tu-d1","tool_input":{"command":"rm -rf tmp"}}]}"#
+        let parsedDenial = ClaudeStreamJSONTransport.parseNDJSONLine(denialLine)
+        let denialReq = parsedDenial.events.compactMap { ev -> ApprovalRequest? in
+            if case .approvalRequired(let r) = ev { return r }
+            return nil
+        }.first
+        XCTAssertEqual(denialReq?.isInteractive, false)
+
+        // 2. End-to-end parallel tool approval FIFO queue: two `control_request`s arrive in one turn.
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-par-appr-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let mockScriptURL = tempDir.appendingPathComponent("mock-claude-parallel-approvals.sh")
+        let mockScript = """
+        #!/bin/sh
+        printf '{"type":"system","subtype":"init","session_id":"par-sid"}\\n'
+        count=0
+        while IFS= read -r line; do
+          case "$line" in
+            *'"type":"user"'*)
+              printf '{"type":"control_request","request_id":"par-req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo 1"}}}\\n'
+              printf '{"type":"control_request","request_id":"par-req-2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo 2"}}}\\n'
+              ;;
+            *'"type":"control_response"'*)
+              count=$((count + 1))
+              if [ "$count" -eq 2 ]; then
+                sleep 0.25
+                printf '{"type":"result","subtype":"success","result":"PAR-BOTH-HANDLED","session_id":"par-sid"}\\n'
+              fi
+              ;;
+          esac
+        done
+        """
+        try mockScript.write(to: mockScriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockScriptURL.path)
+
+        let registry = StructuredWorkerRegistry { _, _ in
+            ClaudeStreamJSONTransport(executableURL: mockScriptURL)
+        }
+        let snap = try await registry.spawn(
+            providerId: "claude",
+            directoryPath: tempDir.path,
+            initialPrompt: "Run two bash commands"
+        )
+        defer { _ = registry.stopSync(pid: snap.pid, force: true) }
+
+        for _ in 0..<40 where (registry.snapshot(for: snap.pid)?.pendingApprovalCount ?? 0) < 2 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let queued = try XCTUnwrap(registry.snapshot(for: snap.pid))
+        XCTAssertEqual(queued.pendingApprovalCount, 2)
+        XCTAssertEqual(queued.pendingApproval?.id, "par-req-1")
+        XCTAssertEqual(queued.pendingApproval?.isInteractive, true)
+        XCTAssertEqual(queued.state, .waiting)
+
+        // Reply to first approval: queue must advance to second and remain `.waiting`.
+        try await registry.respondApproval(pid: snap.pid, requestId: "par-req-1", allow: true)
+        let afterFirst = try XCTUnwrap(registry.snapshot(for: snap.pid))
+        XCTAssertEqual(afterFirst.pendingApprovalCount, 1)
+        XCTAssertEqual(afterFirst.pendingApproval?.id, "par-req-2")
+        XCTAssertEqual(afterFirst.state, .waiting)
+
+        // Deny second approval: queue empties, state must stay `.working` (not prematurely `.idle`)
+        // until the CLI emits the turn's `result`.
+        try await registry.respondApproval(pid: snap.pid, requestId: "par-req-2", allow: false)
+        let immediatelyAfterDeny = try XCTUnwrap(registry.snapshot(for: snap.pid))
+        XCTAssertEqual(immediatelyAfterDeny.pendingApprovalCount, 0)
+        XCTAssertNil(immediatelyAfterDeny.pendingApproval)
+        XCTAssertEqual(immediatelyAfterDeny.state, .working)
+
+        for _ in 0..<40 where registry.snapshot(for: snap.pid)?.state != .idle {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let finished = try XCTUnwrap(registry.snapshot(for: snap.pid))
+        XCTAssertEqual(finished.state, .idle)
+        XCTAssertEqual(finished.messages.last(where: { $0.role == .assistant })?.text, "PAR-BOTH-HANDLED")
+    }
+
+    func testTerminationHandlerDrainsTailStdoutWithoutLoss() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-pipe-drain-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // 1. ClaudeStreamJSONTransport: emit a burst ending in `result` and exit immediately (no sleep).
+        let claudeBurstURL = tempDir.appendingPathComponent("mock-claude-burst-exit.sh")
+        let claudeBurstScript = """
+        #!/bin/sh
+        printf '{"type":"system","subtype":"init","session_id":"drain-sid"}\\n'
+        i=1
+        while [ "$i" -le 20 ]; do
+          printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"chunk-%d "}}}\\n' "$i"
+          i=$((i + 1))
+        done
+        printf '{"type":"result","subtype":"success","result":"FINAL-TAIL-RESULT","session_id":"drain-sid"}\\n'
+        exit 0
+        """
+        try claudeBurstScript.write(to: claudeBurstURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: claudeBurstURL.path)
+
+        let transport = ClaudeStreamJSONTransport(executableURL: claudeBurstURL)
+        try await transport.start(cwd: tempDir.path, model: nil, initialPrompt: nil)
+
+        var collectedEvents: [WorkerEvent] = []
+        for await event in transport.events {
+            collectedEvents.append(event)
+        }
+        let turnIdx = collectedEvents.firstIndex(of: .turnCompleted(result: "FINAL-TAIL-RESULT"))
+        let exitIdx = collectedEvents.firstIndex(of: .exited(exitCode: 0))
+        XCTAssertNotNil(turnIdx, "Final result line before immediate exit must not be dropped")
+        XCTAssertNotNil(exitIdx)
+        if let turnIdx, let exitIdx {
+            XCTAssertLessThan(turnIdx, exitIdx)
+        }
+
+        // 2. StdioJSONRPCClient: emit a burst of JSON-RPC notifications and exit immediately (no sleep).
+        let rpcBurstURL = tempDir.appendingPathComponent("mock-rpc-burst-exit.sh")
+        let rpcBurstScript = """
+        #!/bin/sh
+        i=1
+        while [ "$i" -le 20 ]; do
+          printf '{"jsonrpc":"2.0","method":"item/delta","params":{"seq":%d}}\\n' "$i"
+          i=$((i + 1))
+        done
+        printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"tail":"TAIL-RPC-OK"}}\\n'
+        exit 0
+        """
+        try rpcBurstScript.write(to: rpcBurstURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: rpcBurstURL.path)
+
+        final class RpcDrainRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var sawTailCompleted = false
+            var exited = false
+            var sawTailBeforeExit = false
+            func recordNotification(method: String, tail: String?) {
+                lock.withLock {
+                    if method == "turn/completed", tail == "TAIL-RPC-OK" {
+                        sawTailCompleted = true
+                    }
+                }
+            }
+            func recordExit() {
+                lock.withLock {
+                    sawTailBeforeExit = sawTailCompleted
+                    exited = true
+                }
+            }
+            func state() -> (exited: Bool, sawTailBeforeExit: Bool) {
+                lock.withLock { (exited, sawTailBeforeExit) }
+            }
+        }
+
+        let recorder = RpcDrainRecorder()
+        let rpcClient = StdioJSONRPCClient()
+        rpcClient.onNotification = { method, params in
+            recorder.recordNotification(method: method, tail: params.dictionary?["tail"] as? String)
+        }
+        rpcClient.onExit = { _ in
+            recorder.recordExit()
+        }
+        try rpcClient.start(executableURL: rpcBurstURL, arguments: [], cwd: tempDir.path)
+
+        for _ in 0..<60 where !recorder.state().exited {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let finalState = recorder.state()
+        XCTAssertTrue(finalState.exited)
+        XCTAssertTrue(finalState.sawTailBeforeExit, "Tail JSON-RPC notification must be drained before onExit")
+    }
+
+    func testStdioJSONRPCClientSendRequestCancellationCleansUpPending() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-rpc-cancel-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let silentScriptURL = tempDir.appendingPathComponent("mock-rpc-silent.sh")
+        let silentScript = """
+        #!/bin/sh
+        while IFS= read -r _; do :; done
+        """
+        try silentScript.write(to: silentScriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: silentScriptURL.path)
+
+        let client = StdioJSONRPCClient()
+        try client.start(executableURL: silentScriptURL, arguments: [], cwd: tempDir.path)
+        defer {
+            Task { await client.stop(force: true) }
+        }
+
+        let pendingTask = Task<JSONValueBox, Error> {
+            try await client.sendRequest(method: "session/prompt", params: ["text": "hang"] as [String: Any], timeout: 0)
+        }
+
+        for _ in 0..<40 where client.pendingRequestCount == 0 {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(client.pendingRequestCount, 1)
+
+        pendingTask.cancel()
+        do {
+            _ = try await pendingTask.value
+            XCTFail("Expected CancellationError when cancelling sendRequest task")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+
+        XCTAssertEqual(client.pendingRequestCount, 0, "Cancelled RPC continuation must be removed from pendingRequests")
+        await client.stop(force: true)
+    }
+
+    func testStructuredWorkerRegistrySendFailureRollsBackMessageAndState() async throws {
+        final class FailingSendTransport: AgentWorkerTransport, @unchecked Sendable {
+            let providerId: String = "claude"
+            let pid: Int32? = 89123
+            let sessionId: String? = "rollback-sid"
+            let events: AsyncStream<WorkerEvent>
+            private let continuation: AsyncStream<WorkerEvent>.Continuation
+
+            init() {
+                var cont: AsyncStream<WorkerEvent>.Continuation!
+                self.events = AsyncStream<WorkerEvent> { cont = $0 }
+                self.continuation = cont
+            }
+
+            func start(cwd: String, model: String?, initialPrompt: String?) async throws {
+                continuation.yield(.stateChanged(.idle))
+            }
+
+            func send(prompt: String) async throws {
+                throw WorkerTransportError.protocolError("simulated broken stdin pipe")
+            }
+
+            func respondApproval(requestId: String, allow: Bool) async throws {}
+
+            func stop(force: Bool) async throws {
+                continuation.yield(.exited(exitCode: 0))
+                continuation.finish()
+            }
+        }
+
+        let registry = StructuredWorkerRegistry { _, _ in FailingSendTransport() }
+        let snap = try await registry.spawn(
+            providerId: "claude",
+            directoryPath: "/tmp",
+            initialPrompt: nil
+        )
+        defer { _ = registry.stopSync(pid: snap.pid, force: true) }
+
+        for _ in 0..<20 where registry.snapshot(for: snap.pid)?.state != .idle {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        do {
+            try await registry.send(pid: snap.pid, prompt: "This prompt will fail to write")
+            XCTFail("Expected send to throw protocolError")
+        } catch WorkerTransportError.protocolError {
+            // Expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        let afterFail = try XCTUnwrap(registry.snapshot(for: snap.pid))
+        XCTAssertTrue(afterFail.messages.isEmpty, "Failed prompt must be rolled back from messages")
+        XCTAssertEqual(afterFail.state, .idle, "Failed send must restore previous state instead of staying .working")
+    }
+
+    func testAgyACPAcceptEditsWhitelistBlocksDestructiveToolsAndCodexLauncherFlags() {
+        // Destructive file tools must NEVER be auto-approved in `.acceptEdits`.
+        XCTAssertFalse(AgyACPTransport.shouldAutoApprove(toolKind: "edit", toolTitle: "delete_file", mode: .acceptEdits))
+        XCTAssertFalse(AgyACPTransport.shouldAutoApprove(toolKind: "delete_file", toolTitle: nil, mode: .acceptEdits))
+        XCTAssertFalse(AgyACPTransport.shouldAutoApprove(toolKind: "file", toolTitle: "remove_file", mode: .acceptEdits))
+        XCTAssertFalse(AgyACPTransport.shouldAutoApprove(toolKind: "file", toolTitle: "delete_directory", mode: .acceptEdits))
+        XCTAssertFalse(AgyACPTransport.shouldAutoApprove(toolKind: "execute", toolTitle: "Bash", mode: .acceptEdits))
+
+        // Explicit non-destructive edit tools are auto-approved in `.acceptEdits`.
+        XCTAssertTrue(AgyACPTransport.shouldAutoApprove(toolKind: "edit", toolTitle: "edit_file", mode: .acceptEdits))
+        XCTAssertTrue(AgyACPTransport.shouldAutoApprove(toolKind: "write", toolTitle: "write_file", mode: .acceptEdits))
+        XCTAssertTrue(AgyACPTransport.shouldAutoApprove(toolKind: nil, toolTitle: "apply_patch", mode: .acceptEdits))
+
+        // Shared `AgentPermissionMode.isEditOnlyTool` whitelist checks.
+        XCTAssertFalse(AgentPermissionMode.isEditOnlyTool("delete_file"))
+        XCTAssertFalse(AgentPermissionMode.isEditOnlyTool("file_delete"))
+        XCTAssertTrue(AgentPermissionMode.isEditOnlyTool("edit_file"))
+        XCTAssertTrue(AgentPermissionMode.isEditOnlyTool("write_to_file"))
+
+        // Codex `.acceptEdits` pairs workspace-write sandbox with explicit on-request approval policy,
+        // and global flags remain valid before the `resume` subcommand.
+        XCTAssertEqual(
+            AgentLauncher.permissionModeArguments(for: "codex", mode: .acceptEdits),
+            ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]
+        )
+        XCTAssertEqual(
+            AgentLauncher.buildManagedLaunchArguments(
+                providerId: "codex",
+                model: "gpt-5.4",
+                cliSessionId: nil,
+                resumeSessionId: "codex-99",
+                permissionMode: .acceptEdits
+            ),
+            ["--sandbox", "workspace-write", "--ask-for-approval", "on-request", "-m", "gpt-5.4", "resume", "codex-99"]
+        )
+
+        // HookSessionRegistry prunes stale entries older than 7200s when recording new bindings.
+        let hookRegistry = HookSessionRegistry()
+        let base = Date()
+        let stalePayload = Data(#"{"hook_event_name":"SessionStart","session_id":"stale-sid","cwd":"/tmp","pid":55001}"#.utf8)
+        let freshPayload = Data(#"{"hook_event_name":"SessionStart","session_id":"fresh-sid","cwd":"/tmp","pid":55002}"#.utf8)
+        _ = hookRegistry.ingestClaudeHook(data: stalePayload, now: base.addingTimeInterval(-8000))
+        XCTAssertEqual(hookRegistry.allBindings().count, 1)
+        _ = hookRegistry.ingestClaudeHook(data: freshPayload, now: base)
+        XCTAssertEqual(hookRegistry.allBindings().map(\.sessionId), ["fresh-sid"])
+    }
 }

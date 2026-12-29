@@ -12,6 +12,8 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         let toolName: String?
     }
 
+    private static let maxStdoutBufferBytes = 4 * 1024 * 1024
+
     private let executableURLOverride: URL?
     private let extraArguments: [String]
     private let resumeSessionId: String?
@@ -19,6 +21,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
 
     private let lock = NSLock()
     private let writeLock = NSLock()
+    private let stdoutReadLock = NSLock()
     private var process: Process?
     private var stdinPipe: Pipe?
     private var stdoutPipe: Pipe?
@@ -28,6 +31,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     private var _permissionMode: AgentPermissionMode
     private var _stopped = false
     private var _started = false
+    private var stdoutDrained = false
     private var stdoutBuffer = Data()
     private var stderrTail = ""
     private var pendingControlRequests: [String: PendingControlRequest] = [:]
@@ -142,11 +146,16 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         proc.environment = env
 
         let inPipe = Pipe()
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+
+        stdoutReadLock.withLock {
+            stdoutDrained = false
+        }
 
         let alreadyStarted: Bool = lock.withLock {
             if _started { return true }
@@ -164,13 +173,26 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         if alreadyStarted { return }
 
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            guard let self else { return }
+            self.stdoutReadLock.lock()
+            if self.stdoutDrained {
+                handle.readabilityHandler = nil
+                self.stdoutReadLock.unlock()
+                return
+            }
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
-                self?.flushStdoutRemainder()
+                self.stdoutDrained = true
+                self.stdoutReadLock.unlock()
+                self.flushStdoutRemainder()
                 return
             }
-            self?.consumeStdoutChunk(chunk)
+            let lines = self.appendAndExtractStdoutLines(chunk)
+            self.stdoutReadLock.unlock()
+            for line in lines {
+                self.handleNDJSONLine(line)
+            }
         }
 
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -184,22 +206,28 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
 
         proc.terminationHandler = { [weak self] finishedProc in
             guard let self else { return }
-            self.flushStdoutRemainder()
             let code = finishedProc.terminationStatus
             let (outP, errP): (Pipe?, Pipe?) = self.lock.withLock {
-                self._stopped = true
-                self.pendingControlRequests.removeAll()
-                self.pendingResultDenials.removeAll()
                 let o = self.stdoutPipe
                 let e = self.stderrPipe
                 self.stdoutPipe = nil
                 self.stderrPipe = nil
                 return (o, e)
             }
-            outP?.fileHandleForReading.readabilityHandler = nil
+
+            // Synchronously drain any unread bytes still buffered in the OS pipe before closing.
+            self.drainStdoutPipe(outP)
+            self.flushStdoutRemainder()
+
             errP?.fileHandleForReading.readabilityHandler = nil
             try? outP?.fileHandleForReading.close()
             try? errP?.fileHandleForReading.close()
+
+            self.lock.withLock {
+                self._stopped = true
+                self.pendingControlRequests.removeAll()
+                self.pendingResultDenials.removeAll()
+            }
             self.continuation.yield(.exited(exitCode: code))
             self.continuation.finish()
         }
@@ -342,8 +370,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         case .ask:
             return false
         case .acceptEdits:
-            let editTools: Set<String> = ["edit", "write", "multiedit", "notebookedit", "edit_file", "write_file"]
-            return editTools.contains(lower)
+            return AgentPermissionMode.isEditOnlyTool(toolName)
         case .bypassAll:
             return true
         }
@@ -364,7 +391,10 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             return (p, i, o, e)
         }
 
-        outPipe?.fileHandleForReading.readabilityHandler = nil
+        stdoutReadLock.withLock {
+            stdoutDrained = true
+            outPipe?.fileHandleForReading.readabilityHandler = nil
+        }
         errPipe?.fileHandleForReading.readabilityHandler = nil
 
         // Close stdin first to signal clean EOF before sending signals.
@@ -410,8 +440,29 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         }
     }
 
-    private func consumeStdoutChunk(_ chunk: Data) {
+    private func drainStdoutPipe(_ outPipe: Pipe?) {
+        guard let handle = outPipe?.fileHandleForReading else { return }
+        var drainedLines: [String] = []
+        stdoutReadLock.lock()
+        if !stdoutDrained {
+            handle.readabilityHandler = nil
+            stdoutDrained = true
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                drainedLines.append(contentsOf: appendAndExtractStdoutLines(chunk))
+            }
+        }
+        stdoutReadLock.unlock()
+
+        for line in drainedLines {
+            handleNDJSONLine(line)
+        }
+    }
+
+    private func appendAndExtractStdoutLines(_ chunk: Data) -> [String] {
         lock.lock()
+        defer { lock.unlock() }
         stdoutBuffer.append(chunk)
         var completeLines: [String] = []
         while let newlineIndex = stdoutBuffer.firstIndex(of: 0x0A) {
@@ -420,11 +471,10 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             let line = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if !line.isEmpty { completeLines.append(line) }
         }
-        lock.unlock()
-
-        for line in completeLines {
-            handleNDJSONLine(line)
+        if stdoutBuffer.count > Self.maxStdoutBufferBytes {
+            stdoutBuffer.removeAll(keepingCapacity: false)
         }
+        return completeLines
     }
 
     private func flushStdoutRemainder() {
@@ -618,7 +668,8 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
                     id: reqId,
                     title: title,
                     toolName: toolLabel,
-                    detail: detail
+                    detail: detail,
+                    isInteractive: false
                 )))
                 emitted.append(.stateChanged(.waiting))
                 if !resultText.isEmpty {

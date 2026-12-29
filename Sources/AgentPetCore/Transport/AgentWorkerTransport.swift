@@ -8,6 +8,7 @@ public struct ApprovalRequest: Identifiable, Equatable, Hashable, Codable, Senda
     public let title: String
     public let toolName: String?
     public let detail: String
+    public let isInteractive: Bool
     public let createdAt: Date
 
     public init(
@@ -15,13 +16,29 @@ public struct ApprovalRequest: Identifiable, Equatable, Hashable, Codable, Senda
         title: String,
         toolName: String? = nil,
         detail: String,
+        isInteractive: Bool = true,
         createdAt: Date = Date()
     ) {
         self.id = id
         self.title = title
         self.toolName = toolName
         self.detail = detail
+        self.isInteractive = isInteractive
         self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, toolName, detail, isInteractive, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
+        self.detail = try container.decode(String.self, forKey: .detail)
+        self.isInteractive = try container.decodeIfPresent(Bool.self, forKey: .isInteractive) ?? true
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }
 }
 
@@ -101,6 +118,24 @@ public enum AgentPermissionMode: String, CaseIterable, Codable, Equatable, Senda
         case .acceptEdits: return "acceptEdits"
         case .bypassAll: return "bypassPermissions"
         }
+    }
+
+    /// Strict whitelist of non-destructive file-editing tools auto-approved in `.acceptEdits` mode.
+    /// Explicitly rejects destructive tools such as `delete_file`, `remove_file`, or shell commands.
+    public static func isEditOnlyTool(_ rawName: String?) -> Bool {
+        guard let rawName else { return false }
+        let lower = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if lower.contains("delete") || lower.contains("remove") || lower.contains("unlink") || lower.contains("rm ") {
+            return false
+        }
+        let whitelist: Set<String> = [
+            "edit", "write", "multiedit", "notebookedit",
+            "edit_file", "write_file", "create_file", "patch_file",
+            "apply_patch", "filechange", "file_change",
+            "replace_file_content", "multi_replace_file_content", "write_to_file"
+        ]
+        return whitelist.contains(lower)
     }
 
     private static let defaultsKey = "agentpet.gui.defaultPermissionMode"

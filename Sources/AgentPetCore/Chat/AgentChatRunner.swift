@@ -112,6 +112,7 @@ public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var permissionMode: AgentPermissionMode = .ask
     @Published public private(set) var isUpdatingPermissionMode: Bool = false
     @Published public private(set) var pendingApproval: ApprovalRequest? = nil
+    @Published public private(set) var pendingApprovalCount: Int = 0
     @Published public private(set) var isSubmittingApproval: Bool = false
 
     public var canChangePermissionMode: Bool {
@@ -179,6 +180,7 @@ public final class AgentChatSessionStore: ObservableObject {
     private var baselineUserIdsByPendingId: [String: Set<String>] = [:]
     private var pinnedResumeSessionId: String?
     private let structuredObserverBox = ObserverTokenBox()
+    private let streamingObserverBox = ObserverTokenBox()
 
     public init(agent: AgentInstance) {
         self.agent = agent
@@ -193,12 +195,20 @@ public final class AgentChatSessionStore: ObservableObject {
             self.hasLoadedInitialHistory = true
         } else if StructuredWorkerRegistry.shared.isStructuredWorker(pid: agent.pid) {
             self.isStructuredWorker = true
+            let watchedPid = agent.pid
             let token = StructuredWorkerRegistry.shared.addChangeObserver { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.syncFromStructuredWorker()
                 }
             }
             self.structuredObserverBox.set(token)
+            let streamToken = StructuredWorkerRegistry.shared.addStreamingObserver { [weak self] pid in
+                guard pid == watchedPid else { return }
+                Task { @MainActor [weak self] in
+                    self?.syncStreamingDeltaFromStructuredWorker()
+                }
+            }
+            self.streamingObserverBox.set(streamToken)
             syncFromStructuredWorker()
         } else {
             detectDeliveryChannel()
@@ -211,6 +221,9 @@ public final class AgentChatSessionStore: ObservableObject {
     deinit {
         if let token = structuredObserverBox.take() {
             StructuredWorkerRegistry.shared.removeChangeObserver(token)
+        }
+        if let token = streamingObserverBox.take() {
+            StructuredWorkerRegistry.shared.removeStreamingObserver(token)
         }
     }
 
@@ -230,13 +243,29 @@ public final class AgentChatSessionStore: ObservableObject {
         if let token = structuredObserverBox.take() {
             StructuredWorkerRegistry.shared.removeChangeObserver(token)
         }
+        if let token = streamingObserverBox.take() {
+            StructuredWorkerRegistry.shared.removeStreamingObserver(token)
+        }
         cancelSending()
+    }
+
+    private func syncStreamingDeltaFromStructuredWorker() {
+        guard isStructuredWorker else { return }
+        let latestText = StructuredWorkerRegistry.shared.streamingText(for: agent.pid)
+        if self.streamingReply != latestText {
+            self.streamingReply = latestText
+        }
+        if !latestText.isEmpty && pendingApproval == nil && !isAgentReplying {
+            isAgentReplying = true
+            replyStartedAt = Date()
+        }
     }
 
     private func syncFromStructuredWorker() {
         guard isStructuredWorker else { return }
         guard let snap = StructuredWorkerRegistry.shared.snapshot(for: agent.pid) else {
             pendingApproval = nil
+            pendingApprovalCount = 0
             streamingReply = ""
             isAgentReplying = false
             return
@@ -263,6 +292,9 @@ public final class AgentChatSessionStore: ObservableObject {
         if self.pendingApproval != snap.pendingApproval {
             self.pendingApproval = snap.pendingApproval
         }
+        if self.pendingApprovalCount != snap.pendingApprovalCount {
+            self.pendingApprovalCount = snap.pendingApprovalCount
+        }
         if !self.hasLoadedInitialHistory {
             self.hasLoadedInitialHistory = true
         }
@@ -281,19 +313,19 @@ public final class AgentChatSessionStore: ObservableObject {
         isUpdatingPermissionMode = true
         let targetPid = agent.pid
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let err = StructuredWorkerRegistry.shared.setPermissionModeSync(pid: targetPid, mode: mode)
-            await MainActor.run { [weak self] in
+        Task { [weak self] in
+            do {
+                try await StructuredWorkerRegistry.shared.setPermissionMode(pid: targetPid, mode: mode)
                 guard let self else { return }
                 self.isUpdatingPermissionMode = false
-                if let err {
-                    self.errorMessage = err
-                } else {
-                    self.permissionMode = mode
-                    self.showQuickFeedback("權限模式已切換：\(mode.shortLabel)")
-                    self.syncFromStructuredWorker()
-                    self.onTurnActivity?()
-                }
+                self.permissionMode = mode
+                self.showQuickFeedback("權限模式已切換：\(mode.shortLabel)")
+                self.syncFromStructuredWorker()
+                self.onTurnActivity?()
+            } catch {
+                guard let self else { return }
+                self.isUpdatingPermissionMode = false
+                self.errorMessage = error.localizedDescription
             }
         }
     }
@@ -305,23 +337,28 @@ public final class AgentChatSessionStore: ObservableObject {
         isSubmittingApproval = true
         let targetPid = agent.pid
         let requestId = req.id
+        let isInteractive = req.isInteractive
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let err = StructuredWorkerRegistry.shared.respondApprovalSync(
-                pid: targetPid,
-                requestId: requestId,
-                allow: allow
-            )
-            await MainActor.run { [weak self] in
+        Task { [weak self] in
+            do {
+                try await StructuredWorkerRegistry.shared.respondApproval(
+                    pid: targetPid,
+                    requestId: requestId,
+                    allow: allow
+                )
                 guard let self else { return }
                 self.isSubmittingApproval = false
-                if let err {
-                    self.errorMessage = err
+                if !isInteractive {
+                    self.showQuickFeedback("已關閉權限受阻提示")
                 } else {
-                    self.showQuickFeedback(allow ? "已允許該操作，Worker 繼續執行中" : "已拒絕該操作")
-                    self.syncFromStructuredWorker()
-                    self.onTurnActivity?()
+                    self.showQuickFeedback(allow ? "已允許該操作，Worker 繼續執行中" : "已拒絕該操作，等待 Agent 收尾")
                 }
+                self.syncFromStructuredWorker()
+                self.onTurnActivity?()
+            } catch {
+                guard let self else { return }
+                self.isSubmittingApproval = false
+                self.errorMessage = error.localizedDescription
             }
         }
     }
@@ -961,22 +998,24 @@ public final class AgentChatSessionStore: ObservableObject {
         }
 
         if isStructuredWorker {
-            if pendingApproval != nil {
-                errorMessage = "Worker 正在等待權限確認，請先點擊上方「允許」或「拒絕」。"
+            if let pending = pendingApproval {
+                errorMessage = pending.isInteractive
+                    ? "Worker 正在等待權限確認，請先點擊上方「允許」或「拒絕」。"
+                    : "請先關閉上方的權限受阻提示，再送出新訊息。"
                 return
             }
             let targetPid = agent.pid
-            Task.detached(priority: .userInitiated) { [weak self] in
-                let err = StructuredWorkerRegistry.shared.sendSync(pid: targetPid, prompt: prompt)
-                await MainActor.run { [weak self] in
+            Task { [weak self] in
+                do {
+                    try await StructuredWorkerRegistry.shared.send(pid: targetPid, prompt: prompt)
                     guard let self else { return }
-                    if let err {
-                        self.errorMessage = err
-                    } else {
-                        self.showQuickFeedback("已透過結構化協定送出")
-                        self.syncFromStructuredWorker()
-                        self.onTurnActivity?()
-                    }
+                    self.showQuickFeedback("已透過結構化協定送出")
+                    self.syncFromStructuredWorker()
+                    self.onTurnActivity?()
+                } catch {
+                    guard let self else { return }
+                    self.errorMessage = error.localizedDescription
+                    self.syncFromStructuredWorker()
                 }
             }
             return

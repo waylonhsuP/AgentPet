@@ -11,6 +11,7 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
         let allowOptionId: String?
         let rejectOptionId: String?
         let toolKind: String?
+        let toolTitle: String?
     }
 
     private let executableURLOverride: URL?
@@ -87,35 +88,47 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
 
         try client.start(executableURL: execURL, arguments: argumentsOverride ?? ["acp"], cwd: cwd)
 
-        // 1. ACP initialize handshake
-        _ = try await client.sendRequest(
-            method: "initialize",
-            params: [
-                "protocolVersion": 1,
-                "clientInfo": [
-                    "name": "AgentPet",
-                    "version": "1.0.0"
-                ] as [String: Any],
-                "clientCapabilities": [String: Any]()
-            ] as [String: Any],
-            timeout: 20.0
-        )
-
-        // 2. Open or resume an ACP session bound to `cwd`
-        let resolvedSessionId: String
-        if let resumeId = resumeSessionId {
-            do {
-                let loadBox = try await client.sendRequest(
-                    method: "session/load",
-                    params: [
-                        "sessionId": resumeId,
-                        "cwd": cwd,
-                        "mcpServers": [Any]()
+        do {
+            // 1. ACP initialize handshake
+            _ = try await client.sendRequest(
+                method: "initialize",
+                params: [
+                    "protocolVersion": 1,
+                    "clientInfo": [
+                        "name": "AgentPet",
+                        "version": "1.0.0"
                     ] as [String: Any],
-                    timeout: 20.0
-                )
-                resolvedSessionId = (loadBox.dictionary?["sessionId"] as? String) ?? resumeId
-            } catch {
+                    "clientCapabilities": [String: Any]()
+                ] as [String: Any],
+                timeout: 20.0
+            )
+
+            // 2. Open or resume an ACP session bound to `cwd`
+            let resolvedSessionId: String
+            if let resumeId = resumeSessionId {
+                do {
+                    let loadBox = try await client.sendRequest(
+                        method: "session/load",
+                        params: [
+                            "sessionId": resumeId,
+                            "cwd": cwd,
+                            "mcpServers": [Any]()
+                        ] as [String: Any],
+                        timeout: 20.0
+                    )
+                    resolvedSessionId = (loadBox.dictionary?["sessionId"] as? String) ?? resumeId
+                } catch {
+                    let newBox = try await client.sendRequest(
+                        method: "session/new",
+                        params: [
+                            "cwd": cwd,
+                            "mcpServers": [Any]()
+                        ] as [String: Any],
+                        timeout: 20.0
+                    )
+                    resolvedSessionId = (newBox.dictionary?["sessionId"] as? String) ?? UUID().uuidString.lowercased()
+                }
+            } else {
                 let newBox = try await client.sendRequest(
                     method: "session/new",
                     params: [
@@ -124,41 +137,34 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
                     ] as [String: Any],
                     timeout: 20.0
                 )
-                resolvedSessionId = (newBox.dictionary?["sessionId"] as? String) ?? UUID().uuidString.lowercased()
+                guard let sid = newBox.dictionary?["sessionId"] as? String, !sid.isEmpty else {
+                    throw WorkerTransportError.protocolError("ACP session/new 未回傳 sessionId")
+                }
+                resolvedSessionId = sid
             }
-        } else {
-            let newBox = try await client.sendRequest(
-                method: "session/new",
-                params: [
-                    "cwd": cwd,
-                    "mcpServers": [Any]()
-                ] as [String: Any],
-                timeout: 20.0
-            )
-            guard let sid = newBox.dictionary?["sessionId"] as? String, !sid.isEmpty else {
-                throw WorkerTransportError.protocolError("ACP session/new 未回傳 sessionId")
+
+            lock.withLock {
+                _sessionId = resolvedSessionId
             }
-            resolvedSessionId = sid
-        }
 
-        lock.withLock {
-            _sessionId = resolvedSessionId
-        }
+            if let model = model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+                _ = try? await client.sendRequest(
+                    method: "session/set_model",
+                    params: ["sessionId": resolvedSessionId, "modelId": model] as [String: Any],
+                    timeout: 8.0
+                )
+            }
 
-        if let model = model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
-            _ = try? await client.sendRequest(
-                method: "session/set_model",
-                params: ["sessionId": resolvedSessionId, "modelId": model] as [String: Any],
-                timeout: 8.0
-            )
-        }
+            continuation.yield(.sessionReady(sessionId: resolvedSessionId, transcriptPath: nil))
 
-        continuation.yield(.sessionReady(sessionId: resolvedSessionId, transcriptPath: nil))
-
-        if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
-            try await send(prompt: prompt)
-        } else {
-            continuation.yield(.stateChanged(.idle))
+            if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+                try await send(prompt: prompt)
+            } else {
+                continuation.yield(.stateChanged(.idle))
+            }
+        } catch {
+            await client.stop(force: true)
+            throw error
         }
     }
 
@@ -173,7 +179,11 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
             activePromptTask = nil
             return previous
         }
-        priorTask?.cancel()
+        if let priorTask {
+            // Inform the ACP server to cancel any in-flight prompt turn before cancelling the local RPC waiter.
+            try? client.sendNotification(method: "session/cancel", params: ["sessionId": sid] as [String: Any])
+            priorTask.cancel()
+        }
 
         continuation.yield(.stateChanged(.working))
 
@@ -246,7 +256,8 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
         }
 
         try client.sendResultResponse(id: pending.rpcId, result: ["outcome": outcome] as [String: Any])
-        continuation.yield(.stateChanged(allow ? .working : .idle))
+        // Keep `.working` even on deny so callers wait for the in-flight `session/prompt` turn to finish.
+        continuation.yield(.stateChanged(.working))
     }
 
     public func setPermissionMode(_ mode: AgentPermissionMode) async throws {
@@ -255,7 +266,7 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
             var matched: [(JSONValueBox, String)] = []
             var keysToRemove: [String] = []
             for (key, item) in pendingPermissions {
-                guard Self.shouldAutoApprove(toolKind: item.toolKind, mode: mode),
+                guard Self.shouldAutoApprove(toolKind: item.toolKind, toolTitle: item.toolTitle, mode: mode),
                       let allowId = item.allowOptionId else { continue }
                 matched.append((item.rpcId, allowId))
                 keysToRemove.append(key)
@@ -289,13 +300,18 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
 
     // MARK: - ACP Notification & Permission Parsing
 
-    private static func shouldAutoApprove(toolKind: String?, mode: AgentPermissionMode) -> Bool {
-        let lower = (toolKind ?? "").lowercased()
+    public static func shouldAutoApprove(toolKind: String?, toolTitle: String? = nil, mode: AgentPermissionMode) -> Bool {
         switch mode {
         case .ask:
             return false
         case .acceptEdits:
-            return lower.contains("edit") || lower.contains("write") || lower.contains("file")
+            let kindLower = (toolKind ?? "").lowercased()
+            let titleLower = (toolTitle ?? "").lowercased()
+            let destructiveMarkers = ["delete", "remove", "unlink", "rm "]
+            if destructiveMarkers.contains(where: { kindLower.contains($0) || titleLower.contains($0) }) {
+                return false
+            }
+            return AgentPermissionMode.isEditOnlyTool(toolTitle) || AgentPermissionMode.isEditOnlyTool(toolKind)
         case .bypassAll:
             return true
         }
@@ -316,10 +332,14 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
 
         let parsed = Self.parsePermissionRequest(params: dict)
         let reqId = parsed.request.id
+        let rawToolCall = (dict["toolCall"] as? [String: Any]) ?? [:]
+        let rawTitle = (rawToolCall["title"] as? String) ?? (rawToolCall["name"] as? String)
+        let rawKind = rawToolCall["kind"] as? String
 
         lock.lock()
         let mode = _permissionMode
-        if Self.shouldAutoApprove(toolKind: parsed.request.toolName, mode: mode), let allowId = parsed.allowOptionId {
+        if Self.shouldAutoApprove(toolKind: rawKind ?? parsed.request.toolName, toolTitle: rawTitle, mode: mode),
+           let allowId = parsed.allowOptionId {
             lock.unlock()
             let outcome: [String: Any] = ["outcome": "selected", "optionId": allowId]
             try? client.sendResultResponse(id: rpcId, result: ["outcome": outcome] as [String: Any])
@@ -331,7 +351,8 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
             rpcId: rpcId,
             allowOptionId: parsed.allowOptionId,
             rejectOptionId: parsed.rejectOptionId,
-            toolKind: parsed.request.toolName
+            toolKind: rawKind ?? parsed.request.toolName,
+            toolTitle: rawTitle
         )
         lock.unlock()
 

@@ -19,12 +19,20 @@ public struct StructuredWorkerSnapshot: Identifiable, Equatable, Sendable {
     public let lastActivity: Date
     public let messages: [ChatMessage]
     public let streamingText: String
-    public let pendingApproval: ApprovalRequest?
+    public let pendingApprovals: [ApprovalRequest]
     public let exited: Bool
     public let exitCode: Int32?
 
+    public var pendingApproval: ApprovalRequest? {
+        pendingApprovals.first
+    }
+
+    public var pendingApprovalCount: Int {
+        pendingApprovals.count
+    }
+
     public var isWaitingApproval: Bool {
-        pendingApproval != nil || state == .waiting
+        !pendingApprovals.isEmpty || state == .waiting
     }
 
     public var cliDisplayName: String {
@@ -53,7 +61,7 @@ public struct StructuredWorkerSnapshot: Identifiable, Equatable, Sendable {
             theme: theme,
             cwd: cwd,
             projectLabel: CwdResolver.projectLabel(for: cwd, fallbackPid: pid),
-            state: pendingApproval != nil ? .waiting : state,
+            state: !pendingApprovals.isEmpty ? .waiting : state,
             statusDetail: pendingApproval.map { "等待確認：\($0.title)" } ?? statusDetail,
             statusSource: "transport-\(providerId)",
             lastActivity: lastActivity,
@@ -75,7 +83,7 @@ public struct StructuredWorkerSnapshot: Identifiable, Equatable, Sendable {
 }
 
 /// Manages active structured `AgentWorkerTransport` instances, keeping an in-memory conversation
-/// transcript cache, real-time streaming buffer, pending Human-in-the-Loop approval state,
+/// transcript cache, real-time streaming buffer, pending Human-in-the-Loop approval FIFO queue,
 /// and per-manager `ownerPid` ownership tracking.
 public final class StructuredWorkerRegistry: @unchecked Sendable {
     public static let shared = StructuredWorkerRegistry()
@@ -100,10 +108,11 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         var lastActivity: Date
         var messages: [ChatMessage] = []
         var streamingText: String = ""
-        var pendingApproval: ApprovalRequest?
+        var pendingApprovals: [ApprovalRequest] = []
         var exited: Bool = false
         var exitCode: Int32?
         var eventTask: Task<Void, Never>?
+        var deltaNotifyScheduled: Bool = false
 
         init(
             transport: any AgentWorkerTransport,
@@ -145,7 +154,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
                 lastActivity: lastActivity,
                 messages: messages,
                 streamingText: streamingText,
-                pendingApproval: pendingApproval,
+                pendingApprovals: pendingApprovals,
                 exited: exited,
                 exitCode: exitCode
             )
@@ -155,6 +164,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var entriesByPid: [Int32: Entry] = [:]
     private var onChangeObservers: [UUID: @Sendable () -> Void] = [:]
+    private var streamingObservers: [UUID: @Sendable (_ pid: Int32) -> Void] = [:]
     private let transportFactory: TransportFactory
 
     public init(transportFactory: TransportFactory? = nil) {
@@ -181,7 +191,8 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         }
     }
 
-    /// Registers a change observer invoked whenever worker state, messages, streaming deltas, or approvals change.
+    /// Registers a change observer invoked on structural updates (state transitions, completed messages,
+    /// tool activity, approvals, lifecycle). Streaming text deltas do NOT fire this observer per token.
     @discardableResult
     public func addChangeObserver(_ observer: @escaping @Sendable () -> Void) -> UUID {
         let token = UUID()
@@ -197,10 +208,46 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         }
     }
 
+    /// Registers a throttled (~40ms) observer invoked when a worker's live streaming reply text updates.
+    @discardableResult
+    public func addStreamingObserver(_ observer: @escaping @Sendable (_ pid: Int32) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock {
+            streamingObservers[token] = observer
+        }
+        return token
+    }
+
+    public func removeStreamingObserver(_ token: UUID) {
+        lock.withLock {
+            _ = streamingObservers.removeValue(forKey: token)
+        }
+    }
+
     private func notifyObservers() {
         let observers = lock.withLock { Array(onChangeObservers.values) }
         for observer in observers {
             observer()
+        }
+    }
+
+    private func scheduleStreamingNotify(for entry: Entry) {
+        let shouldSchedule: Bool = lock.withLock {
+            guard !streamingObservers.isEmpty, !entry.deltaNotifyScheduled else { return false }
+            entry.deltaNotifyScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        let targetPid = entry.pid
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.04) { [weak self, weak entry] in
+            guard let self else { return }
+            let observers: [@Sendable (_ pid: Int32) -> Void] = self.lock.withLock {
+                entry?.deltaNotifyScheduled = false
+                return Array(self.streamingObservers.values)
+            }
+            for observer in observers {
+                observer(targetPid)
+            }
         }
     }
 
@@ -274,43 +321,92 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let transport: any AgentWorkerTransport = try lock.withLock {
+        let now = Date()
+        let userMessage = ChatMessage(role: .user, text: trimmed, timestamp: now)
+        let sendContext: (
+            entry: Entry,
+            transport: any AgentWorkerTransport,
+            previousState: AgentState,
+            previousStatusDetail: String,
+            previousStreamingText: String,
+            previousLastActivity: Date
+        ) = try lock.withLock {
             guard let entry = entriesByPid[pid], !entry.exited else {
                 throw WorkerTransportError.alreadyStopped
             }
-            entry.messages.append(ChatMessage(role: .user, text: trimmed, timestamp: Date()))
+            let prevState = entry.state
+            let prevDetail = entry.statusDetail
+            let prevStreaming = entry.streamingText
+            let prevActivity = entry.lastActivity
+
+            entry.messages.append(userMessage)
+            if entry.messages.count > 200 {
+                entry.messages.removeFirst(entry.messages.count - 200)
+            }
             entry.streamingText = ""
             entry.state = .working
             entry.statusDetail = "思考回覆中"
-            entry.lastActivity = Date()
-            return entry.transport
+            entry.lastActivity = now
+            return (entry, entry.transport, prevState, prevDetail, prevStreaming, prevActivity)
         }
 
         notifyObservers()
-        try await transport.send(prompt: trimmed)
+        do {
+            try await sendContext.transport.send(prompt: trimmed)
+        } catch {
+            lock.withLock {
+                let entry = sendContext.entry
+                if let idx = entry.messages.lastIndex(where: { $0.id == userMessage.id }) {
+                    entry.messages.remove(at: idx)
+                }
+                if !entry.exited {
+                    if let firstPending = entry.pendingApprovals.first {
+                        entry.state = .waiting
+                        entry.statusDetail = "等待確認：\(firstPending.title)"
+                    } else {
+                        entry.state = sendContext.previousState
+                        entry.statusDetail = sendContext.previousStatusDetail
+                    }
+                    if entry.streamingText.isEmpty {
+                        entry.streamingText = sendContext.previousStreamingText
+                    }
+                    entry.lastActivity = sendContext.previousLastActivity
+                }
+            }
+            notifyObservers()
+            throw error
+        }
     }
 
     public func respondApproval(pid: Int32, requestId: String, allow: Bool) async throws {
-        let (entry, transport, currentPending): (Entry, any AgentWorkerTransport, ApprovalRequest?) = try lock.withLock {
+        let (entry, transport): (Entry, any AgentWorkerTransport) = try lock.withLock {
             guard let entry = entriesByPid[pid], !entry.exited else {
                 throw WorkerTransportError.alreadyStopped
             }
-            return (entry, entry.transport, entry.pendingApproval)
-        }
-
-        if let currentPending, currentPending.id != requestId {
-            throw WorkerTransportError.approvalNotPending(requestId)
+            if !entry.pendingApprovals.isEmpty && !entry.pendingApprovals.contains(where: { $0.id == requestId }) {
+                throw WorkerTransportError.approvalNotPending(requestId)
+            }
+            return (entry, entry.transport)
         }
 
         try await transport.respondApproval(requestId: requestId, allow: allow)
 
         lock.withLock {
-            if entry.pendingApproval?.id == requestId {
-                entry.pendingApproval = nil
+            var removedItem: ApprovalRequest?
+            if let idx = entry.pendingApprovals.firstIndex(where: { $0.id == requestId }) {
+                removedItem = entry.pendingApprovals.remove(at: idx)
             }
-            if entry.state == .waiting {
-                entry.state = allow ? .working : .idle
-                entry.statusDetail = allow ? "使用者已核准，繼續執行中" : "使用者已拒絕此操作"
+            if let nextPending = entry.pendingApprovals.first {
+                entry.state = .waiting
+                entry.statusDetail = "等待確認：\(nextPending.title)"
+            } else if removedItem?.isInteractive == false {
+                entry.state = .idle
+                entry.statusDetail = "回合完成，等待輸入"
+            } else if entry.state == .waiting {
+                // Keep `.working` even when `allow == false` until the CLI emits
+                // `.turnCompleted` / `.stateChanged(.idle)` so `wait_for_agents` never returns early.
+                entry.state = .working
+                entry.statusDetail = allow ? "使用者已核准，繼續執行中" : "已拒絕操作，等待 Agent 收尾"
             }
             entry.lastActivity = Date()
         }
@@ -333,19 +429,24 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
 
         lock.withLock {
             entry.permissionMode = mode
-            if let pending = entry.pendingApproval {
+            entry.pendingApprovals.removeAll { pending in
+                guard pending.isInteractive else { return false }
                 let toolLower = (pending.toolName ?? "").lowercased()
                 let isQuestion = toolLower == "askuserquestion" || toolLower.contains("question")
-                let editTools: Set<String> = ["edit", "write", "multiedit", "notebookedit", "edit_file", "write_file", "filechange", "file_change"]
-                let clearedByBypass = (mode == .bypassAll && !isQuestion)
-                let clearedByAcceptEdits = (mode == .acceptEdits && (editTools.contains(toolLower) || toolLower.contains("edit") || toolLower.contains("write") || toolLower.contains("file")))
-                if clearedByBypass || clearedByAcceptEdits {
-                    entry.pendingApproval = nil
-                    if entry.state == .waiting {
-                        entry.state = .working
-                        entry.statusDetail = "已切換為\(mode.shortLabel)，繼續執行中"
-                    }
+                if mode == .bypassAll && !isQuestion {
+                    return true
                 }
+                if mode == .acceptEdits && AgentPermissionMode.isEditOnlyTool(pending.toolName) {
+                    return true
+                }
+                return false
+            }
+            if let nextPending = entry.pendingApprovals.first {
+                entry.state = .waiting
+                entry.statusDetail = "等待確認：\(nextPending.title)"
+            } else if entry.state == .waiting {
+                entry.state = .working
+                entry.statusDetail = "已切換為\(mode.shortLabel)，繼續執行中"
             }
             entry.lastActivity = Date()
         }
@@ -360,7 +461,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
                 return nil
             }
             entry.exited = true
-            entry.pendingApproval = nil
+            entry.pendingApprovals.removeAll()
             let task = entry.eventTask
             entry.eventTask = nil
             return (entry.transport, task)
@@ -464,6 +565,14 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         return exists
     }
 
+    /// Lightweight read of only the live streaming reply text without copying the full message array.
+    public func streamingText(for pid: Int32) -> String {
+        lock.lock()
+        let text = entriesByPid[pid]?.streamingText ?? ""
+        lock.unlock()
+        return text
+    }
+
     public func snapshot(for pid: Int32) -> StructuredWorkerSnapshot? {
         lock.lock()
         let snap = entriesByPid[pid]?.snapshot()
@@ -490,6 +599,9 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
 
     private func apply(event: WorkerEvent, to entry: Entry) {
         let now = Date()
+        var shouldNotifyChange = true
+        var shouldScheduleStream = false
+
         lock.lock()
         entry.lastActivity = now
 
@@ -501,26 +613,38 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
             }
 
         case .stateChanged(let newState):
-            entry.state = newState
-            switch newState {
-            case .working:
-                if entry.pendingApproval == nil {
-                    entry.statusDetail = "運作中"
+            if !entry.pendingApprovals.isEmpty && (newState == .idle || newState == .working) {
+                entry.state = .waiting
+                if let first = entry.pendingApprovals.first {
+                    entry.statusDetail = "等待確認：\(first.title)"
                 }
-            case .waiting:
-                if entry.pendingApproval == nil {
-                    entry.statusDetail = "等待確認指令"
+            } else {
+                entry.state = newState
+                switch newState {
+                case .working:
+                    if entry.pendingApprovals.isEmpty {
+                        entry.statusDetail = "運作中"
+                    }
+                case .waiting:
+                    if let first = entry.pendingApprovals.first {
+                        entry.statusDetail = "等待確認：\(first.title)"
+                    } else {
+                        entry.statusDetail = "等待確認指令"
+                    }
+                case .idle:
+                    entry.statusDetail = "回合完成，等待輸入"
                 }
-            case .idle:
-                entry.statusDetail = "回合完成，等待輸入"
             }
 
         case .assistantDelta(let delta):
             entry.streamingText.append(delta)
-            if entry.state != .waiting {
+            let transitionedToWorking = (entry.state != .working && entry.state != .waiting && entry.pendingApprovals.isEmpty)
+            if entry.state != .waiting && entry.pendingApprovals.isEmpty {
                 entry.state = .working
                 entry.statusDetail = "串流輸出回覆中"
             }
+            shouldNotifyChange = transitionedToWorking
+            shouldScheduleStream = true
 
         case .assistantMessage(let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -535,17 +659,23 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
             }
 
         case .toolActivity(let name, let summary):
-            entry.state = .working
-            entry.statusDetail = "呼叫 \(name)"
+            if entry.pendingApprovals.isEmpty {
+                entry.state = .working
+                entry.statusDetail = "呼叫 \(name)"
+            }
             entry.messages.append(ChatMessage(role: .tool, text: summary, toolName: name, timestamp: now))
             if entry.messages.count > 200 {
                 entry.messages.removeFirst(entry.messages.count - 200)
             }
 
         case .approvalRequired(let request):
-            entry.pendingApproval = request
+            if !entry.pendingApprovals.contains(where: { $0.id == request.id }) {
+                entry.pendingApprovals.append(request)
+            }
             entry.state = .waiting
-            entry.statusDetail = "等待確認：\(request.title)"
+            if let first = entry.pendingApprovals.first {
+                entry.statusDetail = "等待確認：\(first.title)"
+            }
 
         case .turnCompleted(let result):
             let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -559,7 +689,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
                     }
                 }
             }
-            if entry.pendingApproval == nil {
+            if entry.pendingApprovals.isEmpty {
                 entry.state = .idle
                 entry.statusDetail = "回合完成，等待輸入"
             }
@@ -567,7 +697,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         case .exited(let code):
             entry.exited = true
             entry.exitCode = code
-            entry.pendingApproval = nil
+            entry.pendingApprovals.removeAll()
             entry.streamingText = ""
             entry.state = .idle
             entry.statusDetail = "已結束（exit \(code)）"
@@ -575,7 +705,12 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         }
         lock.unlock()
 
-        notifyObservers()
+        if shouldNotifyChange {
+            notifyObservers()
+        }
+        if shouldScheduleStream {
+            scheduleStreamingNotify(for: entry)
+        }
     }
 
     private func markStreamClosed(for entry: Entry) {
@@ -583,7 +718,7 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         let wasActive = !entry.exited
         if wasActive {
             entry.exited = true
-            entry.pendingApproval = nil
+            entry.pendingApprovals.removeAll()
             entry.streamingText = ""
             entriesByPid.removeValue(forKey: entry.pid)
         }

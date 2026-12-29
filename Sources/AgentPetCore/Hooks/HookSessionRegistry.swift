@@ -191,6 +191,10 @@ public final class HookSessionRegistry: @unchecked Sendable {
         maxAge: TimeInterval = 7200
     ) -> HookSessionBinding? {
         let lowerProvider = providerId.lowercased()
+        let resolvedCwdKey: String? = (allowCwdFallback && cwd?.isEmpty == false)
+            ? cwdKey(providerId: lowerProvider, cwd: cwd!)
+            : nil
+
         lock.lock()
         defer { lock.unlock() }
 
@@ -209,11 +213,8 @@ public final class HookSessionRegistry: @unchecked Sendable {
             return matched
         }
 
-        if allowCwdFallback, let cwd, !cwd.isEmpty {
-            let key = cwdKey(providerId: lowerProvider, cwd: cwd)
-            if let matched = latestByProviderAndCwd[key], isFresh(matched) {
-                return matched
-            }
+        if let key = resolvedCwdKey, let matched = latestByProviderAndCwd[key], isFresh(matched) {
+            return matched
         }
 
         return nil
@@ -257,9 +258,25 @@ public final class HookSessionRegistry: @unchecked Sendable {
 
     // MARK: - Internal Mutation Helpers
 
+    private static let defaultMaxAge: TimeInterval = 7200
+
     private func record(binding: HookSessionBinding, forceReplaceForPidAndCwd: Bool) {
+        // Resolve symlinks outside the lock so filesystem I/O never stalls concurrent readers.
+        let precomputedCwdKey: String? = (binding.cwd?.isEmpty == false)
+            ? cwdKey(providerId: binding.providerId, cwd: binding.cwd!)
+            : nil
+
+        let fallbackExistingCwd: String? = lock.withLock {
+            (binding.cwd == nil) ? bySessionId[binding.sessionId]?.cwd : nil
+        }
+        let effectiveCwdKey: String? = precomputedCwdKey ?? fallbackExistingCwd.flatMap {
+            $0.isEmpty ? nil : cwdKey(providerId: binding.providerId, cwd: $0)
+        }
+
         lock.lock()
         defer { lock.unlock() }
+
+        pruneExpiredLocked(referenceDate: binding.updatedAt, maxAge: Self.defaultMaxAge)
 
         let existing = bySessionId[binding.sessionId]
         let merged = HookSessionBinding(
@@ -279,16 +296,32 @@ public final class HookSessionRegistry: @unchecked Sendable {
                 byPid[pid] = merged
             }
         }
-        if let cwd = merged.cwd, !cwd.isEmpty {
-            let key = cwdKey(providerId: merged.providerId, cwd: cwd)
+        if let key = effectiveCwdKey {
             if forceReplaceForPidAndCwd || latestByProviderAndCwd[key] == nil || latestByProviderAndCwd[key]?.sessionId == merged.sessionId {
                 latestByProviderAndCwd[key] = merged
             }
         }
     }
 
+    private func pruneExpiredLocked(referenceDate: Date, maxAge: TimeInterval) {
+        let cutoff = referenceDate.addingTimeInterval(-maxAge)
+        bySessionId = bySessionId.filter { $0.value.updatedAt >= cutoff }
+        byPid = byPid.filter { $0.value.updatedAt >= cutoff }
+        latestByProviderAndCwd = latestByProviderAndCwd.filter { $0.value.updatedAt >= cutoff }
+    }
+
     private func removeBinding(providerId: String, sessionId: String?, pid: Int32?, cwd: String?) {
         let lowerProvider = providerId.lowercased()
+        let explicitCwdKey: String? = (cwd?.isEmpty == false)
+            ? cwdKey(providerId: lowerProvider, cwd: cwd!)
+            : nil
+        let existingCwd: String? = sessionId.flatMap { sid in
+            lock.withLock { bySessionId[sid]?.cwd }
+        }
+        let existingCwdKey: String? = (existingCwd?.isEmpty == false)
+            ? cwdKey(providerId: lowerProvider, cwd: existingCwd!)
+            : nil
+
         lock.lock()
         defer { lock.unlock() }
 
@@ -297,22 +330,16 @@ public final class HookSessionRegistry: @unchecked Sendable {
                 if let existingPid = existing.pid, byPid[existingPid]?.sessionId == sessionId {
                     byPid.removeValue(forKey: existingPid)
                 }
-                if let existingCwd = existing.cwd {
-                    let key = cwdKey(providerId: lowerProvider, cwd: existingCwd)
-                    if latestByProviderAndCwd[key]?.sessionId == sessionId {
-                        latestByProviderAndCwd.removeValue(forKey: key)
-                    }
+                if let key = existingCwdKey, latestByProviderAndCwd[key]?.sessionId == sessionId {
+                    latestByProviderAndCwd.removeValue(forKey: key)
                 }
             }
         }
         if let pid, let current = byPid[pid], sessionId == nil || current.sessionId == sessionId {
             byPid.removeValue(forKey: pid)
         }
-        if let cwd, !cwd.isEmpty {
-            let key = cwdKey(providerId: lowerProvider, cwd: cwd)
-            if let current = latestByProviderAndCwd[key], sessionId == nil || current.sessionId == sessionId {
-                latestByProviderAndCwd.removeValue(forKey: key)
-            }
+        if let key = explicitCwdKey, let current = latestByProviderAndCwd[key], sessionId == nil || current.sessionId == sessionId {
+            latestByProviderAndCwd.removeValue(forKey: key)
         }
     }
 

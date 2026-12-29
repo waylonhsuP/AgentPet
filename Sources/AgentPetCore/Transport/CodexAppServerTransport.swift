@@ -83,58 +83,63 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
 
         try client.start(executableURL: execURL, arguments: argumentsOverride ?? ["app-server"], cwd: cwd)
 
-        // 1. Codex App Server initialize handshake
-        _ = try await client.sendRequest(
-            method: "initialize",
-            params: [
-                "clientInfo": [
-                    "name": "AgentPet",
-                    "title": "AgentPet",
-                    "version": "1.0.0"
-                ] as [String: Any]
-            ] as [String: Any],
-            timeout: 20.0
-        )
-        try client.sendNotification(method: "initialized", params: [:])
+        do {
+            // 1. Codex App Server initialize handshake
+            _ = try await client.sendRequest(
+                method: "initialize",
+                params: [
+                    "clientInfo": [
+                        "name": "AgentPet",
+                        "title": "AgentPet",
+                        "version": "1.0.0"
+                    ] as [String: Any]
+                ] as [String: Any],
+                timeout: 20.0
+            )
+            try client.sendNotification(method: "initialized", params: [:])
 
-        // 2. Start or resume thread bound to `cwd`
-        var threadParams: [String: Any] = ["cwd": cwd]
-        if let model = model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
-            threadParams["model"] = model
-        }
+            // 2. Start or resume thread bound to `cwd`
+            var threadParams: [String: Any] = ["cwd": cwd]
+            if let model = model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+                threadParams["model"] = model
+            }
 
-        let threadId: String
-        if let resumeId = resumeSessionId {
-            var resumeParams = threadParams
-            resumeParams["threadId"] = resumeId
-            do {
-                let res = try await client.sendRequest(method: "thread/resume", params: resumeParams, timeout: 20.0)
-                threadId = Self.extractThreadId(from: res.dictionary) ?? resumeId
-            } catch {
+            let threadId: String
+            if let resumeId = resumeSessionId {
+                var resumeParams = threadParams
+                resumeParams["threadId"] = resumeId
+                do {
+                    let res = try await client.sendRequest(method: "thread/resume", params: resumeParams, timeout: 20.0)
+                    threadId = Self.extractThreadId(from: res.dictionary) ?? resumeId
+                } catch {
+                    let res = try await client.sendRequest(method: "thread/start", params: threadParams, timeout: 20.0)
+                    guard let id = Self.extractThreadId(from: res.dictionary) else {
+                        throw WorkerTransportError.protocolError("codex thread/start 未回傳 thread.id")
+                    }
+                    threadId = id
+                }
+            } else {
                 let res = try await client.sendRequest(method: "thread/start", params: threadParams, timeout: 20.0)
                 guard let id = Self.extractThreadId(from: res.dictionary) else {
                     throw WorkerTransportError.protocolError("codex thread/start 未回傳 thread.id")
                 }
                 threadId = id
             }
-        } else {
-            let res = try await client.sendRequest(method: "thread/start", params: threadParams, timeout: 20.0)
-            guard let id = Self.extractThreadId(from: res.dictionary) else {
-                throw WorkerTransportError.protocolError("codex thread/start 未回傳 thread.id")
+
+            lock.withLock {
+                _sessionId = threadId
             }
-            threadId = id
-        }
 
-        lock.withLock {
-            _sessionId = threadId
-        }
+            continuation.yield(.sessionReady(sessionId: threadId, transcriptPath: nil))
 
-        continuation.yield(.sessionReady(sessionId: threadId, transcriptPath: nil))
-
-        if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
-            try await send(prompt: prompt)
-        } else {
-            continuation.yield(.stateChanged(.idle))
+            if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+                try await send(prompt: prompt)
+            } else {
+                continuation.yield(.stateChanged(.idle))
+            }
+        } catch {
+            await client.stop(force: true)
+            throw error
         }
     }
 
@@ -172,7 +177,8 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
             id: pending.rpcId,
             result: ["decision": allow ? "accept" : "decline"] as [String: Any]
         )
-        continuation.yield(.stateChanged(allow ? .working : .idle))
+        // Keep `.working` even on deny so callers wait for the real `turn/completed` event.
+        continuation.yield(.stateChanged(.working))
     }
 
     public func setPermissionMode(_ mode: AgentPermissionMode) async throws {
