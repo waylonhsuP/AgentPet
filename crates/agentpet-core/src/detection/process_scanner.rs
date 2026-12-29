@@ -459,7 +459,7 @@ impl ClaudeAgentProvider {
 
     pub fn matches(entry: &ProcessEntry) -> bool {
         let base = entry.comm_basename();
-        let lower_args = entry.args.to_lowercase();
+        let lower_args = normalized_args(&entry.args);
         let is_claude = base == "claude"
             || (base == "node"
                 && (lower_args.contains("/claude") || lower_args.contains("claude-code")));
@@ -565,7 +565,7 @@ pub struct CodexAgentProvider;
 impl CodexAgentProvider {
     pub fn matches(entry: &ProcessEntry) -> bool {
         let base = entry.comm_basename();
-        let lower_args = entry.args.to_lowercase();
+        let lower_args = normalized_args(&entry.args);
         let is_codex = base == "codex"
             || (base == "node" && (lower_args.contains("/codex") || lower_args.contains("@openai/codex")));
         if !is_codex {
@@ -585,7 +585,7 @@ pub struct AgyAgentProvider;
 impl AgyAgentProvider {
     pub fn matches(entry: &ProcessEntry) -> bool {
         let base = entry.comm_basename();
-        let lower_args = entry.args.to_lowercase();
+        let lower_args = normalized_args(&entry.args);
         let is_agy = base == "agy"
             || (base == "node"
                 && (lower_args.contains("/agy") || lower_args.contains("antigravity")));
@@ -597,6 +597,10 @@ impl AgyAgentProvider {
         }
         true
     }
+}
+
+fn normalized_args(args: &str) -> String {
+    args.replace('\\', "/").to_lowercase()
 }
 
 /// Returns the first non-flag positional token after the CLI executable (subcommand position),

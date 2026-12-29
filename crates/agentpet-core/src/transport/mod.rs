@@ -55,6 +55,88 @@ pub trait AgentWorkerTransport: Send + Sync {
     async fn stop(&self, force: bool) -> Result<(), WorkerTransportError>;
 }
 
+/// Builds the ordered list of candidate executable filenames for Windows `PATH` lookup.
+///
+/// - When `name` has no file extension (e.g. `"claude"`, `"codex"`, `"agy"`), prioritizes
+///   `.exe`, `.cmd`, `.bat`, `.com` (plus any additional `PATHEXT` entries) BEFORE the bare
+///   extensionless name so Windows never picks an npm POSIX shell shim over `.cmd`/`.exe`.
+/// - When `name` already includes an extension (e.g. `"wt.exe"`), tries `name` first.
+pub fn windows_executable_candidates(name: &str, pathext: Option<&str>) -> Vec<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let file_part = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let has_extension = matches!(
+        file_part.rfind('.'),
+        Some(dot) if dot > 0 && dot + 1 < file_part.len()
+    );
+
+    if has_extension {
+        return vec![trimmed.to_string()];
+    }
+
+    let raw_pathext = pathext
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".exe;.cmd;.bat;.com");
+
+    let parsed_exts: Vec<String> = raw_pathext
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('.') {
+                s.to_string()
+            } else {
+                format!(".{s}")
+            }
+        })
+        .collect();
+
+    const PREFERRED: &[&str] = &[".exe", ".cmd", ".bat", ".com"];
+    let mut ordered_exts: Vec<String> = Vec::new();
+    let mut seen_lower: Vec<String> = Vec::new();
+
+    // 1. Place preferred executable extensions (.exe, .cmd, .bat, .com) first.
+    for pref in PREFERRED {
+        let matched = parsed_exts
+            .iter()
+            .find(|e| e.eq_ignore_ascii_case(pref))
+            .cloned()
+            .unwrap_or_else(|| (*pref).to_string());
+        let lower = matched.to_lowercase();
+        if !seen_lower.contains(&lower) {
+            seen_lower.push(lower.clone());
+            ordered_exts.push(lower);
+            if matched != *pref {
+                ordered_exts.push(matched);
+            }
+        }
+    }
+
+    // 2. Append any remaining PATHEXT entries in their original order.
+    for ext in parsed_exts {
+        let lower = ext.to_lowercase();
+        if !seen_lower.contains(&lower) {
+            seen_lower.push(lower.clone());
+            ordered_exts.push(lower.clone());
+            if ext != lower {
+                ordered_exts.push(ext);
+            }
+        }
+    }
+
+    let mut candidates: Vec<String> = ordered_exts
+        .into_iter()
+        .map(|ext| format!("{trimmed}{ext}"))
+        .collect();
+    // Fallback to bare name last (only if no Windows executable extension matched).
+    candidates.push(trimmed.to_string());
+    candidates
+}
+
 /// Cross-platform executable resolver checking `PATH` and common macOS/Windows install locations.
 pub fn resolve_executable(name: &str) -> Option<PathBuf> {
     let trimmed = name.trim();
@@ -63,8 +145,24 @@ pub fn resolve_executable(name: &str) -> Option<PathBuf> {
     }
 
     let direct = Path::new(trimmed);
-    if direct.is_absolute() && is_executable_file(direct) {
-        return Some(direct.to_path_buf());
+    if direct.is_absolute() {
+        #[cfg(target_os = "windows")]
+        {
+            let pathext = std::env::var("PATHEXT").ok();
+            for candidate in windows_executable_candidates(trimmed, pathext.as_deref()) {
+                let path = PathBuf::from(candidate);
+                if is_executable_file(&path) {
+                    return Some(path);
+                }
+            }
+            return None;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if is_executable_file(direct) {
+                return Some(direct.to_path_buf());
+            }
+        }
     }
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
@@ -95,30 +193,17 @@ pub fn resolve_executable(name: &str) -> Option<PathBuf> {
     }
 
     #[cfg(target_os = "windows")]
-    let extensions: Vec<String> = {
-        let pathext = std::env::var("PATHEXT")
-            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-        let mut exts: Vec<String> = vec![String::new()];
-        for ext in pathext.split(';') {
-            let trimmed_ext = ext.trim();
-            if !trimmed_ext.is_empty() {
-                exts.push(trimmed_ext.to_string());
-                exts.push(trimmed_ext.to_lowercase());
-            }
-        }
-        exts
+    let candidate_names: Vec<String> = {
+        let pathext = std::env::var("PATHEXT").ok();
+        windows_executable_candidates(trimmed, pathext.as_deref())
     };
 
     #[cfg(not(target_os = "windows"))]
-    let extensions: Vec<String> = vec![String::new()];
+    let candidate_names: Vec<String> = vec![trimmed.to_string()];
 
     for dir in search_dirs {
-        for ext in &extensions {
-            let candidate = if ext.is_empty() {
-                dir.join(trimmed)
-            } else {
-                dir.join(format!("{trimmed}{ext}"))
-            };
+        for cand_name in &candidate_names {
+            let candidate = dir.join(cand_name);
             if is_executable_file(&candidate) {
                 return Some(candidate);
             }

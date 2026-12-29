@@ -3,11 +3,16 @@ use agentpet_core::models::{
 };
 use agentpet_core::transport::ndjson_subprocess::{append_and_extract_lines, MAX_STDOUT_BUFFER_BYTES};
 use agentpet_core::transport::{
-    AgentWorkerTransport, AgyAcpTransport, ClaudeStreamJsonTransport, CodexAppServerTransport,
-    NdjsonSubprocess, StdioJsonRpcClient, StructuredWorkerRegistry,
+    windows_executable_candidates, AgentWorkerTransport, AgyAcpTransport, StructuredWorkerRegistry,
+};
+#[cfg(unix)]
+use agentpet_core::transport::{
+    ClaudeStreamJsonTransport, CodexAppServerTransport, NdjsonSubprocess, StdioJsonRpcClient,
 };
 use async_trait::async_trait;
+#[cfg(unix)]
 use serde_json::json;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -159,6 +164,41 @@ fn agy_accept_edits_whitelist_and_ndjson_4mb_buffer_cap() {
     let lines = append_and_extract_lines(&mut buf, &giant);
     assert!(lines.is_empty());
     assert!(buf.is_empty());
+}
+
+#[test]
+fn windows_executable_candidates_prioritize_pathext_over_extensionless_shims() {
+    // 1. Extensionless CLI names ("claude", "codex", "agy") MUST check .exe/.cmd/.bat/.com
+    //    before falling back to bare extensionless npm POSIX shims.
+    let cands = windows_executable_candidates("claude", Some(".COM;.EXE;.BAT;.CMD;.PS1"));
+    assert_eq!(cands[0], "claude.exe");
+    let cmd_idx = cands.iter().position(|c| c == "claude.cmd").unwrap();
+    let bat_idx = cands.iter().position(|c| c == "claude.bat").unwrap();
+    let com_idx = cands.iter().position(|c| c == "claude.com").unwrap();
+    let ps1_idx = cands.iter().position(|c| c == "claude.ps1").unwrap();
+    let bare_idx = cands.iter().position(|c| c == "claude").unwrap();
+    assert!(cmd_idx < bat_idx);
+    assert!(bat_idx < com_idx);
+    assert!(com_idx < ps1_idx);
+    assert!(ps1_idx < bare_idx);
+    assert_eq!(cands.last().map(String::as_str), Some("claude"));
+
+    // 2. Explicit extension names ("wt.exe", "C:\\Tools\\codex.cmd") match directly first.
+    assert_eq!(
+        windows_executable_candidates("wt.exe", Some(".COM;.EXE;.BAT;.CMD")),
+        vec!["wt.exe".to_string()]
+    );
+    assert_eq!(
+        windows_executable_candidates(r"C:\Tools\codex.cmd", None),
+        vec![r"C:\Tools\codex.cmd".to_string()]
+    );
+
+    // 3. Default PATHEXT when unset still orders .exe -> .cmd -> .bat -> .com -> bare.
+    let default_cands = windows_executable_candidates("agy", None);
+    assert_eq!(
+        default_cands,
+        vec!["agy.exe", "agy.cmd", "agy.bat", "agy.com", "agy"]
+    );
 }
 
 #[tokio::test]
