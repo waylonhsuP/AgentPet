@@ -2840,6 +2840,11 @@ final class AgentPetCoreTests: XCTestCase {
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
 
+        let builtArgs = ClaudeStreamJSONTransport.buildArguments(model: "sonnet", sessionId: "sid-1", resumeSessionId: nil)
+        let permFlagIdx = try XCTUnwrap(builtArgs.firstIndex(of: "--permission-prompt-tool"))
+        XCTAssertEqual(builtArgs[builtArgs.index(after: permFlagIdx)], "stdio")
+
+        let capturedResponseURL = tempDir.appendingPathComponent("control_response.json")
         let mockScriptURL = tempDir.appendingPathComponent("mock-claude.sh")
         let mockScript = """
         #!/bin/sh
@@ -2851,6 +2856,7 @@ final class AgentPetCoreTests: XCTestCase {
               printf '{"type":"control_request","request_id":"perm-42","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo hi"}}}\\n'
               ;;
             *'"type":"control_response"'*)
+              printf '%s\\n' "$line" > "\(capturedResponseURL.path)"
               printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"echo hi"}},{"type":"text","text":"APPROVED-AND-DONE"}]}}\\n'
               printf '{"type":"result","subtype":"success","result":"APPROVED-AND-DONE","session_id":"mock-claude-sid-001"}\\n'
               ;;
@@ -2933,6 +2939,18 @@ final class AgentPetCoreTests: XCTestCase {
         let wait2Results = try XCTUnwrap(wait2JSON["results"] as? [[String: Any]])
         XCTAssertEqual(wait2Results.first?["reason"] as? String, "completed")
         XCTAssertEqual(wait2Results.first?["lastAssistantMessage"] as? String, "APPROVED-AND-DONE")
+
+        // Verify the exact control_response wire payload carries original input in `updatedInput`.
+        let rawControlResp = try Data(contentsOf: capturedResponseURL)
+        let controlRespJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: rawControlResp) as? [String: Any])
+        XCTAssertEqual(controlRespJSON["type"] as? String, "control_response")
+        let outerResp = try XCTUnwrap(controlRespJSON["response"] as? [String: Any])
+        XCTAssertEqual(outerResp["subtype"] as? String, "success")
+        XCTAssertEqual(outerResp["request_id"] as? String, "perm-42")
+        let innerResp = try XCTUnwrap(outerResp["response"] as? [String: Any])
+        XCTAssertEqual(innerResp["behavior"] as? String, "allow")
+        let updatedInput = try XCTUnwrap(innerResp["updatedInput"] as? [String: Any])
+        XCTAssertEqual(updatedInput["command"] as? String, "echo hi")
 
         // GET /agents/{pid}/output returns in-memory messages without reading any `.jsonl` on disk.
         let outRes = control.handle(request: .init(method: "GET", path: "/agents/\(workerPid)/output", body: Data()))

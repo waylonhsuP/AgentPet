@@ -81,6 +81,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             "-p",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
+            "--permission-prompt-tool", "stdio",
             "--verbose",
             "--include-partial-messages"
         ]
@@ -117,7 +118,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         proc.executableURL = execURL
         proc.arguments = args
         proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
-        var env = ShellRunner.enrichedEnvironment()
+        var env = ShellRunner.loginShellEnvironment()
         env["NO_COLOR"] = "1"
         proc.environment = env
 

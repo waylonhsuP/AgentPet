@@ -80,7 +80,7 @@ public final class StdioJSONRPCClient: @unchecked Sendable {
         proc.executableURL = executableURL
         proc.arguments = arguments
         proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
-        var env = ShellRunner.enrichedEnvironment()
+        var env = ShellRunner.loginShellEnvironment()
         env["NO_COLOR"] = "1"
         proc.environment = env
 
