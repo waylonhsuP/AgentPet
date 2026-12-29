@@ -39,11 +39,27 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
         chatController.onActiveAgentChanged = { [weak monitor] id in monitor?.activeViewingAgentId = id }
 
-        newAgentController.onLaunched = { [weak monitor] in
-            Task { @MainActor [weak monitor] in
-                for delay in [400_000_000 as UInt64, 900_000_000, 1_200_000_000] {
-                    try? await Task.sleep(nanoseconds: delay)
-                    monitor?.scanOnce()
+        newAgentController.onLaunched = { [weak self] outcome, anchorRect in
+            guard let self else { return }
+            switch outcome {
+            case .structured(let snapshot):
+                if self.monitor.demoModeEnabled {
+                    self.monitor.demoModeEnabled = false
+                }
+                self.monitor.refreshDisplayList()
+                let launchedAgent = self.monitor.agents.first(where: { $0.pid == snapshot.pid })
+                    ?? snapshot.toAgentInstance()
+                self.chatController.open(for: launchedAgent, anchorRect: anchorRect ?? self.panel.frame)
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    self?.monitor.scanOnce()
+                }
+            case .legacyPTY, .terminalWindow:
+                Task { @MainActor [weak self] in
+                    for delay in [400_000_000 as UInt64, 900_000_000, 1_200_000_000] {
+                        try? await Task.sleep(nanoseconds: delay)
+                        self?.monitor.scanOnce()
+                    }
                 }
             }
         }

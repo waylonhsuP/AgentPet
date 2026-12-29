@@ -3335,4 +3335,110 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertTrue(provider.matches(process: ProcessEntry(pid: 607, comm: "node", args: "node /usr/local/bin/agy --dir /tmp/acp")))
         XCTAssertTrue(provider.matches(process: ProcessEntry(pid: 608, comm: "node", args: "node /usr/local/bin/agy chat acp")))
     }
+
+    func testUserLaunchedStructuredAgentsQuotaProtectionAndErrorHandling() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("agentpet-gui-structured-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let mockScriptURL = tempDir.appendingPathComponent("mock-gui-claude.sh")
+        let mockScript = """
+        #!/bin/sh
+        printf '{"type":"system","subtype":"init","session_id":"gui-sid-001"}\\n'
+        while IFS= read -r line; do
+          :
+        done
+        """
+        try mockScript.write(to: mockScriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockScriptURL.path)
+
+        let registry = StructuredWorkerRegistry { _, _ in
+            ClaudeStreamJSONTransport(executableURL: mockScriptURL)
+        }
+
+        // 1. Invalid directory fails cleanly without leaking any active worker entry.
+        do {
+            _ = try await registry.spawn(
+                providerId: "claude",
+                directoryPath: tempDir.appendingPathComponent("does-not-exist").path,
+                model: "sonnet",
+                initialPrompt: nil,
+                ownerPid: nil
+            )
+            XCTFail("Expected WorkerTransportError.invalidDirectory")
+        } catch WorkerTransportError.invalidDirectory {
+            // Expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(registry.activeWorkerCount, 0)
+
+        // 2. GUI manual structured spawns (`ownerPid: nil`) are exempt from the per-manager 6-worker cap.
+        var guiPids: [Int32] = []
+        defer {
+            for pid in guiPids {
+                _ = registry.stopSync(pid: pid, force: true)
+            }
+        }
+        for _ in 0..<7 {
+            let snap = try await registry.spawn(
+                providerId: "claude",
+                directoryPath: tempDir.path,
+                model: "sonnet",
+                initialPrompt: nil,
+                ownerPid: nil
+            )
+            XCTAssertNil(snap.ownerPid)
+            XCTAssertEqual(snap.model, "sonnet")
+            guiPids.append(snap.pid)
+        }
+        XCTAssertEqual(registry.activeWorkerCount, 7)
+
+        // 3. Control API manager can still spawn its own worker (user-launched structured agents do not consume manager quota)
+        // and cannot delete a user-launched (`ownerPid == nil`) structured agent (403 Forbidden).
+        let control = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [] },
+                structuredRegistry: registry
+            ),
+            configuration: .init(
+                maxWorkersPerManager: 6,
+                workerBackend: .structured
+            )
+        )
+        let managerPid: Int32 = 92001
+        let managerSpawn = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/spawn",
+                headers: ["x-agentpet-caller-pid": "\(managerPid)"],
+                body: try JSONSerialization.data(withJSONObject: [
+                    "providerId": "claude",
+                    "directoryPath": tempDir.path
+                ] as [String: Any])
+            )
+        )
+        XCTAssertEqual(managerSpawn.statusCode, 200)
+        let managerSpawnJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: managerSpawn.body) as? [String: Any])
+        let workerPid = Int32(try XCTUnwrap(managerSpawnJSON["pid"] as? Int))
+        guiPids.append(workerPid)
+
+        let forbiddenDelete = control.handle(
+            request: .init(
+                method: "DELETE",
+                path: "/agents/\(guiPids[0])",
+                headers: ["x-agentpet-caller-pid": "\(managerPid)"],
+                body: Data()
+            )
+        )
+        XCTAssertEqual(forbiddenDelete.statusCode, 403)
+
+        // 4. Stopping a GUI structured agent cleanly terminates its process tree.
+        let targetPid = guiPids.removeFirst()
+        let stopped = await registry.stop(pid: targetPid, force: false)
+        XCTAssertTrue(stopped)
+        XCTAssertFalse(registry.isStructuredWorker(pid: targetPid))
+        XCTAssertFalse(ProcessTreeTerminator.isProcessAlive(targetPid))
+    }
 }

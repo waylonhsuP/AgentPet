@@ -207,7 +207,12 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
     ) async throws -> StructuredWorkerSnapshot {
         let normalizedProvider = providerId.lowercased()
         let transport = try transportFactory(normalizedProvider, resumeSessionId)
-        try await transport.start(cwd: directoryPath, model: model, initialPrompt: initialPrompt)
+        do {
+            try await transport.start(cwd: directoryPath, model: model, initialPrompt: initialPrompt)
+        } catch {
+            try? await transport.stop(force: true)
+            throw error
+        }
 
         guard let pid = transport.pid, pid > 1 else {
             try? await transport.stop(force: true)

@@ -2,17 +2,29 @@ import AppKit
 import SwiftUI
 import AgentPetCore
 
+/// Result of a successful launch initiated from `NewAgentView`.
+enum NewAgentLaunchOutcome: Sendable {
+    case structured(StructuredWorkerSnapshot)
+    case legacyPTY(pid: Int32?)
+    case terminalWindow
+}
+
 /// Floating form for spawning a new `claude`, `codex`, or `agy` agent on any folder without terminal commands.
 struct NewAgentView: View {
+    private enum LaunchTarget: Equatable {
+        case structured
+        case managedPTY
+        case terminalWindow
+    }
+
     let suggestedFolders: [String]
-    let onLaunched: () -> Void
+    let onLaunched: (NewAgentLaunchOutcome) -> Void
     let onClose: () -> Void
 
     @State private var selectedProviderId = "claude"
     @State private var selectedModelId = ""
     @State private var customModelInput = ""
     @State private var selectedFolderPath = ""
-    @State private var selectedMode: AgentLaunchMode = .backgroundBuiltIn
     @State private var claudeAvailable = true
     @State private var codexAvailable = true
     @State private var agyAvailable = true
@@ -20,9 +32,11 @@ struct NewAgentView: View {
     @State private var resumableSessions: [ResumableSessionSummary] = []
     @State private var isLoadingSessions = false
     @State private var selectedResumeSessionId: String? = nil
-    @State private var isLaunching = false
+    @State private var launchingTarget: LaunchTarget? = nil
     @State private var errorMessage: String?
     @State private var copiedInstallCommand = false
+
+    private var isLaunching: Bool { launchingTarget != nil }
 
     private var selectedProviderAvailable: Bool {
         switch selectedProviderId {
@@ -40,6 +54,17 @@ struct NewAgentView: View {
             return ("Antigravity CLI", "brew install --cask antigravity")
         default:
             return ("Claude Code", "curl -fsSL https://claude.ai/install.sh | bash")
+        }
+    }
+
+    private var selectedProtocolInfo: (badge: String, summary: String) {
+        switch selectedProviderId {
+        case "codex":
+            return ("Codex app-server", "JSON-RPC 結構化協定 · 即時串流與原生權限確認")
+        case "agy":
+            return ("Antigravity ACP", "JSON-RPC 結構化協定 · 即時串流與原生權限確認")
+        default:
+            return ("Claude stream-json", "NDJSON 結構化協定 · 即時串流與原生權限確認")
         }
     }
 
@@ -76,12 +101,12 @@ struct NewAgentView: View {
                 modelSelector
                 folderSelector
                 sessionSelector
-                modeSelector
+                protocolInfoBanner
 
                 if let error = errorMessage {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5)).foregroundColor(Color(hex: 0xFF7A6B))
-                        Text(error).font(.system(size: 10.5)).foregroundColor(Color(hex: 0xFFC7BF)).lineLimit(2)
+                        Text(error).font(.system(size: 10.5)).foregroundColor(Color(hex: 0xFFC7BF)).lineLimit(3)
                     }
                     .padding(.horizontal, 9).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: 0x731F1F, opacity: 0.55)))
@@ -92,7 +117,7 @@ struct NewAgentView: View {
             }
             .padding(.horizontal, 14).padding(.bottom, 14)
         }
-        .frame(width: 396, height: 566)
+        .frame(width: 424, height: 566)
         .glassWindowChrome(opacity: 0.96)
         .onAppear(perform: loadInitialState)
         .onChange(of: selectedFolderPath) { _ in
@@ -365,51 +390,111 @@ struct NewAgentView: View {
         }
     }
 
-    private var modeSelector: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            sectionLabel("啟動方式")
-            HStack(spacing: 8) {
-                modeChip(.backgroundBuiltIn, title: "背景直接啟動", icon: "sparkles", subtitle: "免裝 tmux · 關閉即回收")
-                modeChip(.terminalWindow, title: "開終端機視窗", icon: "terminal", subtitle: "另開 Terminal 分頁")
-            }
-        }
-    }
-
-    private func modeChip(_ mode: AgentLaunchMode, title: String, icon: String, subtitle: String) -> some View {
-        let selected = (selectedMode == mode)
-        return Button(action: { selectedMode = mode }) {
+    private var protocolInfoBanner: some View {
+        let info = selectedProtocolInfo
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Image(systemName: icon).font(.system(size: 10.5)).foregroundColor(selected ? Color(hex: 0x73E6A6) : .white.opacity(0.55))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundColor(.white)
-                    Text(subtitle).font(.system(size: 9)).foregroundColor(.white.opacity(0.50)).lineLimit(1)
-                }
-                Spacer(minLength: 0)
+                Image(systemName: "sparkles")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color(hex: 0x5CE1E6))
+                Text("預設以結構化協定啟動")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(.white)
+                Spacer(minLength: 4)
+                Text(info.badge)
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Color(hex: 0x8EF2F7))
+                    .padding(.horizontal, 6.5).padding(.vertical, 2)
+                    .glassPill(fill: Color(hex: 0x5CE1E6, opacity: 0.16), stroke: Color(hex: 0x5CE1E6, opacity: 0.48), lineWidth: 0.8)
             }
-            .padding(.horizontal, 9).padding(.vertical, 6)
-            .glassBox(radius: 8, fill: selected ? Color(hex: 0x38B87A, opacity: 0.22) : Color.white.opacity(0.05), stroke: selected ? Color(hex: 0x59E099, opacity: 0.85) : Color.white.opacity(0.12))
-        }.buttonStyle(.plain)
+            Text("\(info.summary)；首次 OAuth 登入或需使用 /login、/mcp、/resume 原生選單，請改用「終端模式 (PTY)」。")
+                .font(.system(size: 9.5))
+                .foregroundColor(.white.opacity(0.62))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7.5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassBox(radius: 8, fill: Color(hex: 0x163945, opacity: 0.36), stroke: Color(hex: 0x5CE1E6, opacity: 0.35), lineWidth: 0.8)
     }
 
     private var footerButtons: some View {
-        HStack {
-            Spacer()
+        let disabled = selectedFolderPath.isEmpty || isLaunching
+        return HStack(spacing: 6) {
             Button(action: onClose) {
-                Text("取消").font(.system(size: 11.5, weight: .medium)).foregroundColor(.white.opacity(0.75))
-                    .padding(.horizontal, 12).padding(.vertical, 6)
+                Text("取消").font(.system(size: 11, weight: .medium)).foregroundColor(.white.opacity(0.75))
+                    .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.08)))
             }.buttonStyle(.plain)
 
-            Button(action: launchAgent) {
-                HStack(spacing: 5) {
-                    if isLaunching { ProgressView().controlSize(.mini).scaleEffect(0.75) }
-                    else { Image(systemName: selectedResumeSessionId == nil ? "play.fill" : "clock.arrow.circlepath").font(.system(size: 9.5)) }
-                    Text(isLaunching ? "啟動中..." : (selectedResumeSessionId == nil ? "啟動 Agent" : "接續對話"))
-                        .font(.system(size: 11.5, weight: .bold))
+            Spacer(minLength: 4)
+
+            Button(action: { launchAgent(via: .managedPTY) }) {
+                HStack(spacing: 4) {
+                    if launchingTarget == .managedPTY {
+                        ProgressView().controlSize(.mini).scaleEffect(0.7)
+                    } else {
+                        Image(systemName: "terminal").font(.system(size: 9.5, weight: .semibold))
+                    }
+                    Text(launchingTarget == .managedPTY ? "啟動中..." : "終端模式 (PTY)")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .lineLimit(1)
                 }
-                .foregroundColor(.white).padding(.horizontal, 14).padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selectedFolderPath.isEmpty || isLaunching ? Color.white.opacity(0.18) : Color(hex: 0x409EFF)))
-            }.buttonStyle(.plain).disabled(selectedFolderPath.isEmpty || isLaunching)
+                .foregroundColor(disabled ? .white.opacity(0.4) : .white.opacity(0.9))
+                .padding(.horizontal, 9.5).padding(.vertical, 6)
+                .glassBox(
+                    radius: 8,
+                    fill: Color.white.opacity(disabled ? 0.05 : 0.11),
+                    stroke: Color.white.opacity(disabled ? 0.08 : 0.24),
+                    lineWidth: 0.9
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+            .help("以內建終端模式（PTY）啟動，保留 CLI 原生互動畫面，適合首次 OAuth 登入或 /login、/mcp、/resume 選單")
+
+            Button(action: { launchAgent(via: .terminalWindow) }) {
+                Group {
+                    if launchingTarget == .terminalWindow {
+                        ProgressView().controlSize(.mini).scaleEffect(0.7)
+                    } else {
+                        Image(systemName: "macwindow").font(.system(size: 10.5, weight: .semibold))
+                    }
+                }
+                .foregroundColor(disabled ? .white.opacity(0.35) : .white.opacity(0.78))
+                .frame(width: 28, height: 27)
+                .glassBox(
+                    radius: 8,
+                    fill: Color.white.opacity(disabled ? 0.04 : 0.09),
+                    stroke: Color.white.opacity(disabled ? 0.07 : 0.20),
+                    lineWidth: 0.8
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+            .help("另開外部 Terminal.app 視窗啟動")
+
+            Button(action: { launchAgent(via: .structured) }) {
+                HStack(spacing: 5) {
+                    if launchingTarget == .structured {
+                        ProgressView().controlSize(.mini).scaleEffect(0.75)
+                    } else {
+                        Image(systemName: selectedResumeSessionId == nil ? "sparkles" : "clock.arrow.circlepath")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    Text(launchingTarget == .structured ? "啟動中..." : (selectedResumeSessionId == nil ? "啟動 Agent" : "接續對話"))
+                        .font(.system(size: 11, weight: .bold))
+                        .lineLimit(1)
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 12.5).padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(disabled ? Color.white.opacity(0.18) : Color(hex: 0x409EFF))
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+            .help("預設以結構化協定啟動（即時串流對話與原生 Allow/Deny 權限確認）")
         }
     }
 
@@ -466,22 +551,66 @@ struct NewAgentView: View {
         if panel.runModal() == .OK, let url = panel.url { selectedFolderPath = url.path; errorMessage = nil }
     }
 
-    private func launchAgent() {
-        guard !selectedFolderPath.isEmpty, !isLaunching else { return }
-        isLaunching = true; errorMessage = nil
-        let request = AgentLaunchRequest(
-            providerId: selectedProviderId,
-            directoryPath: selectedFolderPath,
-            mode: selectedMode,
-            model: effectiveLaunchModel,
-            resumeSessionId: selectedResumeSessionId
-        )
-        Task.detached(priority: .userInitiated) {
-            let result = AgentLauncher.launch(request)
-            await MainActor.run {
-                isLaunching = false
-                if result.success { RecentFoldersStore.record(request.directoryPath); onLaunched() }
-                else { errorMessage = result.errorMessage ?? "啟動失敗" }
+    private func launchAgent(via target: LaunchTarget) {
+        let folder = selectedFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !folder.isEmpty, !isLaunching else { return }
+        launchingTarget = target
+        errorMessage = nil
+
+        let providerId = selectedProviderId
+        let model = effectiveLaunchModel
+        let resumeSessionId = selectedResumeSessionId
+
+        switch target {
+        case .structured:
+            Task.detached(priority: .userInitiated) {
+                do {
+                    let snapshot = try await StructuredWorkerRegistry.shared.spawn(
+                        providerId: providerId,
+                        directoryPath: folder,
+                        model: model,
+                        initialPrompt: nil,
+                        ownerPid: nil,
+                        resumeSessionId: resumeSessionId
+                    )
+                    await MainActor.run {
+                        launchingTarget = nil
+                        RecentFoldersStore.record(folder)
+                        if let model {
+                            AgentModelCatalog.recordCustomModel(model, for: providerId)
+                            AgentModelOverrideStore.shared.setModel(model, for: snapshot.id)
+                        }
+                        onLaunched(.structured(snapshot))
+                    }
+                } catch {
+                    let message = error.localizedDescription
+                    await MainActor.run {
+                        launchingTarget = nil
+                        errorMessage = message.isEmpty ? "結構化協定啟動失敗" : message
+                    }
+                }
+            }
+
+        case .managedPTY, .terminalWindow:
+            let request = AgentLaunchRequest(
+                providerId: providerId,
+                directoryPath: folder,
+                mode: target == .managedPTY ? .backgroundBuiltIn : .terminalWindow,
+                model: model,
+                ownerPid: nil,
+                resumeSessionId: resumeSessionId
+            )
+            Task.detached(priority: .userInitiated) {
+                let result = AgentLauncher.launch(request)
+                await MainActor.run {
+                    launchingTarget = nil
+                    if result.success {
+                        RecentFoldersStore.record(request.directoryPath)
+                        onLaunched(target == .managedPTY ? .legacyPTY(pid: result.launchedPid) : .terminalWindow)
+                    } else {
+                        errorMessage = result.errorMessage ?? "啟動失敗"
+                    }
+                }
             }
         }
     }

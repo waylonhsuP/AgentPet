@@ -244,7 +244,7 @@ public final class AgentMonitor: ObservableObject {
         return true
     }
 
-    private func refreshDisplayList(now: Date = Date()) {
+    public func refreshDisplayList(now: Date = Date()) {
         hookOverrides.removeAll { $0.expiresAt <= now }
         let baseList: [AgentInstance]
         if demoModeEnabled {
