@@ -161,6 +161,10 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         switch providerId.lowercased() {
         case "claude":
             return ClaudeStreamJSONTransport(resumeSessionId: resumeSessionId)
+        case "codex":
+            return CodexAppServerTransport(resumeSessionId: resumeSessionId)
+        case "agy":
+            return AgyACPTransport(resumeSessionId: resumeSessionId)
         default:
             throw WorkerTransportError.unsupportedOperation("Provider '\(providerId)' 尚無對應的結構化 Transport")
         }
