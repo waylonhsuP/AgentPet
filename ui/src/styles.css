@@ -205,7 +205,7 @@ body,
   background: var(--state-idle);
 }
 
-/* ==================== DOCK VIEW ==================== */
+/* ==================== DOCK VIEW (Frameless Floating Pets) ==================== */
 .dock-shell {
   width: 100%;
   height: 100%;
@@ -213,245 +213,240 @@ body,
   display: flex;
   align-items: flex-start;
   justify-content: flex-start;
-}
-
-.dock-container {
-  background: rgba(20, 22, 32, 0.84);
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  border-radius: 18px;
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  padding: 8px 10px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  background: transparent;
   cursor: grab;
-  width: 100%;
 }
 
-.dock-container:active {
+.dock-shell:active {
   cursor: grabbing;
 }
 
-.dock-topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 2px;
-  font-size: 10.5px;
-  color: var(--text-muted);
+.dock-float {
+  display: inline-flex;
+  padding: 4px 6px;
+  background: transparent;
 }
 
-.dock-brand {
-  display: flex;
+.dock-float.vertical {
+  flex-direction: column;
   align-items: center;
   gap: 5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--text-secondary);
 }
 
-.dock-add-btn {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--text-primary);
-  font-size: 15px;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.dock-add-btn:hover {
-  background: rgba(91, 124, 250, 0.35);
-  border-color: rgba(140, 168, 255, 0.6);
+.dock-float.horizontal {
+  flex-direction: row;
+  align-items: flex-end;
+  gap: 6px;
 }
 
 .dock-grid {
   display: grid;
-  gap: 8px;
+  gap: 6px;
+  align-items: end;
 }
 
-.dock-grid.grid3 {
-  grid-template-columns: repeat(3, 84px);
-}
-
-.dock-grid.grid4 {
-  grid-template-columns: repeat(4, 84px);
-}
-
-.dock-grid.horizontal {
-  display: flex;
+.dock-strip {
+  display: inline-flex;
   flex-direction: row;
+  align-items: flex-end;
   flex-wrap: nowrap;
-  gap: 8px;
-}
-
-.dock-empty {
-  width: 184px;
-  padding: 12px 8px;
-  text-align: center;
-  color: var(--text-secondary);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
   gap: 6px;
 }
 
-.buddy-card {
-  position: relative;
-  width: 84px;
-  padding: 6px 4px 5px;
-  border-radius: 13px;
-  border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.04);
+.dock-empty-pet {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+}
+
+.dock-idle-pill {
+  padding: 2.5px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.82);
+  background: rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.buddy-item {
+  width: 96px;
+  padding: 4px 2px;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 3px;
+  background: transparent;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, transform 100ms ease;
 }
 
-.buddy-card:hover {
-  background: rgba(255, 255, 255, 0.11);
-  border-color: rgba(255, 255, 255, 0.2);
-  transform: translateY(-1px);
-}
-
-.buddy-card.waiting {
-  border-color: rgba(251, 191, 36, 0.45);
-  background: rgba(251, 191, 36, 0.08);
-}
-
-.buddy-card.unread {
-  border-color: rgba(255, 69, 58, 0.48);
-}
-
-.buddy-badges {
-  position: absolute;
-  top: 4px;
-  left: 5px;
-  right: 5px;
-  display: flex;
-  justify-content: space-between;
-  pointer-events: none;
-}
-
-.buddy-tag {
-  font-size: 9px;
-  font-weight: 700;
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: rgba(15, 18, 28, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #cbd5e1;
-}
-
-.buddy-tag.mcp {
-  background: rgba(251, 191, 36, 0.24);
-  border-color: rgba(251, 191, 36, 0.55);
-  color: #fde68a;
-}
-
-.buddy-tag.unread-dot {
-  width: 9px;
-  height: 9px;
-  padding: 0;
-  border-radius: 50%;
-  background: var(--unread);
-  border: 1.5px solid rgba(255, 255, 255, 0.9);
-  box-shadow: 0 0 6px rgba(255, 69, 58, 0.8);
-}
-
-.buddy-label {
-  width: 100%;
-  text-align: center;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.buddy-sub {
+.buddy-avatar-wrap {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
+  transition: transform 140ms ease-out;
+  will-change: transform;
+}
+
+.buddy-item:hover .buddy-avatar-wrap {
+  transform: scale(1.08);
+}
+
+.buddy-item:active .buddy-avatar-wrap {
+  transform: scale(0.92);
+  transition-duration: 90ms;
+}
+
+.buddy-corner {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 2;
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 1.1;
+  padding: 1px 4px;
+  border-radius: 999px;
+  pointer-events: none;
+}
+
+.buddy-corner.mcp {
+  background: rgba(20, 22, 32, 0.78);
+  border: 1px solid rgba(251, 191, 36, 0.6);
+  color: #fde68a;
+}
+
+.buddy-corner.approval {
+  background: rgba(245, 158, 11, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  color: #111827;
+}
+
+.buddy-pill {
+  max-width: 92px;
+  padding: 2.5px 7px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
   gap: 4px;
-  font-size: 9.5px;
-  color: var(--text-secondary);
-  width: 100%;
+  background: var(--pill-bg, rgba(0, 0, 0, 0.66));
+  border: var(--pill-border-width, 1px) solid var(--pill-border, rgba(255, 255, 255, 0.22));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.buddy-item:hover .buddy-pill {
+  background: var(--pill-bg-hover, rgba(0, 0, 0, 0.84));
+  border-color: var(--pill-border-hover, rgba(122, 214, 255, 0.95));
+}
+
+.buddy-pill-dot {
+  width: var(--dot-size, 5px);
+  height: var(--dot-size, 5px);
+  border-radius: 50%;
+  background: var(--dot-color, #a6b8d9);
+  flex-shrink: 0;
+}
+
+.buddy-pill-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: #ffffff;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  line-height: 1.25;
 }
 
-/* Context Menu */
-.context-menu {
-  position: fixed;
-  z-index: 9999;
-  min-width: 168px;
-  padding: 5px;
-  border-radius: 11px;
-  background: rgba(22, 24, 36, 0.97);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
-  backdrop-filter: blur(18px);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.context-menu-item {
-  width: 100%;
-  text-align: left;
-  padding: 6px 9px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--text-primary);
-  font-family: inherit;
-  font-size: 12px;
-  cursor: pointer;
-  display: flex;
+/* Add Agent Pill (grid3 / grid4) */
+.dock-add-pill {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.context-menu-item:hover {
-  background: rgba(91, 124, 250, 0.25);
-}
-
-.context-menu-item.danger {
-  color: #fca5a5;
-}
-
-.context-menu-item.danger:hover {
-  background: rgba(239, 68, 68, 0.25);
-}
-
-.context-menu-sep {
-  height: 1px;
-  background: rgba(255, 255, 255, 0.1);
-  margin: 3px 4px;
-}
-
-.context-menu-sub {
-  padding: 4px 6px 2px;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(0, 0, 0, 0.48);
+  color: rgba(255, 255, 255, 0.82);
+  font-family: inherit;
   font-size: 10px;
   font-weight: 600;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  cursor: pointer;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: transform 140ms ease-out, background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.dock-add-pill:hover {
+  transform: scale(1.05);
+  background: rgba(0, 0, 0, 0.78);
+  border-color: rgba(122, 214, 255, 0.95);
+  color: #ffffff;
+}
+
+.dock-add-plus {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* Add Agent Circle (horizontal strip) */
+.dock-add-circle-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 2px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.dock-add-circle {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.82);
+  background: rgba(0, 0, 0, 0.48);
+  border: 1.1px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: transform 140ms ease-out, background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.dock-add-circle-label {
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.7);
+  background: rgba(0, 0, 0, 0.44);
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.dock-add-circle-wrap:hover .dock-add-circle {
+  transform: scale(1.1);
+  background: rgba(0, 0, 0, 0.78);
+  border-color: rgba(122, 214, 255, 0.95);
+  color: #ffffff;
+}
+
+.dock-add-circle-wrap:hover .dock-add-circle-label {
+  background: rgba(0, 0, 0, 0.74);
+  color: rgba(255, 255, 255, 0.95);
 }
 
 /* ==================== CHAT VIEW ==================== */

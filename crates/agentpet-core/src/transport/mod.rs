@@ -139,6 +139,39 @@ pub fn windows_executable_candidates(name: &str, pathext: Option<&str>) -> Vec<S
     candidates
 }
 
+/// Returns common Windows user-space CLI installation directories to check after `PATH`
+/// (`%LOCALAPPDATA%\agy\bin`, `%APPDATA%\npm`, `%USERPROFILE%\.local\bin`, `%USERPROFILE%\.cargo\bin`),
+/// deduplicated case-insensitively.
+pub fn windows_fallback_search_dirs(
+    local_app_data: Option<&std::ffi::OsStr>,
+    app_data: Option<&std::ffi::OsStr>,
+    user_profile: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut raw: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = local_app_data.filter(|v| !v.is_empty()) {
+        raw.push(PathBuf::from(dir).join("agy").join("bin"));
+    }
+    if let Some(dir) = app_data.filter(|v| !v.is_empty()) {
+        raw.push(PathBuf::from(dir).join("npm"));
+    }
+    if let Some(dir) = user_profile.filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(dir);
+        raw.push(base.join(".local").join("bin"));
+        raw.push(base.join(".cargo").join("bin"));
+    }
+
+    let mut deduped: Vec<PathBuf> = Vec::new();
+    for dir in raw {
+        let exists = deduped
+            .iter()
+            .any(|d| d.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()));
+        if !exists {
+            deduped.push(dir);
+        }
+    }
+    deduped
+}
+
 /// Cross-platform executable resolver checking `PATH` and common macOS/Windows install locations.
 pub fn resolve_executable(name: &str) -> Option<PathBuf> {
     let trimmed = name.trim();
@@ -189,6 +222,25 @@ pub fn resolve_executable(name: &str) -> Option<PathBuf> {
             home.join(".cargo/bin"),
         ] {
             if !search_dirs.contains(&extra) {
+                search_dirs.push(extra);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let extra_dirs = windows_fallback_search_dirs(
+            std::env::var_os("LOCALAPPDATA").as_deref(),
+            std::env::var_os("APPDATA").as_deref(),
+            std::env::var_os("USERPROFILE").as_deref(),
+        );
+        for extra in extra_dirs {
+            let already_present = search_dirs.iter().any(|existing| {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&extra.to_string_lossy())
+            });
+            if !already_present {
                 search_dirs.push(extra);
             }
         }

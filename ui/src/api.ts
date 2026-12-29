@@ -174,6 +174,10 @@ export async function resizeDockWindow(width: number, height: number): Promise<v
   await invoke("resize_dock_window", { width, height });
 }
 
+export async function showAgentContextMenu(pid: number): Promise<void> {
+  await invoke("show_agent_context_menu", { pid });
+}
+
 export function onAgentsUpdated(cb: (agents: AgentSummary[]) => void): Promise<UnlistenFn> {
   return listen<AgentSummary[]>("agents-updated", (e) => cb(e.payload));
 }
