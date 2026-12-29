@@ -53,9 +53,17 @@ public final class AgentMonitor: ObservableObject {
         func set(_ newValue: [AgentInstance]) { lock.lock(); value = newValue; lock.unlock() }
     }
 
+    private final class ObserverTokenBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var token: UUID?
+        func set(_ newToken: UUID?) { lock.lock(); token = newToken; lock.unlock() }
+        func take() -> UUID? { lock.lock(); defer { lock.unlock() }; let t = token; token = nil; return t }
+    }
+
     private var avatarByAgentId: [String: PetAvatar] = [:]
     private var unreadTracker = UnreadStateTracker()
     private let snapshotBox = AgentsSnapshotBox()
+    private let observerTokenBox = ObserverTokenBox()
 
     /// Thread-safe snapshot of the most recently published agents list for background control-plane queries.
     public nonisolated func currentAgentsSnapshot() -> [AgentInstance] {
@@ -74,6 +82,18 @@ public final class AgentMonitor: ObservableObject {
         self.pollInterval = pollInterval
         self.avatarStyleMode = UserDefaults.standard.string(forKey: Self.avatarStyleModeKey).flatMap(AvatarStyleMode.init(rawValue:)) ?? .mixed
         self.dockLayoutMode = UserDefaults.standard.string(forKey: Self.dockLayoutModeKey).flatMap(DockLayoutMode.init(rawValue:)) ?? .grid3
+        let token = StructuredWorkerRegistry.shared.addChangeObserver { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshDisplayList()
+            }
+        }
+        observerTokenBox.set(token)
+    }
+
+    deinit {
+        if let token = observerTokenBox.take() {
+            StructuredWorkerRegistry.shared.removeChangeObserver(token)
+        }
     }
 
     public func start() {
@@ -198,7 +218,8 @@ public final class AgentMonitor: ObservableObject {
     @discardableResult
     public func terminateAgent(_ agent: AgentInstance, force: Bool = false) -> Bool {
         guard !agent.isDemo, agent.pid > 1, agent.pid != ProcessInfo.processInfo.processIdentifier else { return false }
-        let terminatedManaged = ManagedPTYManager.shared.terminate(pid: agent.pid, force: force)
+        let terminatedStructured = StructuredWorkerRegistry.shared.stopSync(pid: agent.pid, force: force)
+        let terminatedManaged = terminatedStructured || ManagedPTYManager.shared.terminate(pid: agent.pid, force: force)
         if !terminatedManaged {
             guard Darwin.kill(agent.pid, force ? SIGKILL : SIGTERM) == 0 else { return false }
         }
@@ -214,7 +235,15 @@ public final class AgentMonitor: ObservableObject {
 
     private func refreshDisplayList(now: Date = Date()) {
         hookOverrides.removeAll { $0.expiresAt <= now }
-        let baseList = demoModeEnabled ? Self.demoAgents(now: now) : liveAgents
+        let baseList: [AgentInstance]
+        if demoModeEnabled {
+            baseList = Self.demoAgents(now: now)
+        } else {
+            let structured = StructuredWorkerRegistry.shared.activeAgentInstances()
+            let structuredPids = Set(structured.map(\.pid))
+            let combined = structured + liveAgents.filter { !structuredPids.contains($0.pid) }
+            baseList = combined.sorted { $0.providerId != $1.providerId ? $0.providerId < $1.providerId : $0.pid < $1.pid }
+        }
         let activeIds = Set(baseList.map(\.id))
         avatarByAgentId = avatarByAgentId.filter { activeIds.contains($0.key) }
         if !demoModeEnabled { unreadTracker.prune(keeping: activeIds) }

@@ -139,6 +139,7 @@ public final class AgentControlService: @unchecked Sendable {
         public var maxWaitTimeoutSeconds: TimeInterval
         public var defaultWaitTimeoutSeconds: TimeInterval
         public var allowedProviders: Set<String>
+        public var workerBackend: WorkerBackendMode
 
         public var maxManagedSessions: Int {
             get { maxWorkersPerManager }
@@ -153,7 +154,8 @@ public final class AgentControlService: @unchecked Sendable {
             minWaitTimeoutSeconds: TimeInterval = 5.0,
             maxWaitTimeoutSeconds: TimeInterval = 300.0,
             defaultWaitTimeoutSeconds: TimeInterval = 120.0,
-            allowedProviders: Set<String> = ["claude", "codex", "agy"]
+            allowedProviders: Set<String> = ["claude", "codex", "agy"],
+            workerBackend: WorkerBackendMode = WorkerBackendMode.fromEnvironment()
         ) {
             self.maxWorkersPerManager = maxWorkersPerManager
             self.spawnReadyTimeoutSeconds = spawnReadyTimeoutSeconds
@@ -163,6 +165,7 @@ public final class AgentControlService: @unchecked Sendable {
             self.maxWaitTimeoutSeconds = maxWaitTimeoutSeconds
             self.defaultWaitTimeoutSeconds = defaultWaitTimeoutSeconds
             self.allowedProviders = allowedProviders
+            self.workerBackend = workerBackend
         }
     }
 
@@ -181,6 +184,7 @@ public final class AgentControlService: @unchecked Sendable {
         public var isProcessAlive: @Sendable (Int32) -> Bool
         public var resolveAncestors: @Sendable (Int32) -> [Int32]
         public var currentProcessPid: @Sendable () -> Int32
+        public var structuredRegistry: StructuredWorkerRegistry?
 
         public init(
             listMonitorAgents: @escaping @Sendable () -> [AgentInstance],
@@ -208,7 +212,8 @@ public final class AgentControlService: @unchecked Sendable {
             },
             currentProcessPid: @escaping @Sendable () -> Int32 = {
                 ProcessInfo.processInfo.processIdentifier
-            }
+            },
+            structuredRegistry: StructuredWorkerRegistry? = nil
         ) {
             self.listMonitorAgents = listMonitorAgents
             self.triggerScan = triggerScan
@@ -224,6 +229,7 @@ public final class AgentControlService: @unchecked Sendable {
             self.isProcessAlive = isProcessAlive
             self.resolveAncestors = resolveAncestors
             self.currentProcessPid = currentProcessPid
+            self.structuredRegistry = structuredRegistry
         }
 
         public static func live(monitor: AgentMonitor) -> Dependencies {
@@ -278,7 +284,8 @@ public final class AgentControlService: @unchecked Sendable {
                 },
                 loadHistory: { agent, limit in
                     ChatTranscriptReader.loadHistory(for: agent, maxMessages: limit)
-                }
+                },
+                structuredRegistry: .shared
             )
         }
     }
@@ -351,7 +358,7 @@ public final class AgentControlService: @unchecked Sendable {
     // MARK: - GET /agents
 
     private func handleListAgents() -> LocalHTTPResponse {
-        let managedSessions = deps.activeManagedSessions()
+        let managedSessions = allManagedSessions()
         var ownerByPid: [Int32: Int32] = [:]
         for session in managedSessions {
             if let owner = session.ownerPid {
@@ -361,6 +368,26 @@ public final class AgentControlService: @unchecked Sendable {
 
         let agents = resolvedAgents()
         let items = agents.map { agent -> AgentDTO in
+            if let structured = deps.structuredRegistry?.snapshot(for: agent.pid) {
+                let waiting = structured.isWaitingApproval
+                let effectiveState = waiting ? "waiting_approval" : structured.state.rawValue
+                let detail = structured.pendingApproval.map { "等待確認：\($0.title)" } ?? structured.statusDetail
+                return AgentDTO(
+                    pid: structured.pid,
+                    providerId: structured.providerId,
+                    cwd: structured.cwd,
+                    projectLabel: CwdResolver.projectLabel(for: structured.cwd, fallbackPid: structured.pid),
+                    state: effectiveState,
+                    statusDetail: detail,
+                    isManagedPTY: true,
+                    isWaitingApproval: waiting,
+                    ownerPid: structured.ownerPid,
+                    lastActivity: Self.formatISO8601(structured.lastActivity),
+                    transportMode: "structured",
+                    pendingApproval: structured.pendingApproval
+                )
+            }
+
             let isManaged = deps.isManagedPTY(agent.pid)
             let screen = isManaged ? deps.captureVisibleScreen(agent.pid) : nil
             let liveActivity = screen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
@@ -398,7 +425,9 @@ public final class AgentControlService: @unchecked Sendable {
                 isManagedPTY: isManaged,
                 isWaitingApproval: waitingApproval,
                 ownerPid: ownerByPid[agent.pid],
-                lastActivity: agent.lastActivity.map(Self.formatISO8601)
+                lastActivity: agent.lastActivity.map(Self.formatISO8601),
+                transportMode: isManaged ? "pty" : "external",
+                pendingApproval: nil
             )
         }
 
@@ -432,7 +461,7 @@ public final class AgentControlService: @unchecked Sendable {
 
         let managerPid = resolveManagerPid(from: request, bodyCallerPid: body.callerPid)
         if let managerPid {
-            let managerWorkerCount = deps.activeManagedSessions().filter { $0.ownerPid == managerPid }.count
+            let managerWorkerCount = allManagedSessions().filter { $0.ownerPid == managerPid }.count
             guard managerWorkerCount < configuration.maxWorkersPerManager else {
                 return .error(
                     429,
@@ -443,12 +472,64 @@ public final class AgentControlService: @unchecked Sendable {
             }
         }
 
+        let effectiveBackend: WorkerBackendMode
+        if let rawBackend = body.backend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let parsed = WorkerBackendMode(rawValue: rawBackend) {
+            effectiveBackend = parsed
+        } else {
+            effectiveBackend = configuration.workerBackend
+        }
+
+        let trimmedPrompt = body.initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // Structured protocol backend (default in live mode when a StructuredWorkerRegistry is attached).
+        if effectiveBackend == .structured, let registry = deps.structuredRegistry {
+            let spawnRes = registry.spawnSync(
+                providerId: providerId,
+                directoryPath: expandedDir,
+                model: body.model,
+                initialPrompt: trimmedPrompt.isEmpty ? nil : trimmedPrompt,
+                ownerPid: managerPid,
+                resumeSessionId: body.resumeSessionId
+            )
+            switch spawnRes {
+            case .failure(let error):
+                return .error(
+                    500,
+                    "Internal Server Error",
+                    code: "spawn_failed",
+                    message: error.localizedDescription
+                )
+            case .success(let snapshot):
+                clearTerminated(pid: snapshot.pid)
+                deps.triggerScan()
+                let waiting = snapshot.isWaitingApproval
+                let stateStr = waiting ? "waiting_approval" : snapshot.state.rawValue
+                let response = SpawnResponse(
+                    ok: true,
+                    pid: snapshot.pid,
+                    sessionId: snapshot.sessionId,
+                    cliSessionId: snapshot.cliSessionId,
+                    ownerPid: managerPid,
+                    state: stateStr,
+                    promptSent: !trimmedPrompt.isEmpty,
+                    needsHumanApproval: waiting ? true : nil,
+                    interactivePrompt: nil,
+                    screenExcerpt: nil,
+                    transportMode: "structured",
+                    pendingApproval: snapshot.pendingApproval
+                )
+                return .encodable(200, "OK", response)
+            }
+        }
+
         let launchRequest = AgentLaunchRequest(
             providerId: providerId,
             directoryPath: expandedDir,
             mode: .backgroundBuiltIn,
             model: body.model,
-            ownerPid: managerPid
+            ownerPid: managerPid,
+            resumeSessionId: body.resumeSessionId
         )
         let launchResult = deps.launchAgent(launchRequest)
         guard launchResult.success, let pid = launchResult.launchedPid else {
@@ -465,7 +546,6 @@ public final class AgentControlService: @unchecked Sendable {
         clearTerminated(pid: pid)
         deps.triggerScan()
 
-        let trimmedPrompt = body.initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if trimmedPrompt.isEmpty {
             let initialScreen = deps.captureVisibleScreen(pid)
             let initialActivity = initialScreen.map { TerminalInputInjector.parsePaneActivity(paneTail: $0) }
@@ -653,6 +733,24 @@ public final class AgentControlService: @unchecked Sendable {
             }
         }
 
+        // Structured worker fast-path (in-memory transport, zero PTY scraping).
+        if let registry = deps.structuredRegistry, let snap = registry.snapshot(for: pid), !snap.exited {
+            if snap.isWaitingApproval {
+                return .error(
+                    409,
+                    "Conflict",
+                    code: "waiting_approval",
+                    message: "Target agent \(pid) is waiting for human approval. Please ask the user to confirm Allow/Deny in AgentPet's desktop UI."
+                )
+            }
+            if let sendError = registry.sendSync(pid: pid, prompt: trimmed) {
+                return .error(500, "Internal Server Error", code: "send_failed", message: sendError)
+            }
+            deps.triggerScan()
+            let payload = SendResponse(ok: true, pid: pid, channel: "structured-\(snap.providerId)")
+            return .encodable(200, "OK", payload)
+        }
+
         let channel: ChatDeliveryChannel
         if let managed = deps.activeManagedSessions().first(where: { $0.pid == pid }) {
             channel = .managedPTY(pid: managed.pid, sessionId: managed.sessionId)
@@ -698,12 +796,47 @@ public final class AgentControlService: @unchecked Sendable {
     // MARK: - GET /agents/{pid}/output
 
     private func handleReadOutput(pid: Int32, request: LocalHookServer.ParsedHTTPRequest) -> LocalHTTPResponse {
+        let rawLimit = request.queryItems["limit"].flatMap(Int.init) ?? 15
+        let limit = min(max(rawLimit, 1), 200)
+
+        // Structured worker fast-path: serve directly from the worker's in-memory message cache
+        // (zero `.jsonl` guessing and zero cross-session bleed).
+        if let snap = deps.structuredRegistry?.snapshot(for: pid), !snap.exited {
+            var allMessages = snap.messages
+            let streaming = snap.streamingText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !streaming.isEmpty {
+                allMessages.append(ChatMessage(role: .assistant, text: streaming, timestamp: snap.lastActivity))
+            }
+            let dtoMessages = allMessages.suffix(limit).map { msg in
+                TranscriptMessageDTO(
+                    role: msg.role.rawValue,
+                    text: msg.text,
+                    toolName: msg.toolName,
+                    timestamp: msg.timestamp.map(Self.formatISO8601)
+                )
+            }
+            let effectiveState = snap.isWaitingApproval ? "waiting_approval" : snap.state.rawValue
+            let response = AgentOutputResponse(
+                ok: true,
+                pid: snap.pid,
+                providerId: snap.providerId,
+                state: effectiveState,
+                sessionId: snap.cliSessionId ?? snap.sessionId,
+                currentModel: snap.model,
+                messages: dtoMessages,
+                screen: nil,
+                interactivePrompt: nil,
+                liveActivity: nil,
+                transportMode: "structured",
+                pendingApproval: snap.pendingApproval
+            )
+            return .encodable(200, "OK", response)
+        }
+
         guard let agent = resolvedAgents().first(where: { $0.pid == pid }) else {
             return .error(404, "Not Found", code: "agent_not_found", message: "No active agent found with PID \(pid)")
         }
 
-        let rawLimit = request.queryItems["limit"].flatMap(Int.init) ?? 15
-        let limit = min(max(rawLimit, 1), 200)
         let includeScreen = Self.parseBoolQuery(request.queryItems["includeScreen"], defaultValue: true)
 
         let history = deps.loadHistory(agent, limit)
@@ -766,7 +899,9 @@ public final class AgentControlService: @unchecked Sendable {
             messages: messages,
             screen: returnedScreen,
             interactivePrompt: promptDTO,
-            liveActivity: liveActivityDTO
+            liveActivity: liveActivityDTO,
+            transportMode: isManaged ? "pty" : "external",
+            pendingApproval: nil
         )
         return .encodable(200, "OK", response)
     }
@@ -857,7 +992,8 @@ public final class AgentControlService: @unchecked Sendable {
                 statusDetail: eval.statusDetail,
                 isWaitingApproval: eval.isWaitingApproval,
                 lastAssistantMessage: lastAssistantSummary,
-                interactivePrompt: eval.interactivePrompt.map(InteractivePromptDTO.init)
+                interactivePrompt: eval.interactivePrompt.map(InteractivePromptDTO.init),
+                pendingApproval: eval.pendingApproval
             )
         }
 
@@ -874,17 +1010,20 @@ public final class AgentControlService: @unchecked Sendable {
     // MARK: - DELETE /agents/{pid}
 
     private func handleDeleteAgent(pid: Int32, request: LocalHookServer.ParsedHTTPRequest) -> LocalHTTPResponse {
-        guard deps.isManagedPTY(pid) else {
+        let isStructured = deps.structuredRegistry?.isStructuredWorker(pid: pid) == true
+        let isPTY = deps.isManagedPTY(pid)
+
+        guard isStructured || isPTY else {
             return .error(
                 403,
                 "Forbidden",
                 code: "forbidden_unmanaged_pid",
-                message: "Refusing to terminate PID \(pid): only AgentPet-managed PTY workers can be stopped via the control API."
+                message: "Refusing to terminate PID \(pid): only AgentPet-managed workers can be stopped via the control API."
             )
         }
 
         if let managerPid = resolveManagerPid(from: request, bodyCallerPid: nil) {
-            let session = deps.activeManagedSessions().first(where: { $0.pid == pid })
+            let session = allManagedSessions().first(where: { $0.pid == pid })
             guard let ownerPid = session?.ownerPid else {
                 return .error(
                     403,
@@ -904,7 +1043,12 @@ public final class AgentControlService: @unchecked Sendable {
         }
 
         let force = Self.parseBoolQuery(request.queryItems["force"], defaultValue: false)
-        let terminated = deps.terminateManagedPTY(pid, force)
+        let terminated: Bool
+        if isStructured, let registry = deps.structuredRegistry {
+            terminated = registry.stopSync(pid: pid, force: force)
+        } else {
+            terminated = deps.terminateManagedPTY(pid, force)
+        }
         if terminated {
             markTerminated(pid: pid)
             deps.onAgentTerminated(pid)
@@ -916,6 +1060,15 @@ public final class AgentControlService: @unchecked Sendable {
     }
 
     // MARK: - Internal Helpers
+
+    private func allManagedSessions() -> [ManagedSessionSummary] {
+        var combined: [ManagedSessionSummary] = deps.structuredRegistry?.activeSessionSummaries() ?? []
+        var seen = Set(combined.map(\.pid))
+        for session in deps.activeManagedSessions() where seen.insert(session.pid).inserted {
+            combined.append(session)
+        }
+        return combined
+    }
 
     private func markTerminated(pid: Int32, now: Date = Date()) {
         terminatedLock.lock()
@@ -946,9 +1099,64 @@ public final class AgentControlService: @unchecked Sendable {
         let isWaitingApproval: Bool
         let isTerminal: Bool
         let interactivePrompt: InteractivePromptSnapshot?
+        let pendingApproval: ApprovalRequest?
     }
 
     private func evaluateWaitTarget(pid: Int32, agent: AgentInstance?) -> WaitEvaluation {
+        if let structured = deps.structuredRegistry?.snapshot(for: pid) {
+            let syntheticAgent = agent ?? structured.toAgentInstance()
+            if structured.exited {
+                return WaitEvaluation(
+                    pid: pid,
+                    agent: syntheticAgent,
+                    state: "exited",
+                    reason: "exited",
+                    statusDetail: structured.statusDetail,
+                    isWaitingApproval: false,
+                    isTerminal: true,
+                    interactivePrompt: nil,
+                    pendingApproval: nil
+                )
+            }
+            if structured.isWaitingApproval {
+                return WaitEvaluation(
+                    pid: pid,
+                    agent: syntheticAgent,
+                    state: "waiting_approval",
+                    reason: "waiting_approval",
+                    statusDetail: structured.pendingApproval.map { "等待確認：\($0.title)" } ?? structured.statusDetail,
+                    isWaitingApproval: true,
+                    isTerminal: true,
+                    interactivePrompt: nil,
+                    pendingApproval: structured.pendingApproval
+                )
+            }
+            if structured.state == .idle {
+                return WaitEvaluation(
+                    pid: pid,
+                    agent: syntheticAgent,
+                    state: AgentState.idle.rawValue,
+                    reason: "completed",
+                    statusDetail: structured.statusDetail,
+                    isWaitingApproval: false,
+                    isTerminal: true,
+                    interactivePrompt: nil,
+                    pendingApproval: nil
+                )
+            }
+            return WaitEvaluation(
+                pid: pid,
+                agent: syntheticAgent,
+                state: structured.state.rawValue,
+                reason: "in_progress",
+                statusDetail: structured.statusDetail,
+                isWaitingApproval: false,
+                isTerminal: false,
+                interactivePrompt: nil,
+                pendingApproval: nil
+            )
+        }
+
         let isManaged = deps.isManagedPTY(pid)
         if agent == nil && !isManaged && !deps.isProcessAlive(pid) {
             return WaitEvaluation(
@@ -959,7 +1167,8 @@ public final class AgentControlService: @unchecked Sendable {
                 statusDetail: "進程已結束",
                 isWaitingApproval: false,
                 isTerminal: true,
-                interactivePrompt: nil
+                interactivePrompt: nil,
+                pendingApproval: nil
             )
         }
 
@@ -977,7 +1186,8 @@ public final class AgentControlService: @unchecked Sendable {
                 statusDetail: detail,
                 isWaitingApproval: true,
                 isTerminal: true,
-                interactivePrompt: liveActivity?.interactivePrompt
+                interactivePrompt: liveActivity?.interactivePrompt,
+                pendingApproval: nil
             )
         }
 
@@ -990,7 +1200,8 @@ public final class AgentControlService: @unchecked Sendable {
                 statusDetail: agent?.statusDetail ?? "回合完成",
                 isWaitingApproval: false,
                 isTerminal: true,
-                interactivePrompt: nil
+                interactivePrompt: nil,
+                pendingApproval: nil
             )
         }
 
@@ -1004,29 +1215,32 @@ public final class AgentControlService: @unchecked Sendable {
             statusDetail: detail,
             isWaitingApproval: false,
             isTerminal: false,
-            interactivePrompt: nil
+            interactivePrompt: nil,
+            pendingApproval: nil
         )
     }
 
     private func resolvedAgents() -> [AgentInstance] {
         let terminatedPids = activeTerminatedPids()
+        let structuredSnapshots = (deps.structuredRegistry?.activeSnapshots() ?? [])
+            .filter { !terminatedPids.contains($0.pid) }
+        var list: [AgentInstance] = structuredSnapshots.map { $0.toAgentInstance() }
+        var seenPids = Set(list.map(\.pid))
+
         let managedSessions = deps.activeManagedSessions().filter { !terminatedPids.contains($0.pid) }
         let managedByPid = Dictionary(uniqueKeysWithValues: managedSessions.map { ($0.pid, $0) })
 
-        var list: [AgentInstance] = deps.listMonitorAgents()
-            .filter { !terminatedPids.contains($0.pid) }
-            .map { agent in
-                guard let session = managedByPid[agent.pid],
-                      let cliSid = session.cliSessionId,
-                      !cliSid.isEmpty,
-                      agent.providerId.lowercased() == "claude",
-                      ClaudeAgentProvider.explicitSessionId(args: agent.launchArgs) == nil else {
-                    return agent
-                }
+        for agent in deps.listMonitorAgents() where !terminatedPids.contains(agent.pid) && !seenPids.contains(agent.pid) {
+            seenPids.insert(agent.pid)
+            if let session = managedByPid[agent.pid],
+               let cliSid = session.cliSessionId,
+               !cliSid.isEmpty,
+               agent.providerId.lowercased() == "claude",
+               ClaudeAgentProvider.explicitSessionId(args: agent.launchArgs) == nil {
                 let enrichedArgs = agent.launchArgs.isEmpty
                     ? "--session-id \(cliSid)"
                     : "\(agent.launchArgs) --session-id \(cliSid)"
-                return AgentInstance(
+                list.append(AgentInstance(
                     pid: agent.pid,
                     providerId: agent.providerId,
                     cliDisplayName: agent.cliDisplayName,
@@ -1042,9 +1256,11 @@ public final class AgentControlService: @unchecked Sendable {
                     launchArgs: enrichedArgs,
                     hasUnread: agent.hasUnread,
                     isDemo: agent.isDemo
-                )
+                ))
+            } else {
+                list.append(agent)
             }
-        var seenPids = Set(list.map(\.pid))
+        }
 
         for session in managedSessions where !seenPids.contains(session.pid) {
             seenPids.insert(session.pid)
@@ -1121,6 +1337,15 @@ public final class AgentControlService: @unchecked Sendable {
     }
 
     private func lastAssistantExcerpt(for agent: AgentInstance, maxLength: Int = 2000) -> String? {
+        if let snap = deps.structuredRegistry?.snapshot(for: agent.pid) {
+            let candidate = snap.messages.last(where: { $0.role == .assistant })?.text
+                ?? (snap.streamingText.isEmpty ? nil : snap.streamingText)
+            guard let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return nil
+            }
+            return raw.count <= maxLength ? raw : String(raw.prefix(maxLength)) + "…"
+        }
+
         let history = deps.loadHistory(agent, 20)
         guard let last = history.messages.last(where: { $0.role == .assistant }) else { return nil }
         let trimmed = last.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1139,10 +1364,10 @@ public final class AgentControlService: @unchecked Sendable {
 
     /// Resolves the owning manager agent PID from an MCP subprocess `callerPid`.
     /// Walks `resolveAncestors(callerPid)` upward to find the first matching live agent in
-    /// `resolvedAgents()` or `activeManagedSessions()`, falling back to `callerPid` itself.
+    /// `resolvedAgents()` or `allManagedSessions()`, falling back to `callerPid` itself.
     public func resolveManagerPid(for callerPid: Int32) -> Int32 {
         var knownAgentPids = Set(resolvedAgents().map(\.pid))
-        for session in deps.activeManagedSessions() {
+        for session in allManagedSessions() {
             knownAgentPids.insert(session.pid)
         }
         for ancestorPid in deps.resolveAncestors(callerPid) {
@@ -1227,6 +1452,8 @@ public final class AgentControlService: @unchecked Sendable {
         let model: String?
         let initialPrompt: String?
         let callerPid: Int32?
+        let backend: String?
+        let resumeSessionId: String?
     }
 
     private struct SendRequest: Decodable {
@@ -1257,6 +1484,8 @@ public final class AgentControlService: @unchecked Sendable {
         let isWaitingApproval: Bool
         let ownerPid: Int32?
         let lastActivity: String?
+        let transportMode: String?
+        let pendingApproval: ApprovalRequest?
     }
 
     private struct SpawnResponse: Encodable {
@@ -1270,6 +1499,36 @@ public final class AgentControlService: @unchecked Sendable {
         let needsHumanApproval: Bool?
         let interactivePrompt: InteractivePromptDTO?
         let screenExcerpt: String?
+        let transportMode: String?
+        let pendingApproval: ApprovalRequest?
+
+        init(
+            ok: Bool,
+            pid: Int32,
+            sessionId: String,
+            cliSessionId: String?,
+            ownerPid: Int32?,
+            state: String,
+            promptSent: Bool,
+            needsHumanApproval: Bool?,
+            interactivePrompt: InteractivePromptDTO?,
+            screenExcerpt: String?,
+            transportMode: String? = "pty",
+            pendingApproval: ApprovalRequest? = nil
+        ) {
+            self.ok = ok
+            self.pid = pid
+            self.sessionId = sessionId
+            self.cliSessionId = cliSessionId
+            self.ownerPid = ownerPid
+            self.state = state
+            self.promptSent = promptSent
+            self.needsHumanApproval = needsHumanApproval
+            self.interactivePrompt = interactivePrompt
+            self.screenExcerpt = screenExcerpt
+            self.transportMode = transportMode
+            self.pendingApproval = pendingApproval
+        }
     }
 
     private struct SendResponse: Encodable {
@@ -1346,6 +1605,8 @@ public final class AgentControlService: @unchecked Sendable {
         let screen: String?
         let interactivePrompt: InteractivePromptDTO?
         let liveActivity: LiveActivityDTO?
+        let transportMode: String?
+        let pendingApproval: ApprovalRequest?
     }
 
     private struct WaitTargetResultDTO: Encodable {
@@ -1357,6 +1618,7 @@ public final class AgentControlService: @unchecked Sendable {
         let isWaitingApproval: Bool
         let lastAssistantMessage: String?
         let interactivePrompt: InteractivePromptDTO?
+        let pendingApproval: ApprovalRequest?
     }
 
     private struct WaitResponse: Encodable {

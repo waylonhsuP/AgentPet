@@ -23,7 +23,7 @@ public struct AgyAgentProvider: AgentProvider {
         if LogTailReader.ignoredExecutables.contains(commBase) { return false }
 
         let tokens = process.argTokens
-        if tokens.contains("-p") || tokens.contains("--print") { return false }
+        if tokens.contains("-p") || tokens.contains("--print") || tokens.dropFirst().contains("acp") { return false }
         if commBase == "agy" || commBase == "antigravity-cli" { return true }
 
         guard let firstToken = tokens.first else { return false }

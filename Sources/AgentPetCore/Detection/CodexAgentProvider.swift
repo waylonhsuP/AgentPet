@@ -22,11 +22,18 @@ public struct CodexAgentProvider: AgentProvider {
         let ignoredFlags: Set<String> = ["-p", "--print", "--version", "--help"]
         if tokens.contains(where: ignoredFlags.contains) { return false }
 
-        if commBase == "codex" || commBase.hasPrefix("codex-") { return tokens.dropFirst().first != "exec" }
+        let ignoredSubcommands: Set<String> = ["exec", "app-server"]
+        if commBase == "codex" || commBase.hasPrefix("codex-") {
+            guard let sub = tokens.dropFirst().first else { return true }
+            return !ignoredSubcommands.contains(sub)
+        }
 
         guard let firstToken = tokens.first else { return false }
         let firstBase = URL(fileURLWithPath: firstToken).lastPathComponent.lowercased()
-        if firstBase == "codex" || firstBase.hasPrefix("codex-") { return tokens.dropFirst().first != "exec" }
+        if firstBase == "codex" || firstBase.hasPrefix("codex-") {
+            guard let sub = tokens.dropFirst().first else { return true }
+            return !ignoredSubcommands.contains(sub)
+        }
 
         if Self.scriptRuntimes.contains(commBase) || Self.scriptRuntimes.contains(firstBase) {
             for idx in tokens.indices.dropFirst() where !tokens[idx].hasPrefix("-") {
@@ -34,7 +41,7 @@ public struct CodexAgentProvider: AgentProvider {
                 let scriptBase = URL(fileURLWithPath: token).lastPathComponent.lowercased()
                 if scriptBase == "codex" || token.lowercased().contains("@openai/codex") {
                     let nextIdx = tokens.index(after: idx)
-                    return nextIdx >= tokens.endIndex || tokens[nextIdx] != "exec"
+                    return nextIdx >= tokens.endIndex || !ignoredSubcommands.contains(tokens[nextIdx])
                 }
                 break
             }

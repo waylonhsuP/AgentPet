@@ -50,8 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("[AgentPet] 啟動完成（每 2 秒掃描 claude / codex / agy）")
         print("[AgentPet] Hook Unix Socket: \(hookServer.socketPath)")
         if hookServer.httpPort > 0 {
-            print("[AgentPet] Hook HTTP API:    http://127.0.0.1:\(hookServer.httpPort)/event")
-            print("[AgentPet] Control HTTP API: http://127.0.0.1:\(hookServer.httpPort)/agents")
+            print("[AgentPet] Hook HTTP API:    http://127.0.0.1:\(hookServer.httpPort)/event (/hooks/claude, /hooks/agy)")
+            print("[AgentPet] Control HTTP API: http://127.0.0.1:\(hookServer.httpPort)/agents (backend: \(controlService.configuration.workerBackend.rawValue))")
         }
         if let tokenPath = hookServer.controlTokenPath {
             print("[AgentPet] Control Token:    \(tokenPath)")
@@ -61,7 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !bypassQuitConfirmation else { return .terminateNow }
-        let activeCount = ManagedPTYManager.shared.activeSessionCount
+        let activeCount = ManagedPTYManager.shared.activeSessionCount + StructuredWorkerRegistry.shared.activeWorkerCount
         guard activeCount > 0 else { return .terminateNow }
 
         NSApp.activateCompat()
@@ -77,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         monitor.stop()
         hookServer?.stop()
+        StructuredWorkerRegistry.shared.stopAllSync()
         ManagedPTYManager.shared.terminateAll()
     }
 
@@ -85,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler { [weak self] in
+                StructuredWorkerRegistry.shared.stopAllSync()
                 ManagedPTYManager.shared.terminateAll()
                 Task { @MainActor [weak self] in
                     self?.bypassQuitConfirmation = true
