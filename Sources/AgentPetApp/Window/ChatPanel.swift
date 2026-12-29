@@ -19,7 +19,7 @@ final class ChatPanelController: NSObject, NSWindowDelegate {
     private var store: AgentChatSessionStore?
     private(set) var activeAgentId: String?
     private var lastAnchorRect: NSRect = .zero
-    private var pendingRelaunchRebind: (cwd: String, providerId: String, oldAgentId: String, model: String?, expiresAt: Date)?
+    private var pendingRelaunchRebind: (cwd: String, providerId: String, oldAgentId: String, model: String?, expectedPid: Int32?, expiresAt: Date)?
 
     var onTurnActivity: (() -> Void)?
     var onResumeBusyChanged: ((Int32, Bool) -> Void)?
@@ -39,7 +39,14 @@ final class ChatPanelController: NSObject, NSWindowDelegate {
         hostingView.autoresizingMask = [.width, .height]
         hostingView.sizingOptions = []
         panel.contentView = hostingView
-        panel.onEscape = { [weak self] in self?.close() }
+        panel.onEscape = { [weak self] in
+            guard let self else { return }
+            if self.store?.showSessionPicker == true {
+                self.store?.showSessionPicker = false
+            } else {
+                self.close()
+            }
+        }
     }
 
     var isOpen: Bool { panel.isVisible && activeAgentId != nil }
@@ -57,9 +64,9 @@ final class ChatPanelController: NSObject, NSWindowDelegate {
         let newStore = AgentChatSessionStore(agent: agent)
         newStore.onTurnActivity = { [weak self] in self?.onTurnActivity?() }
         newStore.onResumeBusyChanged = { [weak self] pid, busy in self?.onResumeBusyChanged?(pid, busy) }
-        newStore.onBackgroundRelaunched = { [weak self] cwd, providerId, newModel in
+        newStore.onBackgroundRelaunched = { [weak self] cwd, providerId, newModel, expectedPid in
             guard let self else { return }
-            self.pendingRelaunchRebind = (cwd, providerId, agent.id, newModel, Date().addingTimeInterval(6.0))
+            self.pendingRelaunchRebind = (cwd, providerId, agent.id, newModel, expectedPid, Date().addingTimeInterval(6.0))
             Task { @MainActor [weak self] in
                 for delay in [450_000_000 as UInt64, 950_000_000, 1_200_000_000] {
                     try? await Task.sleep(nanoseconds: delay)
@@ -107,7 +114,13 @@ final class ChatPanelController: NSObject, NSWindowDelegate {
     func syncAgents(_ agents: [AgentInstance]) {
         guard let activeAgentId, let store else { return }
         if let rebind = pendingRelaunchRebind {
-            if let replacement = agents.first(where: { $0.id != rebind.oldAgentId && $0.providerId == rebind.providerId && $0.cwd == rebind.cwd }) {
+            let replacement: AgentInstance?
+            if let expectedPid = rebind.expectedPid {
+                replacement = agents.first(where: { $0.pid == expectedPid })
+            } else {
+                replacement = agents.first(where: { $0.id != rebind.oldAgentId && $0.providerId == rebind.providerId && $0.cwd == rebind.cwd })
+            }
+            if let replacement {
                 AgentModelOverrideStore.shared.setModel(rebind.model, for: replacement.id)
                 let rect = lastAnchorRect
                 pendingRelaunchRebind = nil

@@ -23,6 +23,7 @@ public struct AgentLaunchRequest: Equatable, Sendable {
     public let model: String?
     public let ownerPid: Int32?
     public let cliSessionId: String?
+    public let resumeSessionId: String?
 
     public init(
         providerId: String,
@@ -30,7 +31,8 @@ public struct AgentLaunchRequest: Equatable, Sendable {
         mode: AgentLaunchMode = .backgroundBuiltIn,
         model: String? = nil,
         ownerPid: Int32? = nil,
-        cliSessionId: String? = nil
+        cliSessionId: String? = nil,
+        resumeSessionId: String? = nil
     ) {
         self.providerId = providerId
         self.directoryPath = directoryPath
@@ -40,6 +42,8 @@ public struct AgentLaunchRequest: Equatable, Sendable {
         self.ownerPid = ownerPid
         let trimmedSid = cliSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.cliSessionId = (trimmedSid?.isEmpty == false) ? trimmedSid : nil
+        let trimmedResume = resumeSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.resumeSessionId = (trimmedResume?.isEmpty == false) ? trimmedResume : nil
     }
 }
 
@@ -72,12 +76,21 @@ public enum AgentLauncher {
     }
 
     /// Builds CLI arguments for a newly spawned built-in PTY session, binding Claude sessions to a
-    /// deterministic `--session-id <uuid>` so concurrent agents in the same repo never collide on transcripts.
+    /// deterministic `--session-id <uuid>` (or `--resume <id>` / `resume <id>` when resuming an existing session)
+    /// so concurrent agents in the same repo never collide on transcripts.
     public static func buildManagedLaunchArguments(
         providerId: String,
         model: String?,
-        cliSessionId: String?
+        cliSessionId: String?,
+        resumeSessionId: String? = nil
     ) -> [String] {
+        if let resumeId = resumeSessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !resumeId.isEmpty {
+            return AgentModelCatalog.interactiveResumeLaunchArguments(
+                for: providerId,
+                sessionId: resumeId,
+                model: model
+            )
+        }
         var args = AgentModelCatalog.launchArguments(for: providerId, model: model)
         if providerId.lowercased() == "claude",
            let sid = cliSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -104,6 +117,22 @@ public enum AgentLauncher {
 
         switch request.mode {
         case .backgroundBuiltIn:
+            if let resumeId = request.resumeSessionId {
+                let cliArgs = buildManagedLaunchArguments(
+                    providerId: commandName,
+                    model: request.model,
+                    cliSessionId: nil,
+                    resumeSessionId: resumeId
+                )
+                return launchInManagedPTY(
+                    providerId: commandName,
+                    cliURL: cliURL,
+                    cliArguments: cliArgs,
+                    directoryPath: request.directoryPath,
+                    ownerPid: request.ownerPid,
+                    cliSessionId: resumeId
+                )
+            }
             let boundSessionId: String? = commandName == "claude"
                 ? (request.cliSessionId ?? UUID().uuidString.lowercased())
                 : request.cliSessionId
@@ -121,7 +150,16 @@ public enum AgentLauncher {
                 cliSessionId: boundSessionId
             )
         case .terminalWindow:
-            let cliArgs = AgentModelCatalog.launchArguments(for: commandName, model: request.model)
+            let cliArgs: [String]
+            if let resumeId = request.resumeSessionId {
+                cliArgs = AgentModelCatalog.interactiveResumeLaunchArguments(
+                    for: commandName,
+                    sessionId: resumeId,
+                    model: request.model
+                )
+            } else {
+                cliArgs = AgentModelCatalog.launchArguments(for: commandName, model: request.model)
+            }
             return launchInTerminalWindow(cliURL: cliURL, cliArguments: cliArgs, directoryPath: request.directoryPath)
         }
     }
@@ -145,23 +183,42 @@ public enum AgentLauncher {
         return args + [";", "set-option", "-t", sessionName, "status", "off", ";", "set-option", "-t", sessionName, "mouse", "on"]
     }
 
-    /// Relaunches an AgentPet-owned built-in PTY session with the newly chosen model while resuming the same session,
-    /// then cleanly terminates the old PTY process group.
+    /// Relaunches an AgentPet-owned built-in PTY session with the newly chosen model or target session ID
+    /// (or a clean fresh session when `startFresh` is true), then cleanly terminates the old PTY process group.
     public static func relaunchBackgroundManaged(
         oldPid: Int32,
         providerId: String,
         directoryPath: String,
         sessionId: String?,
-        model: String?
+        model: String?,
+        startFresh: Bool = false
     ) -> AgentLaunchResult {
         let commandName = providerId.lowercased()
         guard let cliURL = ShellRunner.resolveExecutable(named: commandName) else {
-            return AgentLaunchResult(success: false, errorMessage: "找不到 `\(commandName)` 指令，無法重啟切換模型。")
+            return AgentLaunchResult(success: false, errorMessage: "找不到 `\(commandName)` 指令，無法重啟會話。")
         }
 
         let oldSession = ManagedPTYManager.shared.session(for: oldPid)
-        let effectiveSessionId = sessionId ?? oldSession?.cliSessionId
-        let cliArgs = AgentModelCatalog.interactiveResumeLaunchArguments(for: commandName, sessionId: effectiveSessionId, model: model)
+        let cliArgs: [String]
+        let boundSessionId: String?
+        if startFresh {
+            boundSessionId = commandName == "claude" ? UUID().uuidString.lowercased() : nil
+            cliArgs = buildManagedLaunchArguments(
+                providerId: commandName,
+                model: model,
+                cliSessionId: boundSessionId
+            )
+        } else {
+            let trimmedTarget = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveSessionId = (trimmedTarget?.isEmpty == false) ? trimmedTarget : oldSession?.cliSessionId
+            boundSessionId = effectiveSessionId
+            cliArgs = AgentModelCatalog.interactiveResumeLaunchArguments(
+                for: commandName,
+                sessionId: effectiveSessionId,
+                model: model
+            )
+        }
+
         if let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             AgentModelCatalog.recordCustomModel(model, for: commandName)
         }
@@ -173,7 +230,7 @@ public enum AgentLauncher {
             cliArguments: cliArgs,
             directoryPath: directoryPath,
             ownerPid: preservedOwnerPid,
-            cliSessionId: effectiveSessionId
+            cliSessionId: boundSessionId
         )
         if result.success {
             ManagedPTYManager.shared.terminate(pid: oldPid)

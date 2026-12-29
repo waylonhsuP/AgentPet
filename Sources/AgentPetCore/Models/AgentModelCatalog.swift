@@ -100,11 +100,12 @@ public enum SlashCommandGuard {
     public enum Decision: Equatable, Sendable {
         case allow
         case routeToModelSwitch(model: String?)
+        case routeToSessionResume(sessionId: String?)
         case blockInteractiveTUI(command: String)
     }
 
     private static let blocked: Set<String> = [
-        "/config", "/mcp", "/permissions", "/login", "/logout", "/resume", "/vim", "/hooks",
+        "/config", "/mcp", "/permissions", "/login", "/logout", "/vim", "/hooks",
         "/theme", "/help", "/status", "/init", "/exit", "/quit", "/agents", "/memory",
         "/terminal-setup", "/doctor", "/review",
         "/usage", "/stats", "/cost", "/context", "/plugins", "/plugin", "/tasks", "/bashes",
@@ -123,6 +124,10 @@ public enum SlashCommandGuard {
         if first == "/model" {
             let arg = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             return .routeToModelSwitch(model: arg.isEmpty ? nil : arg)
+        }
+        if first == "/resume" {
+            let arg = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            return .routeToSessionResume(sessionId: arg.isEmpty ? nil : arg)
         }
         return blocked.contains(first) ? .blockInteractiveTUI(command: first) : .allow
     }

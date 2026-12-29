@@ -147,7 +147,7 @@ public struct ClaudeAgentProvider: AgentProvider {
         return nil
     }
 
-    private func candidateProjectDirectories(for cwd: String) -> [URL] {
+    func candidateProjectDirectories(for cwd: String) -> [URL] {
         let fm = FileManager.default
         let resolved = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path
         var dirs: [URL] = []

@@ -624,13 +624,23 @@ public final class AgentControlService: @unchecked Sendable {
             return .error(400, "Bad Request", code: "empty_text", message: "text must not be empty")
         }
 
-        if case .blockInteractiveTUI(let cmd) = SlashCommandGuard.evaluate(trimmed) {
+        switch SlashCommandGuard.evaluate(trimmed) {
+        case .blockInteractiveTUI(let cmd):
             return .error(
                 400,
                 "Bad Request",
                 code: "interactive_tui_command_blocked",
                 message: "Command '\(cmd)' opens a full-screen interactive TUI modal that cannot be controlled via the API."
             )
+        case .routeToSessionResume:
+            return .error(
+                400,
+                "Bad Request",
+                code: "interactive_tui_command_blocked",
+                message: "Command '/resume' cannot be injected directly into a running worker PTY; use the AgentPet UI session picker or spawn a dedicated session instead."
+            )
+        case .allow, .routeToModelSwitch:
+            break
         }
 
         // Prevent sending messages to AgentPet itself or to the calling manager agent.

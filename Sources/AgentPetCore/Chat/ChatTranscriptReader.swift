@@ -39,21 +39,31 @@ public struct ChatSessionHistory: Equatable, Sendable {
 /// Read-only parser extracting recent conversation messages, session IDs, and active models
 /// for Claude Code, OpenAI Codex CLI, and Antigravity CLI.
 public enum ChatTranscriptReader {
-    public static func loadHistory(for agent: AgentInstance, maxMessages: Int = 120) -> ChatSessionHistory {
+    public static func loadHistory(
+        for agent: AgentInstance,
+        maxMessages: Int = 120,
+        overrideSessionId: String? = nil
+    ) -> ChatSessionHistory {
         if agent.isDemo { return demoHistory(for: agent) }
 
         let maxReadBytes = 2_097_152
         let launchModel = extractModelFromLaunchArgs(agent.launchArgs)
+        let effectiveLaunchArgs: String
+        if let sid = overrideSessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            effectiveLaunchArgs = "--resume \(sid)"
+        } else {
+            effectiveLaunchArgs = agent.launchArgs
+        }
         let logURL: URL?
         switch agent.providerId {
-        case "claude": logURL = ClaudeAgentProvider().locateLatestProjectLog(for: agent.cwd, startedAt: agent.startedAt, launchArgs: agent.launchArgs)
-        case "codex": logURL = CodexAgentProvider().locateLatestSessionLog(for: agent.cwd, startedAt: agent.startedAt, launchArgs: agent.launchArgs)
-        case "agy": logURL = AgyAgentProvider().locateLatestTranscript(for: agent.cwd, startedAt: agent.startedAt, launchArgs: agent.launchArgs)
+        case "claude": logURL = ClaudeAgentProvider().locateLatestProjectLog(for: agent.cwd, startedAt: agent.startedAt, launchArgs: effectiveLaunchArgs)
+        case "codex": logURL = CodexAgentProvider().locateLatestSessionLog(for: agent.cwd, startedAt: agent.startedAt, launchArgs: effectiveLaunchArgs)
+        case "agy": logURL = AgyAgentProvider().locateLatestTranscript(for: agent.cwd, startedAt: agent.startedAt, launchArgs: effectiveLaunchArgs)
         default: logURL = nil
         }
 
         guard let logURL, let tail = LogTailReader.readTail(of: logURL, maxBytes: maxReadBytes) else {
-            return ChatSessionHistory(sessionId: nil, transcriptPath: nil, messages: [], currentModel: launchModel)
+            return ChatSessionHistory(sessionId: overrideSessionId, transcriptPath: nil, messages: [], currentModel: launchModel)
         }
 
         let parsed: (sessionId: String?, messages: [ChatMessage], model: String?)

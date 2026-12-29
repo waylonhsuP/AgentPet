@@ -103,6 +103,10 @@ public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var quickActionFeedback: String?
     @Published public private(set) var isSubmittingPromptAction: Bool = false
+    @Published public private(set) var availableSessions: [ResumableSessionSummary] = []
+    @Published public private(set) var isLoadingSessions: Bool = false
+    @Published public private(set) var isSwitchingSession: Bool = false
+    @Published public var showSessionPicker: Bool = false
 
     public var effectiveModel: String? { selectedModelOverride ?? detectedModel }
     public var effectiveModelDisplay: String { AgentModelCatalog.shortDisplayName(for: effectiveModel) ?? "預設" }
@@ -139,7 +143,8 @@ public final class AgentChatSessionStore: ObservableObject {
 
     public var onTurnActivity: (() -> Void)?
     public var onResumeBusyChanged: ((Int32, Bool) -> Void)?
-    public var onBackgroundRelaunched: ((String, String, String?) -> Void)?
+    /// Parameters: (cwd, providerId, model, expectedNewPid)
+    public var onBackgroundRelaunched: ((String, String, String?, Int32?) -> Void)?
 
     private var refreshTimer: Timer?
     private var fastRefreshUntil: Date = .distantPast
@@ -150,6 +155,7 @@ public final class AgentChatSessionStore: ObservableObject {
     private var activeChildPid: Int32?
     private var demoMessages: [ChatMessage] = []
     private var baselineUserIdsByPendingId: [String: Set<String>] = [:]
+    private var pinnedResumeSessionId: String?
 
     public init(agent: AgentInstance) {
         self.agent = agent
@@ -248,10 +254,10 @@ public final class AgentChatSessionStore: ObservableObject {
 
         guard !isRefreshingHistory else { return }
         isRefreshingHistory = true
-        let (currentAgent, currentChannel) = (self.agent, self.deliveryChannel)
+        let (currentAgent, currentChannel, pinnedSid) = (self.agent, self.deliveryChannel, self.pinnedResumeSessionId)
 
         Task.detached(priority: .utility) {
-            let history = ChatTranscriptReader.loadHistory(for: currentAgent, maxMessages: 120)
+            let history = ChatTranscriptReader.loadHistory(for: currentAgent, maxMessages: 120, overrideSessionId: pinnedSid)
             let paneActivity = TerminalInputInjector.inspectLivePaneActivity(via: currentChannel)
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -410,7 +416,7 @@ public final class AgentChatSessionStore: ObservableObject {
                         guard let self else { return }
                         if result.success {
                             self.showQuickFeedback("已切換至 \(display)（接續對話中）")
-                            self.onBackgroundRelaunched?(cwd, providerId, normalized)
+                            self.onBackgroundRelaunched?(cwd, providerId, normalized, result.launchedPid)
                             self.onTurnActivity?()
                         } else {
                             self.errorMessage = result.errorMessage ?? "無法以新模型重啟背景會話"
@@ -426,6 +432,247 @@ public final class AgentChatSessionStore: ObservableObject {
             return
         }
         showQuickFeedback(normalized == nil ? "下次續聊使用 CLI 預設" : "下次續聊使用 \(display)")
+    }
+
+    // MARK: - Native Historical Session Resume
+
+    public func openSessionPicker() {
+        showSessionPicker = true
+        loadResumableSessions()
+    }
+
+    public func toggleSessionPicker() {
+        showSessionPicker.toggle()
+        if showSessionPicker {
+            loadResumableSessions()
+        }
+    }
+
+    public func loadResumableSessions() {
+        if agent.isDemo {
+            let now = Date()
+            availableSessions = [
+                ResumableSessionSummary(
+                    id: sessionId ?? "demo-\(agent.pid)",
+                    providerId: agent.providerId,
+                    cwd: agent.cwd ?? "/demo",
+                    title: "幫我檢查 \(agent.projectLabel) 的最新狀態",
+                    updatedAt: now.addingTimeInterval(-90),
+                    transcriptPath: "",
+                    isActiveInOtherAgent: false,
+                    isCurrentSession: true
+                ),
+                ResumableSessionSummary(
+                    id: "demo-prev-9f2a1c04",
+                    providerId: agent.providerId,
+                    cwd: agent.cwd ?? "/demo",
+                    title: "重構控制面與補齊單元測試",
+                    lastMessagePreview: "已完成測試與驗收。",
+                    updatedAt: now.addingTimeInterval(-5_400),
+                    transcriptPath: "",
+                    isActiveInOtherAgent: false,
+                    isCurrentSession: false
+                )
+            ]
+            isLoadingSessions = false
+            return
+        }
+
+        guard let cwd = agent.cwd, !cwd.isEmpty else {
+            availableSessions = []
+            isLoadingSessions = false
+            return
+        }
+
+        isLoadingSessions = true
+        let providerId = agent.providerId
+        let currentPid = agent.pid
+        let currentSid = sessionId
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let activeIds = SessionHistoryCatalog.activeManagedSessionIds(excludingPid: currentPid)
+            let list = SessionHistoryCatalog.listSessions(
+                providerId: providerId,
+                cwd: cwd,
+                limit: 20,
+                currentSessionId: currentSid,
+                activeSessionIds: activeIds
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.availableSessions = list
+                self.isLoadingSessions = false
+            }
+        }
+    }
+
+    public func resumeSession(sessionId rawSessionId: String) {
+        let targetId = rawSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetId.isEmpty else {
+            openSessionPicker()
+            return
+        }
+        guard !isSwitchingSession else { return }
+        errorMessage = nil
+
+        if agent.isDemo {
+            sessionId = targetId
+            showSessionPicker = false
+            showQuickFeedback("（Demo）已切換至歷史對話 \(String(targetId.prefix(8)))")
+            return
+        }
+
+        if let currentSid = sessionId, currentSid == targetId, deliveryChannel.isLiveOriginalProcess {
+            showSessionPicker = false
+            showQuickFeedback("目前就是這則對話")
+            return
+        }
+
+        guard let cwd = agent.cwd, !cwd.isEmpty else {
+            errorMessage = "無法取得專案資料夾路徑，無法接續歷史對話。"
+            return
+        }
+
+        let channel = deliveryChannel
+        let managedOldPid: Int32?
+        let legacyTmuxSession: String?
+        switch channel {
+        case .managedPTY(let oldPid, _):
+            managedOldPid = oldPid; legacyTmuxSession = nil
+        case .tmux(_, let name) where name.hasPrefix("ap-gui-"):
+            managedOldPid = nil; legacyTmuxSession = name
+        default:
+            managedOldPid = nil; legacyTmuxSession = nil
+        }
+
+        let providerId = agent.providerId
+        let preservedModel = selectedModelOverride
+
+        if managedOldPid != nil || legacyTmuxSession != nil {
+            isSwitchingSession = true
+            showSessionPicker = false
+            showQuickFeedback("正在接續歷史對話 \(String(targetId.prefix(8)))...")
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let result: AgentLaunchResult
+                if let oldPid = managedOldPid {
+                    result = AgentLauncher.relaunchBackgroundManaged(
+                        oldPid: oldPid,
+                        providerId: providerId,
+                        directoryPath: cwd,
+                        sessionId: targetId,
+                        model: preservedModel
+                    )
+                } else {
+                    result = AgentLauncher.relaunchBackgroundTmux(
+                        oldSessionName: legacyTmuxSession ?? "",
+                        providerId: providerId,
+                        directoryPath: cwd,
+                        sessionId: targetId,
+                        model: preservedModel
+                    )
+                }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isSwitchingSession = false
+                    if result.success {
+                        self.showQuickFeedback("已切換至歷史對話（載入中）")
+                        self.onBackgroundRelaunched?(cwd, providerId, preservedModel, result.launchedPid)
+                        self.onTurnActivity?()
+                    } else {
+                        self.errorMessage = result.errorMessage ?? "無法接續該歷史對話"
+                    }
+                }
+            }
+            return
+        }
+
+        if channel.isLiveOriginalProcess {
+            // Do not kill the user's external terminal; launch a new built-in managed session for the resumed thread instead.
+            isSwitchingSession = true
+            showSessionPicker = false
+            showQuickFeedback("正以新背景小人接續 \(String(targetId.prefix(8)))...")
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let req = AgentLaunchRequest(
+                    providerId: providerId,
+                    directoryPath: cwd,
+                    mode: .backgroundBuiltIn,
+                    model: preservedModel,
+                    resumeSessionId: targetId
+                )
+                let result = AgentLauncher.launch(req)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isSwitchingSession = false
+                    if result.success {
+                        self.showQuickFeedback("已新開背景小人接續對話（原外部終端不受影響）")
+                        self.onBackgroundRelaunched?(cwd, providerId, preservedModel, result.launchedPid)
+                        self.onTurnActivity?()
+                    } else {
+                        self.errorMessage = result.errorMessage ?? "無法開啟新背景會話接續此對話"
+                    }
+                }
+            }
+            return
+        }
+
+        // Headless `--resume` fallback mode: pin the target session directly and reload its transcript.
+        pinnedResumeSessionId = targetId
+        sessionId = targetId
+        showSessionPicker = false
+        messages = []
+        hasLoadedInitialHistory = false
+        showQuickFeedback("已切換至歷史對話 \(String(targetId.prefix(8)))")
+        refreshHistory()
+    }
+
+    public func startFreshSession() {
+        guard !isSwitchingSession else { return }
+        errorMessage = nil
+
+        if agent.isDemo {
+            sessionId = "demo-fresh-\(Int.random(in: 1000...9999))"
+            showSessionPicker = false
+            showQuickFeedback("（Demo）已開啟全新對話")
+            return
+        }
+
+        guard let cwd = agent.cwd, !cwd.isEmpty else {
+            errorMessage = "無法取得專案資料夾路徑，無法開啟新對話。"
+            return
+        }
+
+        guard case .managedPTY(let oldPid, _) = deliveryChannel else {
+            errorMessage = "僅支援在背景託管會話中直接重置為全新對話；外部終端請由「+ 新增 Agent」啟動。"
+            return
+        }
+
+        let providerId = agent.providerId
+        let preservedModel = selectedModelOverride
+        isSwitchingSession = true
+        showSessionPicker = false
+        showQuickFeedback("正在開啟全新對話...")
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = AgentLauncher.relaunchBackgroundManaged(
+                oldPid: oldPid,
+                providerId: providerId,
+                directoryPath: cwd,
+                sessionId: nil,
+                model: preservedModel,
+                startFresh: true
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isSwitchingSession = false
+                if result.success {
+                    self.showQuickFeedback("已開啟全新對話")
+                    self.onBackgroundRelaunched?(cwd, providerId, preservedModel, result.launchedPid)
+                    self.onTurnActivity?()
+                } else {
+                    self.errorMessage = result.errorMessage ?? "無法開啟全新對話"
+                }
+            }
+        }
     }
 
     public func sendQuickKey(_ key: QuickTerminalKey) {
@@ -544,6 +791,13 @@ public final class AgentChatSessionStore: ObservableObject {
         case .routeToModelSwitch(let targetModel):
             if let targetModel, !targetModel.isEmpty { switchModel(to: targetModel) }
             else { errorMessage = "為避免背景進程崩潰，請直接點上方「Model」選單切換模型，不要直接送出 /model。" }
+            return
+        case .routeToSessionResume(let targetSessionId):
+            if let targetSessionId, !targetSessionId.isEmpty {
+                resumeSession(sessionId: targetSessionId)
+            } else {
+                openSessionPicker()
+            }
             return
         case .blockInteractiveTUI(let cmd):
             errorMessage = isBackgroundManaged

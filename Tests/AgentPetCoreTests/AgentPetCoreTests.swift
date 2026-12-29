@@ -2479,4 +2479,191 @@ final class AgentPetCoreTests: XCTestCase {
         XCTAssertEqual(waitResults.first?["state"] as? String, "waiting_approval")
         XCTAssertEqual(waitResults.first?["reason"] as? String, "waiting_approval")
     }
+
+    func testSlashCommandGuardRoutesResumeAndLauncherBuildsResumeArgs() throws {
+        // 1. SlashCommandGuard routes /resume and /resume <id> cleanly without blocking or raw PTY passthrough.
+        XCTAssertEqual(SlashCommandGuard.evaluate("/resume"), .routeToSessionResume(sessionId: nil))
+        XCTAssertEqual(SlashCommandGuard.evaluate("/resume abc-123"), .routeToSessionResume(sessionId: "abc-123"))
+        XCTAssertEqual(SlashCommandGuard.evaluate("/RESUME   xyz-999 "), .routeToSessionResume(sessionId: "xyz-999"))
+
+        // 2. AgentLauncher builds provider-specific resume arguments without attaching `--session-id`.
+        XCTAssertEqual(
+            AgentLauncher.buildManagedLaunchArguments(
+                providerId: "claude",
+                model: "sonnet",
+                cliSessionId: "should-not-be-used",
+                resumeSessionId: "sess-1111"
+            ),
+            ["--resume", "sess-1111", "--model", "sonnet"]
+        )
+        XCTAssertEqual(
+            AgentLauncher.buildManagedLaunchArguments(
+                providerId: "codex",
+                model: "gpt-5.4",
+                cliSessionId: nil,
+                resumeSessionId: "codex-2222"
+            ),
+            ["-m", "gpt-5.4", "resume", "codex-2222"]
+        )
+        XCTAssertEqual(
+            AgentLauncher.buildManagedLaunchArguments(
+                providerId: "agy",
+                model: "pro",
+                cliSessionId: nil,
+                resumeSessionId: "agy-3333"
+            ),
+            ["--resume", "agy-3333", "--model", "pro"]
+        )
+
+        // 3. Control API `POST /agents/{pid}/send` still refuses raw `/resume` injection into worker PTYs.
+        let control = AgentControlService(
+            dependencies: .init(
+                listMonitorAgents: { [] },
+                activeManagedSessions: {
+                    [ManagedSessionSummary(pid: 78001, sessionId: "ap-pty-78001", providerId: "claude", directoryPath: "/tmp")]
+                },
+                isManagedPTY: { $0 == 78001 },
+                sendText: { _, _ in nil }
+            )
+        )
+        let sendRes = control.handle(
+            request: .init(
+                method: "POST",
+                path: "/agents/78001/send",
+                body: try JSONSerialization.data(withJSONObject: ["text": "/resume"] as [String: Any])
+            )
+        )
+        XCTAssertEqual(sendRes.statusCode, 400)
+        let errJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: sendRes.body) as? [String: Any])
+        XCTAssertEqual(errJSON["error"] as? String, "interactive_tui_command_blocked")
+    }
+
+    func testSessionHistoryCatalogListsClaudeCodexAndAgySessions() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("agentpet-resume-catalog-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let cwd = "/Users/demo/Workspace/AgentPet-Orchestrator"
+        let now = Date()
+
+        // --- Claude fixture ---
+        let claudeRoot = tempRoot.appendingPathComponent("claude-projects", isDirectory: true)
+        let projectDir = claudeRoot.appendingPathComponent(ClaudeAgentProvider.encodeProjectPath(cwd), isDirectory: true)
+        try fm.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+        let olderId = "11111111-1111-4111-8111-111111111111"
+        let newerId = "22222222-2222-4222-8222-222222222222"
+        let emptyId = "33333333-3333-4333-8333-333333333333"
+
+        let olderURL = projectDir.appendingPathComponent("\(olderId).jsonl")
+        let olderContent = """
+        {"type":"user","isMeta":true,"sessionId":"\(olderId)","message":{"role":"user","content":"<local-command-caveat>ignored</local-command-caveat>"}}
+        {"type":"user","sessionId":"\(olderId)","message":{"role":"user","content":"幫我修正 force 停止後的僵屍行程問題"}}
+        {"type":"assistant","sessionId":"\(olderId)","message":{"role":"assistant","content":[{"type":"text","text":"已完成子行程回收修復。"}]}}
+        """ + "\n"
+        try olderContent.write(to: olderURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-300)], ofItemAtPath: olderURL.path)
+
+        let newerURL = projectDir.appendingPathComponent("\(newerId).jsonl")
+        let newerContent = """
+        {"type":"user","sessionId":"\(newerId)","message":{"role":"user","content":"實作原生 resume 清單"}}
+        {"type":"custom-title","sessionId":"\(newerId)","customTitle":"原生 Resume 功能開發"}
+        {"type":"assistant","sessionId":"\(newerId)","message":{"role":"assistant","content":[{"type":"text","text":"已開始實作 SessionHistoryCatalog。"}]}}
+        """ + "\n"
+        try newerContent.write(to: newerURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-30)], ofItemAtPath: newerURL.path)
+
+        // Meta-only file should be ignored.
+        let emptyURL = projectDir.appendingPathComponent("\(emptyId).jsonl")
+        try (#"{"type":"file-history-snapshot","snapshot":{}}"# + "\n").write(to: emptyURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-10)], ofItemAtPath: emptyURL.path)
+
+        // Subagent sidecar file should be ignored.
+        let subagentURL = projectDir.appendingPathComponent("agent-sub999.jsonl")
+        try (#"{"type":"user","message":{"role":"user","content":"subagent prompt"}}"# + "\n").write(to: subagentURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: now], ofItemAtPath: subagentURL.path)
+
+        // --- Codex fixture ---
+        let codexRoot = tempRoot.appendingPathComponent("codex-sessions", isDirectory: true)
+        let codexDayDir = codexRoot.appendingPathComponent("2026/12/29", isDirectory: true)
+        try fm.createDirectory(at: codexDayDir, withIntermediateDirectories: true)
+
+        let codexMatchId = "44444444-4444-4444-8444-444444444444"
+        let codexOtherId = "55555555-5555-4555-8555-555555555555"
+
+        let codexMatchURL = codexDayDir.appendingPathComponent("rollout-2026-12-29-\(codexMatchId).jsonl")
+        let codexMatchContent = """
+        {"type":"session_meta","payload":{"id":"\(codexMatchId)","cwd":"\(cwd)"}}
+        {"type":"event_msg","payload":{"type":"user_message","message":"<environment_context>skip me</environment_context>"}}
+        {"type":"event_msg","payload":{"type":"user_message","message":"檢查 Codex resume 參數是否正確"}}
+        {"type":"event_msg","payload":{"type":"agent_message","message":"參數正確。"}}
+        """ + "\n"
+        try codexMatchContent.write(to: codexMatchURL, atomically: true, encoding: .utf8)
+
+        let codexOtherURL = codexDayDir.appendingPathComponent("rollout-2026-12-29-\(codexOtherId).jsonl")
+        let codexOtherContent = """
+        {"type":"session_meta","payload":{"id":"\(codexOtherId)","cwd":"/Users/demo/Workspace/OtherRepo"}}
+        {"type":"event_msg","payload":{"type":"user_message","message":"另一個專案的對話"}}
+        """ + "\n"
+        try codexOtherContent.write(to: codexOtherURL, atomically: true, encoding: .utf8)
+
+        // --- Agy fixture ---
+        let agyRoot = tempRoot.appendingPathComponent("agy-brain", isDirectory: true)
+        let agyConvId = "agy-conv-abc12345"
+        let agyConvDir = agyRoot.appendingPathComponent(agyConvId, isDirectory: true)
+        try fm.createDirectory(at: agyConvDir, withIntermediateDirectories: true)
+
+        let agyTranscriptURL = agyConvDir.appendingPathComponent("transcript.jsonl")
+        let agyContent = """
+        {"conversation_id":"\(agyConvId)","role":"user","content":"整理 \(cwd) 的架構說明"}
+        {"conversation_id":"\(agyConvId)","role":"assistant","content":"已整理完成。"}
+        """ + "\n"
+        try agyContent.write(to: agyTranscriptURL, atomically: true, encoding: .utf8)
+
+        let roots = SessionHistoryCatalog.Roots(
+            claudeProjectsRoot: claudeRoot,
+            codexSessionsRoot: codexRoot,
+            agyBrainRoot: agyRoot
+        )
+
+        // Verify Claude discovery, ordering, custom title preference, filtering, and active flags.
+        let claudeSessions = SessionHistoryCatalog.listSessions(
+            providerId: "claude",
+            cwd: cwd,
+            limit: 10,
+            currentSessionId: newerId,
+            activeSessionIds: [olderId],
+            roots: roots
+        )
+        XCTAssertEqual(claudeSessions.map(\.id), [newerId, olderId])
+        XCTAssertEqual(claudeSessions[0].title, "原生 Resume 功能開發")
+        XCTAssertTrue(claudeSessions[0].isCurrentSession)
+        XCTAssertFalse(claudeSessions[0].isActiveInOtherAgent)
+        XCTAssertEqual(claudeSessions[1].title, "幫我修正 force 停止後的僵屍行程問題")
+        XCTAssertFalse(claudeSessions[1].isCurrentSession)
+        XCTAssertTrue(claudeSessions[1].isActiveInOtherAgent)
+
+        // Verify Codex discovery filters by cwd and skips noisy system preamble.
+        let codexSessions = SessionHistoryCatalog.listSessions(
+            providerId: "codex",
+            cwd: cwd,
+            limit: 10,
+            roots: roots
+        )
+        XCTAssertEqual(codexSessions.map(\.id), [codexMatchId])
+        XCTAssertEqual(codexSessions.first?.title, "檢查 Codex resume 參數是否正確")
+
+        // Verify Agy discovery and explicit `--resume` log lookup.
+        let agySessions = SessionHistoryCatalog.listSessions(
+            providerId: "agy",
+            cwd: cwd,
+            limit: 10,
+            roots: roots
+        )
+        XCTAssertEqual(agySessions.map(\.id), [agyConvId])
+        let agyProvider = AgyAgentProvider(brainRootURL: agyRoot)
+        let exactAgyLog = agyProvider.locateLatestTranscript(for: cwd, launchArgs: "agy --resume \(agyConvId)")
+        XCTAssertEqual(exactAgyLog?.standardizedFileURL, agyTranscriptURL.standardizedFileURL)
+    }
 }

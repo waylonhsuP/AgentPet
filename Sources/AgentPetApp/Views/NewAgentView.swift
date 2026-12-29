@@ -17,6 +17,9 @@ struct NewAgentView: View {
     @State private var codexAvailable = true
     @State private var agyAvailable = true
     @State private var recentFolders: [String] = []
+    @State private var resumableSessions: [ResumableSessionSummary] = []
+    @State private var isLoadingSessions = false
+    @State private var selectedResumeSessionId: String? = nil
     @State private var isLaunching = false
     @State private var errorMessage: String?
     @State private var copiedInstallCommand = false
@@ -65,13 +68,14 @@ struct NewAgentView: View {
 
             Divider().background(Color.white.opacity(0.12))
 
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 10) {
                 providerSelector
                 if !selectedProviderAvailable {
                     missingCLIHelperBanner
                 }
                 modelSelector
                 folderSelector
+                sessionSelector
                 modeSelector
 
                 if let error = errorMessage {
@@ -88,9 +92,17 @@ struct NewAgentView: View {
             }
             .padding(.horizontal, 14).padding(.bottom, 14)
         }
-        .frame(width: 390, height: 472)
+        .frame(width: 396, height: 566)
         .glassWindowChrome(opacity: 0.96)
         .onAppear(perform: loadInitialState)
+        .onChange(of: selectedFolderPath) { _ in
+            selectedResumeSessionId = nil
+            reloadResumableSessions()
+        }
+        .onChange(of: selectedProviderId) { _ in
+            selectedResumeSessionId = nil
+            reloadResumableSessions()
+        }
     }
 
     private func sectionLabel(_ title: String) -> some View {
@@ -249,6 +261,110 @@ struct NewAgentView: View {
         }
     }
 
+    private var sessionSelector: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                sectionLabel("對話起點（開新對話或接續歷史對話）")
+                Spacer()
+                if isLoadingSessions {
+                    ProgressView().controlSize(.mini).scaleEffect(0.65)
+                } else if !resumableSessions.isEmpty {
+                    Text("\(resumableSessions.count) 筆紀錄")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.45))
+                }
+            }
+
+            if selectedFolderPath.isEmpty {
+                Text("選擇專案資料夾後將自動列出可接續的歷史對話")
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.42))
+                    .padding(.horizontal, 9).padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .glassBox(radius: 8, fill: Color.white.opacity(0.04))
+            } else if !isLoadingSessions && resumableSessions.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles").font(.system(size: 10)).foregroundColor(Color(hex: 0x73E6A6))
+                    Text("開新對話（此資料夾尚無歷史紀錄）")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(.white.opacity(0.76))
+                }
+                .padding(.horizontal, 9).padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .glassBox(radius: 8, fill: Color.white.opacity(0.05), stroke: Color(hex: 0x59E099, opacity: 0.45))
+            } else {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        Button(action: { selectedResumeSessionId = nil }) {
+                            HStack(spacing: 6) {
+                                Image(systemName: selectedResumeSessionId == nil ? "checkmark.circle.fill" : "plus.circle")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(selectedResumeSessionId == nil ? Color(hex: 0x73E6A6) : .white.opacity(0.55))
+                                Text("開新對話")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Text("全新 context")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(.white.opacity(0.46))
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 5.5)
+                            .glassBox(
+                                radius: 7,
+                                fill: selectedResumeSessionId == nil ? Color(hex: 0x38B87A, opacity: 0.22) : Color.white.opacity(0.04),
+                                stroke: selectedResumeSessionId == nil ? Color(hex: 0x59E099, opacity: 0.8) : Color.white.opacity(0.10),
+                                lineWidth: selectedResumeSessionId == nil ? 1.0 : 0.7
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        ForEach(resumableSessions) { item in
+                            let chosen = (selectedResumeSessionId == item.id)
+                            Button(action: { selectedResumeSessionId = item.id }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: chosen ? "checkmark.circle.fill" : "clock.arrow.circlepath")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(chosen ? activeAccent : .white.opacity(0.50))
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(item.title)
+                                            .font(.system(size: 10, weight: chosen ? .bold : .medium))
+                                            .foregroundColor(.white.opacity(chosen ? 0.98 : 0.82))
+                                            .lineLimit(1)
+                                        HStack(spacing: 4) {
+                                            Text(item.shortId)
+                                                .font(.system(size: 8.5, design: .monospaced))
+                                                .foregroundColor(.white.opacity(0.45))
+                                            if item.isActiveInOtherAgent {
+                                                Text("使用中")
+                                                    .font(.system(size: 8, weight: .bold))
+                                                    .foregroundColor(Color(hex: 0xFFD066))
+                                                    .padding(.horizontal, 4).padding(.vertical, 0.5)
+                                                    .background(Capsule().fill(Color(hex: 0xFFC738, opacity: 0.20)))
+                                            }
+                                        }
+                                    }
+                                    Spacer(minLength: 4)
+                                    Text(item.relativeAgeLabel())
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.45))
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 5)
+                                .glassBox(
+                                    radius: 7,
+                                    fill: chosen ? activeAccent.opacity(0.22) : Color.white.opacity(0.04),
+                                    stroke: chosen ? activeAccent.opacity(0.85) : Color.white.opacity(0.10),
+                                    lineWidth: chosen ? 1.0 : 0.7
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(height: 86)
+            }
+        }
+    }
+
     private var modeSelector: some View {
         VStack(alignment: .leading, spacing: 6) {
             sectionLabel("啟動方式")
@@ -287,8 +403,9 @@ struct NewAgentView: View {
             Button(action: launchAgent) {
                 HStack(spacing: 5) {
                     if isLaunching { ProgressView().controlSize(.mini).scaleEffect(0.75) }
-                    else { Image(systemName: "play.fill").font(.system(size: 9.5)) }
-                    Text(isLaunching ? "啟動中..." : "啟動 Agent").font(.system(size: 11.5, weight: .bold))
+                    else { Image(systemName: selectedResumeSessionId == nil ? "play.fill" : "clock.arrow.circlepath").font(.system(size: 9.5)) }
+                    Text(isLaunching ? "啟動中..." : (selectedResumeSessionId == nil ? "啟動 Agent" : "接續對話"))
+                        .font(.system(size: 11.5, weight: .bold))
                 }
                 .foregroundColor(.white).padding(.horizontal, 14).padding(.vertical, 6)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selectedFolderPath.isEmpty || isLaunching ? Color.white.opacity(0.18) : Color(hex: 0x409EFF)))
@@ -300,6 +417,7 @@ struct NewAgentView: View {
         var seen = Set<String>()
         recentFolders = Array((RecentFoldersStore.load() + suggestedFolders).filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(6))
         if selectedFolderPath.isEmpty, let first = recentFolders.first { selectedFolderPath = first }
+        reloadResumableSessions()
 
         Task.detached(priority: .userInitiated) {
             let hasClaude = AgentLauncher.isCommandAvailable("claude")
@@ -308,6 +426,32 @@ struct NewAgentView: View {
             await MainActor.run {
                 claudeAvailable = hasClaude; codexAvailable = hasCodex; agyAvailable = hasAgy
                 if !hasClaude { selectedProviderId = hasCodex ? "codex" : (hasAgy ? "agy" : "claude") }
+            }
+        }
+    }
+
+    private func reloadResumableSessions() {
+        let folder = selectedFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let providerId = selectedProviderId
+        guard !folder.isEmpty else {
+            resumableSessions = []
+            isLoadingSessions = false
+            return
+        }
+        isLoadingSessions = true
+        Task.detached(priority: .userInitiated) {
+            let activeIds = SessionHistoryCatalog.activeManagedSessionIds()
+            let list = SessionHistoryCatalog.listSessions(
+                providerId: providerId,
+                cwd: folder,
+                limit: 12,
+                activeSessionIds: activeIds
+            )
+            await MainActor.run {
+                guard selectedFolderPath.trimmingCharacters(in: .whitespacesAndNewlines) == folder,
+                      selectedProviderId == providerId else { return }
+                resumableSessions = list
+                isLoadingSessions = false
             }
         }
     }
@@ -325,7 +469,13 @@ struct NewAgentView: View {
     private func launchAgent() {
         guard !selectedFolderPath.isEmpty, !isLaunching else { return }
         isLaunching = true; errorMessage = nil
-        let request = AgentLaunchRequest(providerId: selectedProviderId, directoryPath: selectedFolderPath, mode: selectedMode, model: effectiveLaunchModel)
+        let request = AgentLaunchRequest(
+            providerId: selectedProviderId,
+            directoryPath: selectedFolderPath,
+            mode: selectedMode,
+            model: effectiveLaunchModel,
+            resumeSessionId: selectedResumeSessionId
+        )
         Task.detached(priority: .userInitiated) {
             let result = AgentLauncher.launch(request)
             await MainActor.run {

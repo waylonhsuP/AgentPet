@@ -60,6 +60,13 @@ public struct AgyAgentProvider: AgentProvider {
         let jsonl = all.filter { $0.url.lastPathComponent.lowercased().hasSuffix(".jsonl") }
         var candidates = jsonl.isEmpty ? all : jsonl
 
+        if let explicitId = ClaudeAgentProvider.explicitResumeSessionId(args: launchArgs) {
+            let matching = candidates
+                .filter { $0.url.pathComponents.contains(explicitId) || $0.url.lastPathComponent.contains(explicitId) }
+                .max(by: { $0.mtime < $1.mtime })
+            if let matching { return matching.url }
+        }
+
         if !ClaudeAgentProvider.isResumedLaunch(args: launchArgs), let startedAt {
             let minDate = startedAt.addingTimeInterval(-2.0)
             let minCreationDate = startedAt.addingTimeInterval(-5.0)
