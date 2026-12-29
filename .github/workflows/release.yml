@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0-alpha.1)"
+        required: true
+        default: "v0.1.0-alpha.1"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    name: Prepare GitHub Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve tag and prerelease metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          if echo "$TAG" | grep -Eiq -- '-(alpha|beta|rc)'; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=$TAG prerelease=$PRERELEASE"
+
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag_name }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        shell: bash
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            EXTRA_ARGS=()
+            if [ "$PRERELEASE" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              --target "${{ github.sha }}" \
+              --title "AgentPet $TAG" \
+              --notes "Cross-platform AgentPet desktop installers (macOS Apple Silicon + Windows x64) and \`agentpet-mcp\` binaries." \
+              "${EXTRA_ARGS[@]}"
+          fi
+
+  build-and-release:
+    name: Build & Upload (${{ matrix.platform }})
+    needs: prepare-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            os: macos-latest
+            bundles: dmg,app
+            mcp_bin: target/release/agentpet-mcp
+          - platform: windows-x64
+            os: windows-latest
+            bundles: nsis,msi
+            mcp_bin: target/release/agentpet-mcp.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build frontend (ui/)
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Tauri installers and upload to Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tauriScript: npx --yes @tauri-apps/cli@2
+          args: --bundles ${{ matrix.bundles }}
+          tagName: ${{ needs.prepare-release.outputs.tag_name }}
+          releaseName: "AgentPet ${{ needs.prepare-release.outputs.tag_name }}"
+          releaseBody: "Cross-platform AgentPet desktop installers (macOS Apple Silicon + Windows x64) and `agentpet-mcp` binaries."
+          releaseDraft: false
+          prerelease: ${{ needs.prepare-release.outputs.prerelease == 'true' }}
+
+      - name: Build agentpet-mcp release binary
+        run: cargo build --release -p agentpet-mcp
+
+      - name: Upload agentpet-mcp binary to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          MCP_BIN: ${{ matrix.mcp_bin }}
+        shell: bash
+        run: |
+          gh release upload "$TAG" "$MCP_BIN" --clobber
