@@ -2,26 +2,24 @@
 
 ## 1. Architectural Boundaries
 
-AgentPet separates platform-agnostic core logic from the desktop UI shell so the core can be extracted or ported cleanly (e.g. Rust Core + Swift / C# UI).
+AgentPet isolates platform-agnostic core logic from the macOS desktop shell so `AgentPetCore` can be migrated cleanly to Rust Core + Swift/C# UI.
 
-- **`Sources/AgentPetCore/` (Core Layer)**
-  - Contains only pure state machines, protocol/IPC parsers, transport orchestration, process/session detection, domain models, and data transformations.
-  - **MUST NOT** `import SwiftUI`, `import AppKit`, or `import Cocoa`.
-  - Expose clean value types (`struct` / `enum` / `Sendable` DTOs) and callback/stream interfaces rather than leaking macOS-specific UI or window types into Core.
+- **`Sources/AgentPetCore/` (Pure Core Layer)**
+  - Contains only state machines, protocol/IPC parsers, transport orchestration, process/session detection, domain models, and data transformations.
+  - **MUST NOT** import `SwiftUI`, `AppKit`, or `Cocoa`, and **MUST NOT** reference `DispatchQueue.main`, `NSWindow`, `NSPanel`, `NSApplication`, or `CGWindow`.
+  - Expose pure value types (`struct` / `enum` / `Sendable` DTOs) and callback/stream interfaces instead of leaking macOS UI or window types into Core.
 
 - **`Sources/AgentPetApp/` (Thin UI Layer)**
-  - Contains only windows/panels, SwiftUI views, pixel rendering, animations, focus/IDE helpers, and status-bar/context menus.
-  - **MUST NOT** embed complex business logic, protocol parsing, or I/O state management directly inside Views; delegate state transitions and side effects to `AgentPetCore`.
+  - Contains only windows/panels, pixel rendering, animations, focus/IDE helpers, and status-bar/context menus.
+  - Route delayed or periodic UI scheduling through a centralized Scheduler/Animator; do not scatter ad-hoc `Timer.scheduledTimer` or `DispatchQueue.main.asyncAfter` patches inside Views (unless explicitly unavoidable and marked with `// agy:allow-timer` plus justification).
+  - Delegate business logic, protocol parsing, and I/O state management to `AgentPetCore`.
 
 - **`Sources/AgentPetMCP/` (MCP Adapter)**
-  - Thin, zero-dependency stdio JSON-RPC 2.0 adapter forwarding tool calls to AgentPet's local control API. Keep business rules and authorization checks in `AgentPetCore`.
+  - Thin, zero-dependency stdio JSON-RPC 2.0 adapter forwarding tool calls to the local control API. Keep business rules and authorization checks in `AgentPetCore`.
 
-## 2. Code Quality Standards
+## 2. Coding & Delivery Discipline
 
-- **Minimal Diff**: Change only what is required for the task. Do not rewrite unrelated files, reformat untouched code, or introduce speculative abstraction layers.
-- **Keep Units Small & Clean**: When a file or function grows overly long or repeats logic across call sites, extract a focused shared helper. Remove unused imports, dead code, and redundant defensive branches.
-- **Verify Before Finishing**: Any code change must pass `swift build` before completion; when changes touch tested modules or tests, also run `swift test`.
-
-## 3. Simplification Workflow
-
-- After completing a substantial feature or refactor, invoke `/simplify` to review the current `git diff`, remove dead code or unnecessary indirection, verify architectural boundaries, and confirm `swift build` passes without altering external behavior.
+- **Types First, Minimal Diff**: Confirm core data types and state transitions before writing logic. Change only what is needed—do not rewrite unrelated files, stack single-use abstraction layers, or leave dead code and redundant comments.
+- **No Runtime Evidence, Not Done**: Non-trivial tasks must include concrete verification evidence in the final report (actual build/test command outputs, or `/verify-agentpet` smoke-test logs and screenshot paths). Never claim a change works without running it.
+- **Escalate Repeated Mistakes via `/correct`**: When the same class of bug occurs a second time, do not merely add prose reminders to `AGENTS.md`—use `/correct` to convert it into a deterministic check (type constraint, `scripts/agy-stop-check.sh` guard, or unit/invariant test).
+- **Simplify Before Wrapping Up**: After substantial features or refactors, run `/simplify` on the current `git diff` to prune dead code, redundant wrappers, and boundary leaks.
