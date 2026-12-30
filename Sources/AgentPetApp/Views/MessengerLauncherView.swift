@@ -715,8 +715,6 @@ private struct MessengerVerticalResizeHandle: NSViewRepresentable {
         private var startMouseY: CGFloat = 0
         private var startFrame: NSRect = .zero
         private var isDragging = false
-        private var isCursorPushed = false
-        private var trackingArea: NSTrackingArea?
 
         init(edge: Edge, minHeight: CGFloat, maxHeight: CGFloat) {
             self.edge = edge
@@ -730,41 +728,8 @@ private struct MessengerVerticalResizeHandle: NSViewRepresentable {
 
         override var mouseDownCanMoveWindow: Bool { false }
 
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if window == nil && isCursorPushed {
-                NSCursor.pop()
-                isCursorPushed = false
-            }
-        }
-
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            if let existing = trackingArea { removeTrackingArea(existing) }
-            let area = NSTrackingArea(
-                rect: bounds,
-                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                owner: self,
-                userInfo: nil
-            )
-            addTrackingArea(area)
-            trackingArea = area
-        }
-
         override func resetCursorRects() {
             addCursorRect(bounds, cursor: .resizeUpDown)
-        }
-
-        override func mouseEntered(with event: NSEvent) {
-            guard !isCursorPushed else { return }
-            NSCursor.resizeUpDown.push()
-            isCursorPushed = true
-        }
-
-        override func mouseExited(with event: NSEvent) {
-            guard isCursorPushed else { return }
-            NSCursor.pop()
-            isCursorPushed = false
         }
 
         override func mouseDown(with event: NSEvent) {

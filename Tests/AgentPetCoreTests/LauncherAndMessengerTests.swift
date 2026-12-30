@@ -12,6 +12,7 @@ final class LauncherAndMessengerTests: XCTestCase {
         lastActivity: Date? = nil,
         startedAt: Date? = nil,
         hasUnread: Bool = false,
+        hasError: Bool = false,
         pendingApprovalCount: Int = 0,
         lastMessagePreview: String? = nil
     ) -> AgentInstance {
@@ -28,6 +29,7 @@ final class LauncherAndMessengerTests: XCTestCase {
             lastActivity: lastActivity,
             startedAt: startedAt,
             hasUnread: hasUnread,
+            hasError: hasError,
             pendingApprovalCount: pendingApprovalCount,
             lastMessagePreview: lastMessagePreview
         )
@@ -295,5 +297,93 @@ final class LauncherAndMessengerTests: XCTestCase {
             MessengerAggregator.formatTimestamp(now.addingTimeInterval(-3 * 86_400), now: now, calendar: calendar),
             "11/12"
         )
+    }
+
+    func testErrorClassificationGuardsAgainstFalsePositives() {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Working tasks mentioning error/failure keywords must remain .thinking and never hijack notifications
+        let grepErrorWorking = makeAgent(
+            pid: 201,
+            projectLabel: "Logs",
+            state: .working,
+            statusDetail: "呼叫 Bash: grep error logs",
+            lastActivity: base.addingTimeInterval(-20)
+        )
+        let fixLoginWorking = makeAgent(
+            pid: 202,
+            projectLabel: "Auth",
+            state: .working,
+            statusDetail: "修復登入失敗 bug",
+            lastActivity: base.addingTimeInterval(-15)
+        )
+        let retryWorking = makeAgent(
+            pid: 203,
+            projectLabel: "Retry",
+            state: .working,
+            statusDetail: "Error: transient retry in progress",
+            lastActivity: base.addingTimeInterval(-10)
+        )
+        // Idle tasks mentioning error words mid-sentence (not structured error prefixes) must remain .idle
+        let idleMentioningFailure = makeAgent(
+            pid: 204,
+            projectLabel: "DoneAuth",
+            state: .idle,
+            statusDetail: "已完成修復登入失敗 bug",
+            lastActivity: base.addingTimeInterval(-30)
+        )
+        let idleUnread = makeAgent(
+            pid: 205,
+            projectLabel: "UnreadRepo",
+            state: .idle,
+            statusDetail: "回合完成，等待輸入",
+            lastActivity: base.addingTimeInterval(-25),
+            hasUnread: true
+        )
+
+        XCTAssertEqual(MessengerAggregator.classifyStatus(for: grepErrorWorking), .thinking)
+        XCTAssertEqual(MessengerAggregator.classifyStatus(for: fixLoginWorking), .thinking)
+        XCTAssertEqual(MessengerAggregator.classifyStatus(for: retryWorking), .thinking)
+        XCTAssertEqual(MessengerAggregator.classifyStatus(for: idleMentioningFailure), .idle)
+
+        // Notification summary must remain .unread pointing to idleUnread (never falsely promoted to .error)
+        let nonErrorSummary = MessengerAggregator.summarizeNotifications(
+            from: [grepErrorWorking, fixLoginWorking, retryWorking, idleMentioningFailure, idleUnread]
+        )
+        XCTAssertEqual(nonErrorSummary.urgency, .unread)
+        XCTAssertEqual(nonErrorSummary.errorCount, 0)
+        XCTAssertEqual(nonErrorSummary.targetAgentId, idleUnread.id)
+
+        // Contact sorting keeps normal recency order without pinning working tasks to top as errors
+        let sorted = MessengerAggregator.buildContacts(
+            from: [grepErrorWorking, fixLoginWorking, retryWorking, idleMentioningFailure, idleUnread]
+        )
+        XCTAssertEqual(sorted.map(\.agent.pid), [203, 202, 201, 205, 204])
+        XCTAssertTrue(sorted.allSatisfy { $0.status != .error })
+
+        // Explicit hasError flag and structured error prefixes on idle agents are classified as .error
+        let explicitFlagError = makeAgent(
+            pid: 206,
+            state: .idle,
+            statusDetail: "自訂異常狀態",
+            lastActivity: base.addingTimeInterval(-60),
+            hasError: true
+        )
+        let structuredPrefixError = makeAgent(
+            pid: 207,
+            state: .idle,
+            statusDetail: "Error: rate limit exceeded",
+            lastActivity: base.addingTimeInterval(-50)
+        )
+        let chinesePrefixError = makeAgent(
+            pid: 208,
+            state: .idle,
+            statusDetail: "執行失敗：exit 1",
+            lastActivity: base.addingTimeInterval(-40)
+        )
+
+        XCTAssertEqual(MessengerAggregator.classifyStatus(for: explicitFlagError), .error)
+        XCTAssertEqual(MessengerAggregator.classifyStatus(for: structuredPrefixError), .error)
+        XCTAssertEqual(MessengerAggregator.classifyStatus(for: chinesePrefixError), .error)
     }
 }

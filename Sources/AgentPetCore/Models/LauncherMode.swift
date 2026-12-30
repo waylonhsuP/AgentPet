@@ -221,26 +221,38 @@ public struct NotificationSummary: Equatable, Sendable {
 /// Pure, platform-agnostic contact sorting, preview extraction, timestamp formatting,
 /// and notification prioritization logic shared across Messenger and Pet UI shells.
 public enum MessengerAggregator {
-    private static let errorKeywords: [String] = [
-        "error", "failed", "failure", "crash", "crashed", "exception", "fatal",
-        "錯誤", "失敗", "崩潰", "異常", "受阻", "權限被拒"
+    private static let errorPrefixes: [String] = [
+        "error:", "error：",
+        "fatal:", "fatal：",
+        "exception:", "exception：",
+        "failed:", "failed：",
+        "tool execution failed",
+        "execution failed",
+        "command failed",
+        "錯誤:", "錯誤：",
+        "失敗:", "失敗：",
+        "異常:", "異常：",
+        "協定通訊錯誤",
+        "執行失敗",
+        "啟動失敗",
+        "權限被拒"
     ]
 
     public static func isErrorStatusDetail(_ detail: String) -> Bool {
         let lower = detail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
-        return errorKeywords.contains { lower.contains($0) }
+        return errorPrefixes.contains { lower.hasPrefix($0) }
     }
 
     public static func classifyStatus(for agent: AgentInstance) -> MessengerRowStatus {
         if agent.pendingApprovalCount > 0 || agent.state == .waiting {
             return .waitingPermission
         }
-        if isErrorStatusDetail(agent.statusDetail) {
-            return .error
-        }
         if agent.state == .working {
             return .thinking
+        }
+        if agent.hasError || isErrorStatusDetail(agent.statusDetail) {
+            return .error
         }
         return .idle
     }
