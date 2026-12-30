@@ -3,12 +3,11 @@ use agentpet_core::models::{
 };
 use agentpet_core::transport::ndjson_subprocess::{append_and_extract_lines, MAX_STDOUT_BUFFER_BYTES};
 use agentpet_core::transport::{
-    windows_executable_candidates, AgentWorkerTransport, AgyAcpTransport, StructuredWorkerRegistry,
+    windows_executable_candidates, AgentWorkerTransport, AgyAcpTransport,
+    ClaudeStreamJsonTransport, CodexAppServerTransport, StructuredWorkerRegistry,
 };
 #[cfg(unix)]
-use agentpet_core::transport::{
-    ClaudeStreamJsonTransport, CodexAppServerTransport, NdjsonSubprocess, StdioJsonRpcClient,
-};
+use agentpet_core::transport::{NdjsonSubprocess, StdioJsonRpcClient};
 use async_trait::async_trait;
 #[cfg(unix)]
 use serde_json::json;
