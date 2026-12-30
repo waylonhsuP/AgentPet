@@ -417,4 +417,88 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(exactAgyLog?.standardizedFileURL, agyTranscriptURL.standardizedFileURL)
     }
 
+    func testThinTerminalInjectorNormalizeTtyParseAndMatchTmuxPanes() {
+        // 1. normalizeTty handles blanks, missing markers, short names, and full /dev paths.
+        XCTAssertEqual(TerminalInputInjector.normalizeTty(""), "")
+        XCTAssertEqual(TerminalInputInjector.normalizeTty("   \n"), "")
+        XCTAssertEqual(TerminalInputInjector.normalizeTty("?"), "")
+        XCTAssertEqual(TerminalInputInjector.normalizeTty("??"), "")
+        XCTAssertEqual(TerminalInputInjector.normalizeTty("ttys004"), "/dev/ttys004")
+        XCTAssertEqual(TerminalInputInjector.normalizeTty("  ttys012\n"), "/dev/ttys012")
+        XCTAssertEqual(TerminalInputInjector.normalizeTty("/dev/ttys007"), "/dev/ttys007")
+
+        // 2. parseTmuxPanes parses valid tab-delimited lines and skips malformed entries.
+        let rawTmuxOutput = """
+        work\t%1\t1001\t/dev/ttys001
+        dev\t%2\t2002\tttys002
+        bad-line-without-tabs
+        badpid\t%3\tnotanumber\t/dev/ttys003
+        ops\t%4\t4004\t/dev/ttys004
+        """
+        let panes = TerminalInputInjector.parseTmuxPanes(output: rawTmuxOutput)
+        XCTAssertEqual(panes.count, 3)
+        XCTAssertEqual(
+            panes[0],
+            TmuxPaneInfo(sessionName: "work", paneId: "%1", panePid: 1001, paneTty: "/dev/ttys001")
+        )
+        XCTAssertEqual(
+            panes[1],
+            TmuxPaneInfo(sessionName: "dev", paneId: "%2", panePid: 2002, paneTty: "ttys002")
+        )
+        XCTAssertEqual(
+            panes[2],
+            TmuxPaneInfo(sessionName: "ops", paneId: "%4", panePid: 4004, paneTty: "/dev/ttys004")
+        )
+
+        // 3. matchTmuxPane prioritizes direct PID -> ancestor PID -> normalized TTY fallback.
+        let processTable: [Int32: ProcessTreeNode] = [
+            2002: ProcessTreeNode(pid: 2002, ppid: 500, comm: "/bin/zsh", args: "-zsh"),
+            2100: ProcessTreeNode(pid: 2100, ppid: 2002, comm: "/usr/local/bin/node", args: "claude"),
+            9000: ProcessTreeNode(pid: 9000, ppid: 1, comm: "/usr/local/bin/node", args: "codex")
+        ]
+
+        // Direct PID match
+        let direct = TerminalInputInjector.matchTmuxPane(
+            for: 1001,
+            agentTty: "/dev/ttys999",
+            panes: panes,
+            table: processTable
+        )
+        XCTAssertEqual(direct?.paneId, "%1")
+
+        // Ancestor PID match (2100 -> parent 2002 which owns pane %2)
+        let viaAncestor = TerminalInputInjector.matchTmuxPane(
+            for: 2100,
+            agentTty: nil,
+            panes: panes,
+            table: processTable
+        )
+        XCTAssertEqual(viaAncestor?.paneId, "%2")
+
+        // TTY fallback match (short tty "ttys004" matches "/dev/ttys004" on pane %4)
+        let viaTty = TerminalInputInjector.matchTmuxPane(
+            for: 9000,
+            agentTty: "ttys004",
+            panes: panes,
+            table: processTable
+        )
+        XCTAssertEqual(viaTty?.paneId, "%4")
+
+        // Unmatched process & unknown TTY returns nil
+        let unmatched = TerminalInputInjector.matchTmuxPane(
+            for: 9000,
+            agentTty: "??",
+            panes: panes,
+            table: processTable
+        )
+        XCTAssertNil(unmatched)
+
+        // 4. Verify QuickTerminalKey cases & ChatDeliveryChannel availability semantics.
+        XCTAssertEqual(QuickTerminalKey.allCases, [.enter, .yes, .no, .escape, .ctrlC])
+        XCTAssertFalse(ChatDeliveryChannel.unavailable.isAvailable)
+        XCTAssertTrue(ChatDeliveryChannel.tmux(paneId: "%2", sessionName: "dev").isAvailable)
+        XCTAssertTrue(ChatDeliveryChannel.iTerm2(tty: "/dev/ttys002").isAvailable)
+        XCTAssertTrue(ChatDeliveryChannel.appleTerminal(tty: "/dev/ttys002").isAvailable)
+    }
+
 }

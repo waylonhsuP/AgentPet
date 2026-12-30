@@ -5,8 +5,9 @@ import Combine
 /// Supports two clean paths:
 /// 1. Structured Worker (`StructuredWorkerRegistry`): live streaming, sending prompts,
 ///    switching permission modes, answering `ApprovalRequest`, switching models, and resuming history.
-/// 2. External Terminal Agent (`ChatTranscriptReader` + `HookSessionRegistry`): read-only live
-///    conversation inspection plus jumping back to the original terminal/IDE window.
+/// 2. External Terminal Agent (`ChatTranscriptReader` + `HookSessionRegistry` + thin `TerminalInputInjector`):
+///    live transcript inspection, optional thin text/quick-key input injection (tmux / iTerm2 / Terminal.app),
+///    and jumping back to the original terminal/IDE window.
 @MainActor
 public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var agent: AgentInstance
@@ -31,9 +32,14 @@ public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var pendingApproval: ApprovalRequest? = nil
     @Published public private(set) var pendingApprovalCount: Int = 0
     @Published public private(set) var isSubmittingApproval: Bool = false
+    @Published public private(set) var deliveryChannel: ChatDeliveryChannel = .unavailable
+    @Published public private(set) var isSendingExternalInput: Bool = false
 
     public var canChangePermissionMode: Bool {
         isStructuredWorker && !isOrchestratorWorker
+    }
+    public var canInjectExternalInput: Bool {
+        !isStructuredWorker && deliveryChannel.isAvailable
     }
     public var effectiveModel: String? { selectedModelOverride ?? detectedModel }
     public var effectiveModelDisplay: String { AgentModelCatalog.shortDisplayName(for: effectiveModel) ?? "預設" }
@@ -81,6 +87,7 @@ public final class AgentChatSessionStore: ObservableObject {
             self.streamingObserverBox.set(streamToken)
             syncFromStructuredWorker()
         } else {
+            refreshExternalChannel()
             refreshHistory()
         }
         syncReplyingState()
@@ -258,8 +265,33 @@ public final class AgentChatSessionStore: ObservableObject {
             break
         }
 
-        guard isStructuredWorker else {
-            errorMessage = "此為外部終端監控會話（唯讀模式）；請點右上角「跳轉」回到原終端操作，或由「+ 新增 Agent」啟動結構化對話。"
+        if !isStructuredWorker {
+            guard deliveryChannel.isAvailable else {
+                errorMessage = "此為外部終端監控會話（未偵測到可用輸入通道）；請點「跳轉」回到原終端，或點「歷史」切換為歷史接續。"
+                return
+            }
+            guard !isSendingExternalInput else { return }
+            let channel = deliveryChannel
+            isSendingExternalInput = true
+
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let err = TerminalInputInjector.sendText(prompt, via: channel)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isSendingExternalInput = false
+                    if let err {
+                        self.errorMessage = err
+                        self.refreshExternalChannel()
+                    } else {
+                        self.showQuickFeedback("已送入 \(channel.shortChannelName)")
+                        self.onTurnActivity?()
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 600_000_000)
+                            self?.refreshHistory()
+                        }
+                    }
+                }
+            }
             return
         }
 
@@ -282,6 +314,48 @@ public final class AgentChatSessionStore: ObservableObject {
                 guard let self else { return }
                 self.errorMessage = error.localizedDescription
                 self.syncFromStructuredWorker()
+            }
+        }
+    }
+
+    // MARK: - Thin External Terminal Input Injection
+
+    public func refreshExternalChannel() {
+        guard !isStructuredWorker else { return }
+        let targetPid = agent.pid
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let detected = TerminalInputInjector.detectChannel(for: targetPid)
+            await MainActor.run { [weak self] in
+                guard let self, self.agent.pid == targetPid else { return }
+                if self.deliveryChannel != detected {
+                    self.deliveryChannel = detected
+                }
+            }
+        }
+    }
+
+    public func sendQuickKey(_ key: QuickTerminalKey) {
+        guard !isStructuredWorker, deliveryChannel.isAvailable, !isSendingExternalInput else { return }
+        errorMessage = nil
+        isSendingExternalInput = true
+        let channel = deliveryChannel
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let err = TerminalInputInjector.sendQuickKey(key, via: channel)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isSendingExternalInput = false
+                if let err {
+                    self.errorMessage = err
+                    self.refreshExternalChannel()
+                } else {
+                    self.showQuickFeedback("已送出 \(key.label) → \(channel.shortChannelName)")
+                    self.onTurnActivity?()
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        self?.refreshHistory()
+                    }
+                }
             }
         }
     }
