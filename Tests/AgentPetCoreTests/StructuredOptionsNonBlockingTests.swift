@@ -405,21 +405,37 @@ final class StructuredOptionsNonBlockingTests: XCTestCase {
         }
         XCTAssertEqual(store.pendingApproval?.id, "req-nb-1")
 
-        // Sending while card is visible must succeed with no errorMessage lock!
+        // Sending while a `.choice` card is visible must succeed AND auto-dismiss the choice card!
         store.sendMessage("Actually do C instead")
+        XCTAssertNil(store.pendingApproval)
+        XCTAssertEqual(store.pendingApprovalCount, 0)
+        XCTAssertNil(registry.snapshot(for: pid)?.pendingApproval)
         for _ in 0..<20 where transport.sentPrompts.isEmpty {
             try await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertNil(store.errorMessage)
         XCTAssertEqual(transport.sentPrompts, ["Actually do C instead"])
 
-        // 2. Dismissing clears the pending approval card without affecting future new requestIds.
-        store.dismissPendingApproval()
+        // 2. Sending while a non-interactive card is visible also auto-dismisses it.
+        let nonInteractiveReq = ApprovalRequest(
+            id: "denial-send-1",
+            title: "權限受阻（Write）",
+            toolName: "Write",
+            detail: "Write: notes.md",
+            isInteractive: false
+        )
+        transport.emit(.approvalRequired(nonInteractiveReq))
+        for _ in 0..<20 where store.pendingApproval?.id != "denial-send-1" {
+            try await Task.sleep(nanoseconds: 25_000_000)
+            store.syncFromStructuredWorker()
+        }
+        XCTAssertEqual(store.pendingApproval?.id, "denial-send-1")
+        store.sendMessage("Retry after changing permission mode")
         XCTAssertNil(store.pendingApproval)
-        XCTAssertEqual(store.pendingApprovalCount, 0)
         XCTAssertNil(registry.snapshot(for: pid)?.pendingApproval)
 
-        // 3. A brand-new active requestId still displays normally and is NOT cleared by streaming text.
+        // 3. A brand-new active interactive `.permission` requestId still displays normally,
+        // is NOT cleared by streaming text, and CAN be dismissed explicitly via `dismissPendingApproval()`.
         let req2 = ApprovalRequest(
             id: "req-nb-2",
             title: "請求執行 Bash",
@@ -441,8 +457,12 @@ final class StructuredOptionsNonBlockingTests: XCTestCase {
         store.syncFromStructuredWorker()
         XCTAssertEqual(store.pendingApproval?.id, "req-nb-2")
 
-        // 4. Stale non-interactive denial card IS auto-cleared when new streamingText arrives.
         store.dismissPendingApproval()
+        XCTAssertNil(store.pendingApproval)
+        XCTAssertEqual(store.pendingApprovalCount, 0)
+        XCTAssertNil(registry.snapshot(for: pid)?.pendingApproval)
+
+        // 4. Stale non-interactive denial card IS auto-cleared when new streamingText arrives.
         let staleDenial = ApprovalRequest(
             id: "denial-old-1",
             title: "權限受阻（Bash）",

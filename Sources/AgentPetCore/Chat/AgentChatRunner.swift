@@ -402,6 +402,10 @@ public final class AgentChatSessionStore: ObservableObject {
             return
         }
 
+        if pendingApproval?.kind == .choice || pendingApproval?.isInteractive == false {
+            dismissPendingApproval()
+        }
+
         let targetPid = agent.pid
         let registry = structuredRegistry
         Task { [weak self] in
