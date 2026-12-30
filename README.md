@@ -87,7 +87,7 @@ swift run AgentPet
 swift test
 
 # 對本機已安裝的 claude / codex / agy 執行端對端煙霧測試（需先啟動 AgentPet）
-./Scripts/smoke-test-transports.sh
+./scripts/smoke-test-transports.sh
 ```
 
 > 建議日常使用 Release 版本（較省電，並同時產出 `AgentPet` 與 `AgentPetMCP`）：
