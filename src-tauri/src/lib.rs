@@ -57,6 +57,10 @@ pub fn run() {
             commands::close_current_window,
             commands::start_dock_drag,
             commands::resize_dock_window,
+            commands::show_agent_tooltip,
+            commands::hide_agent_tooltip,
+            commands::get_tooltip_data,
+            commands::reset_chat_window_size,
             commands::show_agent_context_menu,
         ])
         .setup(move |app| {
@@ -77,9 +81,11 @@ pub fn run() {
                 restore_dock_position(&dock, &state_for_setup);
 
                 let dock_clone = dock.clone();
+                let handle_for_move = handle.clone();
                 let state_for_move = Arc::clone(&state_for_setup);
                 dock.on_window_event(move |event| {
                     if let WindowEvent::Moved(pos) = event {
+                        window::hide_tooltip_window(&handle_for_move, &state_for_move);
                         let scale = dock_clone.scale_factor().unwrap_or(1.0);
                         state_for_move
                             .save_dock_position(pos.x as f64 / scale, pos.y as f64 / scale);
@@ -219,6 +225,8 @@ mod tests {
 
     #[test]
     fn persisted_ui_state_roundtrips_preferences_and_dock_position() {
+        use super::state::AvatarOverride;
+
         let dir = tempdir().unwrap();
         let path = dir.path().join("ui-state.json");
 
@@ -239,6 +247,18 @@ mod tests {
         state.record_recent_folder("/tmp/project-b");
         state.record_recent_folder("/tmp/project-a");
         state.set_preferred_ide(Some("/Applications/Cursor.app".to_string()));
+        let anime_prefs = state.set_agent_anime_avatar("claude-100", "frieren");
+        assert_eq!(
+            anime_prefs.avatar_overrides.get("claude-100"),
+            Some(&AvatarOverride::Anime {
+                character: "frieren".to_string()
+            })
+        );
+        let reroll_prefs = state.reroll_agent_avatar("codex-200");
+        assert!(matches!(
+            reroll_prefs.avatar_overrides.get("codex-200"),
+            Some(AvatarOverride::Reroll { nonce }) if *nonce > 0
+        ));
 
         let reloaded = PersistedUiState::load(&path);
         assert_eq!(reloaded.avatar_style_mode, "animeOnly");
@@ -255,11 +275,17 @@ mod tests {
             reloaded.preferred_ide.as_deref(),
             Some("/Applications/Cursor.app")
         );
+        assert_eq!(
+            reloaded.avatar_overrides.get("claude-100"),
+            Some(&AvatarOverride::Anime {
+                character: "frieren".to_string()
+            })
+        );
     }
 
     #[test]
     fn anchor_rect_stays_on_secondary_monitor_and_flips_below_when_top_is_tight() {
-        use super::window::anchor_rect_in_work_area;
+        use super::window::{anchor_rect_in_work_area, tooltip_rect_in_work_area};
 
         // Secondary monitor to the right (x: 1920..3840, y: 0..1080), Dock near bottom-right
         let (x, y) = anchor_rect_in_work_area(
@@ -275,6 +301,22 @@ mod tests {
         );
         assert_eq!(x2, -1912.0); // min_x = -1920 + 8
         assert_eq!(y2, 170.0); // below dock: 40 + 120 + 10
+
+        // Tooltip centered above card on right monitor, clamped to right work area edge
+        let (tx, ty, placement) = tooltip_rect_in_work_area(
+            3730.0, 860.0, 96.0, 90.0, 282.0, 186.0, 1920.0, 0.0, 1920.0, 1080.0,
+        );
+        assert_eq!(placement, "above");
+        assert_eq!(tx, 3550.0); // 1920 + 1920 - 282 - 8
+        assert_eq!(ty, 668.0); // 860 - 186 - 6
+
+        // Tooltip near top edge flips below card
+        let (tx2, ty2, placement2) = tooltip_rect_in_work_area(
+            2400.0, 20.0, 96.0, 90.0, 282.0, 186.0, 1920.0, 0.0, 1920.0, 1080.0,
+        );
+        assert_eq!(placement2, "below");
+        assert_eq!(tx2, 2307.0); // 2400 + (96 - 282) / 2
+        assert_eq!(ty2, 116.0); // 20 + 90 + 6
     }
 
     #[test]

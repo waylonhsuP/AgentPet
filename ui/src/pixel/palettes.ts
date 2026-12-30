@@ -1,6 +1,7 @@
 import type {
   AgentThemeId,
   AnimeCharacter,
+  AvatarOverride,
   AvatarStyleMode,
   MinecraftHairstyle,
   MinecraftSkinTone,
@@ -186,6 +187,37 @@ export const ANIME_LABELS: Record<AnimeCharacter, { name: string; series: string
   usagi: { name: "烏薩奇", series: "吉伊卡哇" },
 };
 
+export const MINECRAFT_SKIN_LABELS: Record<MinecraftSkinTone, string> = {
+  porcelain: "白皙膚",
+  classic: "經典麥色",
+  honey: "陽光蜜糖",
+  bronze: "溫潤古銅",
+  cocoa: "深邃可可",
+};
+
+export const MINECRAFT_HAIRSTYLE_LABELS: Record<MinecraftHairstyle, string> = {
+  classicSteve: "經典平瀏海",
+  sideSwept: "金髮斜瀏海",
+  spikyPunk: "刺蝟龐克頭",
+  bobCut: "焦糖鮑伯頭",
+  twinTails: "櫻粉雙馬尾",
+  fluffyCurly: "蓬鬆捲捲頭",
+  longStraight: "午夜長直髮",
+  headbandSport: "銀灰髮帶風",
+  curtainMiddle: "奶茶中分頭",
+  mintCrest: "薄荷挑染頭",
+};
+
+export function formatAvatarSummary(avatar: PetAvatar): string {
+  if (avatar.kind === "anime") {
+    const info = ANIME_LABELS[avatar.character];
+    return info ? `${info.name} · ${info.series}` : avatar.character;
+  }
+  const hair = MINECRAFT_HAIRSTYLE_LABELS[avatar.hairstyle] ?? avatar.hairstyle;
+  const skin = MINECRAFT_SKIN_LABELS[avatar.skinTone] ?? avatar.skinTone;
+  return `${hair} · ${skin}`;
+}
+
 function hashSeed(input: string): number {
   let h = 2166136261;
   for (let i = 0; i < input.length; i++) {
@@ -198,9 +230,19 @@ function hashSeed(input: string): number {
 export function pickAvatarForAgent(
   agentId: string,
   styleMode: AvatarStyleMode,
-  rerollNonce: number
+  rerollNonce: number,
+  overrides?: Record<string, AvatarOverride>
 ): PetAvatar {
-  const h = hashSeed(`${agentId}#${rerollNonce}`);
+  const override = overrides?.[agentId];
+  if (override?.kind === "anime" && ANIME_CHARACTERS.includes(override.character)) {
+    return { kind: "anime", character: override.character };
+  }
+  const seed =
+    override?.kind === "reroll"
+      ? `${agentId}#${rerollNonce}#r${override.nonce}`
+      : `${agentId}#${rerollNonce}`;
+
+  const h = hashSeed(seed);
   if (styleMode === "animeOnly") {
     return { kind: "anime", character: ANIME_CHARACTERS[h % ANIME_CHARACTERS.length] };
   }

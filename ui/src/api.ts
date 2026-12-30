@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AgentDetail,
   AgentModelOption,
@@ -178,6 +179,32 @@ export async function showAgentContextMenu(pid: number): Promise<void> {
   await invoke("show_agent_context_menu", { pid });
 }
 
+export async function showAgentTooltip(
+  pid: number,
+  cardX: number,
+  cardY: number,
+  cardW: number,
+  cardH: number
+): Promise<void> {
+  await invoke("show_agent_tooltip", { pid, cardX, cardY, cardW, cardH });
+}
+
+export async function hideAgentTooltip(): Promise<void> {
+  await invoke("hide_agent_tooltip");
+}
+
+export async function getTooltipData(): Promise<import("./types").TooltipPayload | null> {
+  return invoke<import("./types").TooltipPayload | null>("get_tooltip_data");
+}
+
+export async function startChatResizeDrag(): Promise<void> {
+  await getCurrentWindow().startResizeDragging("SouthEast");
+}
+
+export async function resetChatWindowSize(): Promise<void> {
+  await invoke("reset_chat_window_size");
+}
+
 export function onAgentsUpdated(cb: (agents: AgentSummary[]) => void): Promise<UnlistenFn> {
   return listen<AgentSummary[]>("agents-updated", (e) => cb(e.payload));
 }
@@ -196,4 +223,10 @@ export function onUiPreferencesChanged(
 
 export function onOpenChatRequested(cb: (pid: number) => void): Promise<UnlistenFn> {
   return listen<number>("open-chat-pid", (e) => cb(e.payload));
+}
+
+export function onTooltipUpdated(
+  cb: (payload: import("./types").TooltipPayload | null) => void
+): Promise<UnlistenFn> {
+  return listen<import("./types").TooltipPayload | null>("tooltip-updated", (e) => cb(e.payload));
 }

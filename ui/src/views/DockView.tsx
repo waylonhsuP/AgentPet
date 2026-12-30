@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from
 import {
   getAgents,
   getUiPreferences,
+  hideAgentTooltip,
   isTauriRuntime,
   onAgentsUpdated,
   onUiPreferencesChanged,
@@ -9,6 +10,7 @@ import {
   openNewAgentWindow,
   resizeDockWindow,
   showAgentContextMenu,
+  showAgentTooltip,
   startDockDrag,
 } from "../api";
 import { PixelBuddy } from "../pixel/PixelBuddy";
@@ -82,6 +84,31 @@ export function DockView() {
   const [prefs, setPrefs] = useState<UiPreferences>(DEFAULT_PREFS);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const lastSizeRef = useRef<{ w: number; h: number } | null>(null);
+  const hideTooltipTimerRef = useRef<number | null>(null);
+
+  const cancelHideTooltip = () => {
+    if (hideTooltipTimerRef.current !== null) {
+      window.clearTimeout(hideTooltipTimerRef.current);
+      hideTooltipTimerRef.current = null;
+    }
+  };
+
+  const dismissTooltipNow = () => {
+    cancelHideTooltip();
+    if (isTauriRuntime()) {
+      hideAgentTooltip().catch(() => {});
+    }
+  };
+
+  const scheduleHideTooltip = () => {
+    cancelHideTooltip();
+    hideTooltipTimerRef.current = window.setTimeout(() => {
+      hideTooltipTimerRef.current = null;
+      if (isTauriRuntime()) {
+        hideAgentTooltip().catch(() => {});
+      }
+    }, 80);
+  };
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -98,7 +125,12 @@ export function DockView() {
       unlistenPrefs = fn;
     });
 
+    const onWindowBlur = () => dismissTooltipNow();
+    window.addEventListener("blur", onWindowBlur);
+
     return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      cancelHideTooltip();
       unlistenAgents?.();
       unlistenPrefs?.();
     };
@@ -135,14 +167,23 @@ export function DockView() {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest("button, .buddy-item")) return;
+    dismissTooltipNow();
     if (isTauriRuntime()) {
       startDockDrag().catch(() => {});
     }
   };
 
+  const handleBuddyHoverEnter = (e: MouseEvent<HTMLDivElement>, pid: number) => {
+    if (!isTauriRuntime()) return;
+    cancelHideTooltip();
+    const rect = e.currentTarget.getBoundingClientRect();
+    showAgentTooltip(pid, rect.left, rect.top, rect.width, rect.height).catch(() => {});
+  };
+
   const handleContextMenu = (e: MouseEvent, pid: number) => {
     e.preventDefault();
     e.stopPropagation();
+    dismissTooltipNow();
     if (isTauriRuntime()) {
       showAgentContextMenu(pid).catch(() => {});
     }
@@ -153,15 +194,24 @@ export function DockView() {
   const gridCols = Math.max(1, Math.min(agents.length, maxCols));
 
   const renderBuddy = (agent: AgentSummary) => {
-    const avatar = pickAvatarForAgent(agent.id, prefs.avatarStyleMode, prefs.rerollNonce);
+    const avatar = pickAvatarForAgent(
+      agent.id,
+      prefs.avatarStyleMode,
+      prefs.rerollNonce,
+      prefs.avatarOverrides
+    );
     const showCornerBadge = agent.ownerPid != null || agent.pendingApprovalCount > 0;
     return (
       <div
         key={agent.id}
         className="buddy-item"
         style={buildPillStyle(agent)}
-        title={`${agent.projectLabel} (${agent.cliDisplayName} · PID ${agent.pid})\n${agent.statusDetail}`}
-        onClick={() => openChatWindow(agent.pid).catch(() => {})}
+        onMouseEnter={(e) => handleBuddyHoverEnter(e, agent.pid)}
+        onMouseLeave={scheduleHideTooltip}
+        onClick={() => {
+          dismissTooltipNow();
+          openChatWindow(agent.pid).catch(() => {});
+        }}
         onContextMenu={(e) => handleContextMenu(e, agent.pid)}
       >
         <div className="buddy-avatar-wrap">
@@ -208,6 +258,7 @@ export function DockView() {
     <div
       className="dock-shell"
       onMouseDown={handleDragMouseDown}
+      onMouseLeave={dismissTooltipNow}
       onContextMenu={(e) => e.preventDefault()}
     >
       <div

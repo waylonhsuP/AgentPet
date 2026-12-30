@@ -250,6 +250,7 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
         "tray_reroll" => {
             let prefs = state.update_preferences(|p| {
                 p.reroll_nonce = p.reroll_nonce.wrapping_add(1);
+                p.avatar_overrides.clear();
             });
             let _ = app.emit("ui-preferences-changed", &prefs);
         }

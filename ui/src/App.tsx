@@ -2,8 +2,11 @@ import { useEffect, useState } from "react";
 import { DockView } from "./views/DockView";
 import { ChatView } from "./views/ChatView";
 import { NewAgentView } from "./views/NewAgentView";
+import { TooltipView } from "./views/TooltipView";
 
-function parseRoute(hash: string): { view: "dock" | "chat" | "new-agent"; pid?: number } {
+function parseRoute(
+  hash: string
+): { view: "dock" | "chat" | "new-agent" | "tooltip"; pid?: number } {
   const cleaned = hash.replace(/^#/, "");
   if (cleaned.startsWith("/chat")) {
     const query = cleaned.includes("?") ? cleaned.split("?")[1] : "";
@@ -14,6 +17,9 @@ function parseRoute(hash: string): { view: "dock" | "chat" | "new-agent"; pid?: 
   }
   if (cleaned.startsWith("/new-agent")) {
     return { view: "new-agent" };
+  }
+  if (cleaned.startsWith("/tooltip")) {
+    return { view: "tooltip" };
   }
   return { view: "dock" };
 }
@@ -32,6 +38,9 @@ export function App() {
   }
   if (route.view === "new-agent") {
     return <NewAgentView />;
+  }
+  if (route.view === "tooltip") {
+    return <TooltipView />;
   }
   return <DockView />;
 }

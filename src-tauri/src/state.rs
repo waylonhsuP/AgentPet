@@ -19,6 +19,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const MAX_RECENT_FOLDERS: usize = 12;
+const MAX_AVATAR_OVERRIDES: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum AvatarOverride {
+    Anime { character: String },
+    Reroll { nonce: u64 },
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +36,8 @@ pub struct UiPreferences {
     pub auto_hide_when_empty: bool,
     pub reroll_nonce: u64,
     pub platform: String,
+    #[serde(default)]
+    pub avatar_overrides: HashMap<String, AvatarOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -49,6 +59,8 @@ pub struct PersistedUiState {
     pub recent_folders: Vec<String>,
     #[serde(default)]
     pub preferred_ide: Option<String>,
+    #[serde(default)]
+    pub avatar_overrides: HashMap<String, AvatarOverride>,
 }
 
 fn default_avatar_style() -> String {
@@ -70,6 +82,7 @@ impl Default for PersistedUiState {
             dock_y: None,
             recent_folders: Vec::new(),
             preferred_ide: None,
+            avatar_overrides: HashMap::new(),
         }
     }
 }
@@ -82,6 +95,7 @@ impl PersistedUiState {
             auto_hide_when_empty: self.auto_hide_when_empty,
             reroll_nonce: self.reroll_nonce,
             platform: current_platform_name().to_string(),
+            avatar_overrides: self.avatar_overrides.clone(),
         }
     }
 
@@ -161,6 +175,14 @@ pub struct StreamDeltaPayload {
     pub streaming_text: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TooltipPayload {
+    pub agent: AgentSummaryDto,
+    pub abbreviated_cwd: Option<String>,
+    pub placement: String,
+}
+
 #[derive(Debug, Clone)]
 struct HookOverrideEntry {
     event: HookEvent,
@@ -180,6 +202,7 @@ pub struct AppState {
     persisted: Mutex<PersistedUiState>,
     persisted_path: PathBuf,
     dock_user_hidden: Mutex<bool>,
+    current_tooltip: Mutex<Option<TooltipPayload>>,
 }
 
 impl AppState {
@@ -250,6 +273,7 @@ impl AppState {
             persisted: Mutex::new(persisted),
             persisted_path,
             dock_user_hidden: Mutex::new(false),
+            current_tooltip: Mutex::new(None),
         })
     }
 
@@ -656,6 +680,64 @@ impl AppState {
         guard.save(&self.persisted_path);
     }
 
+    pub fn avatar_override_for(&self, agent_id: &str) -> Option<AvatarOverride> {
+        self.persisted
+            .lock()
+            .unwrap()
+            .avatar_overrides
+            .get(agent_id)
+            .cloned()
+    }
+
+    pub fn set_agent_anime_avatar(&self, agent_id: &str, character: &str) -> UiPreferences {
+        let mut guard = self.persisted.lock().unwrap();
+        if guard.avatar_overrides.len() >= MAX_AVATAR_OVERRIDES
+            && !guard.avatar_overrides.contains_key(agent_id)
+        {
+            guard.avatar_overrides.clear();
+        }
+        guard.avatar_overrides.insert(
+            agent_id.to_string(),
+            AvatarOverride::Anime {
+                character: character.to_string(),
+            },
+        );
+        guard.save(&self.persisted_path);
+        guard.to_preferences()
+    }
+
+    pub fn reroll_agent_avatar(&self, agent_id: &str) -> UiPreferences {
+        let mut guard = self.persisted.lock().unwrap();
+        if guard.avatar_overrides.len() >= MAX_AVATAR_OVERRIDES
+            && !guard.avatar_overrides.contains_key(agent_id)
+        {
+            guard.avatar_overrides.clear();
+        }
+        let next_nonce = match guard.avatar_overrides.get(agent_id) {
+            Some(AvatarOverride::Reroll { nonce }) => nonce.wrapping_add(1),
+            _ => {
+                // Start from a time-salted nonce so rerolling after an explicit anime override
+                // immediately yields a fresh random look.
+                let millis = Utc::now().timestamp_millis().unsigned_abs();
+                (millis % 100_000).max(1)
+            }
+        };
+        guard.avatar_overrides.insert(
+            agent_id.to_string(),
+            AvatarOverride::Reroll { nonce: next_nonce },
+        );
+        guard.save(&self.persisted_path);
+        guard.to_preferences()
+    }
+
+    pub fn set_tooltip_payload(&self, payload: Option<TooltipPayload>) {
+        *self.current_tooltip.lock().unwrap() = payload;
+    }
+
+    pub fn tooltip_payload(&self) -> Option<TooltipPayload> {
+        self.current_tooltip.lock().unwrap().clone()
+    }
+
     pub fn is_dock_user_hidden(&self) -> bool {
         *self.dock_user_hidden.lock().unwrap()
     }
@@ -667,6 +749,39 @@ impl AppState {
     pub fn remove_external_agent(&self, pid: i32) {
         self.external_agents.lock().unwrap().retain(|a| a.pid != pid);
     }
+}
+
+pub fn abbreviate_home_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let home = user_home_dir().to_string_lossy().into_owned();
+    if home.is_empty() {
+        return trimmed.to_string();
+    }
+    let norm_path = trimmed.replace('\\', "/");
+    let norm_home = home.replace('\\', "/").trim_end_matches('/').to_string();
+    if norm_home.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let matches_home = if cfg!(target_os = "windows") {
+        norm_path.eq_ignore_ascii_case(&norm_home)
+            || (norm_path.len() > norm_home.len()
+                && norm_path[..norm_home.len()].eq_ignore_ascii_case(&norm_home)
+                && norm_path.as_bytes()[norm_home.len()] == b'/')
+    } else {
+        norm_path == norm_home
+            || (norm_path.starts_with(&norm_home)
+                && norm_path.as_bytes().get(norm_home.len()) == Some(&b'/'))
+    };
+
+    if matches_home {
+        let rest = &trimmed[home.trim_end_matches(['/', '\\']).len()..];
+        return format!("~{rest}");
+    }
+    trimmed.to_string()
 }
 
 fn find_matching_override<'a>(

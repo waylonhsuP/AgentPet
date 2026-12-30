@@ -1,8 +1,10 @@
 use crate::focus;
-use crate::state::{AgentDetailDto, AgentSummaryDto, AppState, UiPreferences};
+use crate::state::{AgentDetailDto, AgentSummaryDto, AppState, AvatarOverride, TooltipPayload, UiPreferences};
 use crate::tray::update_tray_summary;
 use crate::window::{
-    open_or_focus_chat_window, open_or_focus_new_agent_window, resize_dock, sync_dock_auto_hide,
+    hide_tooltip_window, open_or_focus_chat_window, open_or_focus_new_agent_window,
+    reset_chat_window_size as reset_chat_size, resize_dock, show_or_update_tooltip_window,
+    sync_dock_auto_hide,
 };
 use agentpet_core::chat::{SessionCatalogRoots, SessionHistoryCatalog};
 use agentpet_core::launch::{AgentLaunchRequest, AgentLauncher};
@@ -451,8 +453,65 @@ pub fn close_current_window(window: WebviewWindow) -> Result<(), String> {
         .map_err(|e| format!("關閉視窗失敗：{e}"))
 }
 
+const ANIME_MENU_ITEMS: &[(&str, &str)] = &[
+    ("gojo", "五條悟（咒術迴戰）"),
+    ("luffy", "魯夫（海賊王）"),
+    ("tanjiro", "炭治郎（鬼滅之刃）"),
+    ("nezuko", "禰豆子（鬼滅之刃）"),
+    ("naruto", "鳴人（火影忍者）"),
+    ("miku", "初音未來（Vocaloid）"),
+    ("frieren", "芙莉蓮（葬送的芙莉蓮）"),
+    ("anya", "安妮亞（間諜家家酒）"),
+    ("goku", "孫悟空（七龍珠）"),
+    ("pikachu", "皮卡丘（寶可夢）"),
+    ("chopper", "喬巴（海賊王）"),
+    ("pochita", "波奇塔（鏈鋸人）"),
+    ("chiikawa", "吉伊卡哇（吉伊卡哇）"),
+    ("hachiware", "小八貓（吉伊卡哇）"),
+    ("usagi", "烏薩奇（吉伊卡哇）"),
+];
+
+/// Mirrors `ui/src/pixel/palettes.ts` FNV-1a hash so the native submenu checkmark matches
+/// the currently rendered anime character even before an explicit override is saved.
+fn current_anime_character_for_agent(
+    agent_id: &str,
+    prefs: &UiPreferences,
+) -> Option<String> {
+    let seed = match prefs.avatar_overrides.get(agent_id) {
+        Some(AvatarOverride::Anime { character }) => return Some(character.clone()),
+        Some(AvatarOverride::Reroll { nonce }) => {
+            format!("{agent_id}#{}#r{nonce}", prefs.reroll_nonce)
+        }
+        None => format!("{agent_id}#{}", prefs.reroll_nonce),
+    };
+
+    if prefs.avatar_style_mode == "minecraftOnly" {
+        return None;
+    }
+
+    let mut h: u32 = 2166136261;
+    for unit in seed.encode_utf16() {
+        h ^= unit as u32;
+        h = h.wrapping_mul(16777619);
+    }
+
+    let len = ANIME_MENU_ITEMS.len() as u32;
+    if prefs.avatar_style_mode == "animeOnly" {
+        return Some(ANIME_MENU_ITEMS[(h % len) as usize].0.to_string());
+    }
+    if h % 100 < 55 {
+        return Some(ANIME_MENU_ITEMS[((h >> 3) % len) as usize].0.to_string());
+    }
+    None
+}
+
 #[tauri::command]
-pub fn start_dock_drag(window: WebviewWindow) -> Result<(), String> {
+pub fn start_dock_drag(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    hide_tooltip_window(&app, &state);
     window
         .start_dragging()
         .map_err(|e| format!("拖曳視窗失敗：{e}"))
@@ -464,12 +523,42 @@ pub fn resize_dock_window(app: AppHandle, width: f64, height: f64) -> Result<(),
 }
 
 #[tauri::command]
+pub async fn show_agent_tooltip(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pid: i32,
+    card_x: f64,
+    card_y: f64,
+    card_w: f64,
+    card_h: f64,
+) -> Result<(), String> {
+    show_or_update_tooltip_window(&app, &state, pid, card_x, card_y, card_w, card_h)
+}
+
+#[tauri::command]
+pub fn hide_agent_tooltip(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    hide_tooltip_window(&app, &state);
+}
+
+#[tauri::command]
+pub fn get_tooltip_data(state: State<'_, Arc<AppState>>) -> Option<TooltipPayload> {
+    state.tooltip_payload()
+}
+
+#[tauri::command]
+pub fn reset_chat_window_size(window: WebviewWindow) -> Result<(), String> {
+    reset_chat_size(&window)
+}
+
+#[tauri::command]
 pub async fn show_agent_context_menu(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     pid: i32,
 ) -> Result<(), String> {
+    hide_tooltip_window(&app, &state);
+
     let Some(agent) = state
         .build_agent_summaries()
         .into_iter()
@@ -478,6 +567,7 @@ pub async fn show_agent_context_menu(
         return Err(format!("找不到 PID {pid} 對應的 Agent。"));
     };
 
+    let prefs = state.ui_preferences();
     let menu = Menu::new(&app).map_err(|e| format!("建立右鍵選單失敗：{e}"))?;
 
     if agent.has_unread {
@@ -526,9 +616,18 @@ pub async fn show_agent_context_menu(
         let preferred_ide = state.preferred_ide();
         let active_ide_name = preferred_ide
             .as_deref()
-            .and_then(|pref| installed_ides.iter().find(|i| i.path == pref))
-            .or_else(|| installed_ides.first())
-            .map(|i| i.name.clone());
+            .and_then(|pref| {
+                installed_ides
+                    .iter()
+                    .find(|i| i.path.eq_ignore_ascii_case(pref))
+                    .map(|i| i.name.clone())
+                    .or_else(|| {
+                        std::path::Path::new(pref)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                    })
+            })
+            .or_else(|| installed_ides.first().map(|i| i.name.clone()));
         let open_ide_label = active_ide_name
             .map(|name| format!("用 {name} 開啟此專案"))
             .unwrap_or_else(|| "用 IDE 開啟".to_string());
@@ -543,27 +642,66 @@ pub async fn show_agent_context_menu(
         .map_err(|e| e.to_string())?;
         menu.append(&ide_item).map_err(|e| e.to_string())?;
 
-        if !installed_ides.is_empty() {
-            let ide_submenu =
-                Submenu::new(&app, "選擇指定 IDE 開啟", true).map_err(|e| e.to_string())?;
-            for ide in &installed_ides {
-                let checked = preferred_ide
-                    .as_deref()
-                    .map(|p| p.eq_ignore_ascii_case(&ide.path))
-                    .unwrap_or(false);
-                let item = CheckMenuItem::with_id(
-                    &app,
-                    format!("ctx:{pid}:ide_path:{}", ide.path),
-                    &ide.name,
-                    true,
-                    checked,
-                    None::<&str>,
-                )
-                .map_err(|e| e.to_string())?;
-                ide_submenu.append(&item).map_err(|e| e.to_string())?;
+        let ide_submenu =
+            Submenu::new(&app, "選擇指定 IDE 開啟", true).map_err(|e| e.to_string())?;
+        let mut preferred_matched_installed = false;
+        for ide in &installed_ides {
+            let checked = preferred_ide
+                .as_deref()
+                .map(|p| p.eq_ignore_ascii_case(&ide.path))
+                .unwrap_or(false);
+            if checked {
+                preferred_matched_installed = true;
             }
-            menu.append(&ide_submenu).map_err(|e| e.to_string())?;
+            let item = CheckMenuItem::with_id(
+                &app,
+                format!("ctx:{pid}:ide_path:{}", ide.path),
+                &ide.name,
+                true,
+                checked,
+                None::<&str>,
+            )
+            .map_err(|e| e.to_string())?;
+            ide_submenu.append(&item).map_err(|e| e.to_string())?;
         }
+        let mut has_ide_entries = !installed_ides.is_empty();
+        if !preferred_matched_installed {
+            if let Some(ref pref) = preferred_ide {
+                if std::path::Path::new(pref).exists() {
+                    let custom_name = std::path::Path::new(pref)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| pref.clone());
+                    let item = CheckMenuItem::with_id(
+                        &app,
+                        format!("ctx:{pid}:ide_path:{pref}"),
+                        custom_name,
+                        true,
+                        true,
+                        None::<&str>,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    ide_submenu.append(&item).map_err(|e| e.to_string())?;
+                    has_ide_entries = true;
+                }
+            }
+        }
+        if has_ide_entries {
+            let sep = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
+            ide_submenu.append(&sep).map_err(|e| e.to_string())?;
+        }
+        let custom_ide_item = MenuItem::with_id(
+            &app,
+            format!("ctx:{pid}:pick_custom_ide"),
+            "選擇其他應用程式...",
+            true,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?;
+        ide_submenu
+            .append(&custom_ide_item)
+            .map_err(|e| e.to_string())?;
+        menu.append(&ide_submenu).map_err(|e| e.to_string())?;
     }
 
     if agent.is_structured_worker {
@@ -599,6 +737,37 @@ pub async fn show_agent_context_menu(
             menu.append(&submenu).map_err(|e| e.to_string())?;
         }
     }
+
+    // Per-agent avatar actions (aligned with Swift AgentBuddyCard)
+    let sep_avatar = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
+    menu.append(&sep_avatar).map_err(|e| e.to_string())?;
+
+    let reroll_item = MenuItem::with_id(
+        &app,
+        format!("ctx:{pid}:reroll_avatar"),
+        "隨機換一張臉",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    menu.append(&reroll_item).map_err(|e| e.to_string())?;
+
+    let anime_submenu = Submenu::new(&app, "指定動漫角色", true).map_err(|e| e.to_string())?;
+    let current_anime = current_anime_character_for_agent(&agent.id, &prefs);
+    for (char_id, label) in ANIME_MENU_ITEMS {
+        let checked = current_anime.as_deref() == Some(*char_id);
+        let item = CheckMenuItem::with_id(
+            &app,
+            format!("ctx:{pid}:anime:{char_id}"),
+            *label,
+            true,
+            checked,
+            None::<&str>,
+        )
+        .map_err(|e| e.to_string())?;
+        anime_submenu.append(&item).map_err(|e| e.to_string())?;
+    }
+    menu.append(&anime_submenu).map_err(|e| e.to_string())?;
 
     let sep_end = PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?;
     menu.append(&sep_end).map_err(|e| e.to_string())?;
@@ -670,6 +839,14 @@ pub fn handle_agent_context_menu_event(app: &AppHandle, raw_id: &str) {
         return;
     }
 
+    if let Some(character) = action.strip_prefix("anime:") {
+        if let Some((agent, _)) = state.find_agent_instance(pid) {
+            let prefs = state.set_agent_anime_avatar(&agent.id(), character);
+            let _ = app_handle.emit("ui-preferences-changed", &prefs);
+        }
+        return;
+    }
+
     match action {
         "mark_read" => {
             if let Some((agent, _)) = state.find_agent_instance(pid) {
@@ -704,6 +881,47 @@ pub fn handle_agent_context_menu_event(app: &AppHandle, raw_id: &str) {
                         .await;
                     });
                 }
+            }
+        }
+        "pick_custom_ide" => {
+            let cwd_opt = state
+                .find_agent_instance(pid)
+                .and_then(|(agent, _)| agent.cwd);
+            let app_for_dialog = app_handle.clone();
+            let state_for_dialog = Arc::clone(&state);
+            #[allow(unused_mut)]
+            let mut builder = app_for_dialog
+                .dialog()
+                .file()
+                .set_title("選擇 IDE 應用程式");
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder.set_directory("/Applications");
+            }
+            #[cfg(target_os = "windows")]
+            {
+                builder = builder.add_filter("應用程式", &["exe", "cmd", "bat"]);
+            }
+            builder.pick_file(move |picked| {
+                let Some(path) = picked.and_then(|fp| fp.into_path().ok()) else {
+                    return;
+                };
+                let ide_path = path.to_string_lossy().into_owned();
+                state_for_dialog.set_preferred_ide(Some(ide_path.clone()));
+                if let Some(cwd) = cwd_opt {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            focus::open_project_in_specific_ide(&cwd, &ide_path)
+                        })
+                        .await;
+                    });
+                }
+            });
+        }
+        "reroll_avatar" => {
+            if let Some((agent, _)) = state.find_agent_instance(pid) {
+                let prefs = state.reroll_agent_avatar(&agent.id());
+                let _ = app_handle.emit("ui-preferences-changed", &prefs);
             }
         }
         "terminate" | "force_kill" => {

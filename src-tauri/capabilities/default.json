@@ -1,11 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default AgentPet desktop capabilities for Dock, Chat, and New Agent windows",
-  "windows": ["dock", "chat", "new-agent"],
+  "description": "Default AgentPet desktop capabilities for Dock, Chat, New Agent, and Tooltip windows",
+  "windows": ["dock", "chat", "new-agent", "tooltip"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
     "core:window:allow-close",
     "core:window:allow-set-size",
     "core:window:allow-set-position",

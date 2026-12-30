@@ -22,12 +22,14 @@ import {
   onUiPreferencesChanged,
   onWorkerStreamDelta,
   openProjectInIde,
+  resetChatWindowSize,
   respondWorkerApproval,
   resumeWorkerSession,
   sendWorkerMessage,
   setActiveChatPid,
   setWorkerPermissionMode,
   spawnStructuredWorker,
+  startChatResizeDrag,
   startDockDrag,
   startFreshWorkerSession,
   switchWorkerModel,
@@ -571,7 +573,12 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
   const isStructured = agent.isStructuredWorker;
   const isMcpWorker = agent.ownerPid != null;
   const activeApproval = pendingApprovals[0] ?? null;
-  const avatar = pickAvatarForAgent(agent.id, prefs.avatarStyleMode, prefs.rerollNonce);
+  const avatar = pickAvatarForAgent(
+    agent.id,
+    prefs.avatarStyleMode,
+    prefs.rerollNonce,
+    prefs.avatarOverrides
+  );
   const rawCurrentModel = (detail.currentModel || agent.model || "").trim();
   const currentModelDisplay = rawCurrentModel || "預設";
   const themeColors = AGENT_THEMES[agent.theme] ?? AGENT_THEMES.generic;
@@ -1013,8 +1020,8 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
           <span>{error}</span>
           <button
             type="button"
-            className="btn"
-            style={{ padding: "1px 6px", fontSize: 10.5 }}
+            className="error-dismiss-btn"
+            title="關閉提示"
             onClick={() => setError(null)}
           >
             ✕
@@ -1073,6 +1080,60 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
           </button>
         </div>
       )}
+
+      {/* Subtle bottom-right resize grip (drag to resize, double-click resets to 500x620) */}
+      <ChatResizeGrip />
+    </div>
+  );
+}
+
+function ChatResizeGrip() {
+  const handleMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !isTauriRuntime()) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (e.detail >= 2) {
+      resetChatWindowSize().catch(() => {});
+      return;
+    }
+
+    const startX = e.screenX;
+    const startY = e.screenY;
+
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", cleanup);
+    };
+
+    const onMove = (moveEvent: globalThis.MouseEvent) => {
+      if (
+        Math.abs(moveEvent.screenX - startX) >= 2 ||
+        Math.abs(moveEvent.screenY - startY) >= 2
+      ) {
+        cleanup();
+        startChatResizeDrag().catch(() => {});
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", cleanup);
+  };
+
+  return (
+    <div
+      className="chat-resize-grip"
+      title="拖曳右下角調整大小（雙擊恢復預設大小）"
+      onMouseDown={handleMouseDown}
+    >
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path
+          d="M13 5L5 13M13 9L9 13M13 12.5L12.5 13"
+          stroke="currentColor"
+          strokeWidth="1.15"
+          strokeLinecap="round"
+        />
+      </svg>
     </div>
   );
 }

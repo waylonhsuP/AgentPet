@@ -106,12 +106,23 @@ export interface ResumableSessionSummary {
   isCurrentSession: boolean;
 }
 
+export type AvatarOverride =
+  | { kind: "anime"; character: AnimeCharacter }
+  | { kind: "reroll"; nonce: number };
+
 export interface UiPreferences {
   avatarStyleMode: AvatarStyleMode;
   dockLayoutMode: DockLayoutMode;
   autoHideWhenEmpty: boolean;
   rerollNonce: number;
   platform: string;
+  avatarOverrides?: Record<string, AvatarOverride>;
+}
+
+export interface TooltipPayload {
+  agent: AgentSummary;
+  abbreviatedCwd?: string | null;
+  placement: "above" | "below";
 }
 
 export interface StreamDeltaPayload {
