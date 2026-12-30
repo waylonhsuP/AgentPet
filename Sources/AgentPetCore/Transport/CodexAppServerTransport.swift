@@ -217,7 +217,7 @@ public final class CodexAppServerTransport: AgentWorkerTransport, @unchecked Sen
     private static func shouldAutoApprove(method: String, mode: AgentPermissionMode) -> Bool {
         let lower = method.lowercased()
         switch mode {
-        case .ask:
+        case .ask, .auto:
             return false
         case .acceptEdits:
             return lower.contains("filechange") || lower.contains("file_change")

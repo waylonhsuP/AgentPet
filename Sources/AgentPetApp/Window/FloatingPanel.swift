@@ -159,7 +159,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                 resumeSessionId: resumeSid,
                 permissionMode: preservedMode
             ) {
-                AgentModelOverrideStore.shared.setModel(normalized, for: newSnap.id)
+                await AgentModelOverrideStore.shared.setModel(normalized, for: newSnap.id)
                 _ = await StructuredWorkerRegistry.shared.stop(pid: oldPid, force: false)
                 await MainActor.run { [weak monitor] in
                     monitor?.refreshDisplayList()

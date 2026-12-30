@@ -302,7 +302,7 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
 
     public static func shouldAutoApprove(toolKind: String?, toolTitle: String? = nil, mode: AgentPermissionMode) -> Bool {
         switch mode {
-        case .ask:
+        case .ask, .auto:
             return false
         case .acceptEdits:
             let kindLower = (toolKind ?? "").lowercased()
