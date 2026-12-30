@@ -424,12 +424,14 @@ pub fn focus_agent_window(state: State<'_, Arc<AppState>>, pid: i32) -> Result<(
     let Some((agent, is_structured)) = state.find_agent_instance(pid) else {
         return Err(format!("找不到 PID {pid} 對應的 Agent。"));
     };
-    focus::focus_agent(&agent, is_structured)
+    let pref = state.preferred_ide();
+    focus::focus_agent(&agent, is_structured, pref.as_deref())
 }
 
 #[tauri::command]
-pub fn open_project_in_ide(cwd: String) -> Result<(), String> {
-    focus::open_project_in_ide(&cwd)
+pub fn open_project_in_ide(state: State<'_, Arc<AppState>>, cwd: String) -> Result<(), String> {
+    let pref = state.preferred_ide();
+    focus::open_project_in_ide(&cwd, pref.as_deref())
 }
 
 #[tauri::command]
@@ -518,15 +520,50 @@ pub async fn show_agent_context_menu(
     menu.append(&focus_item).map_err(|e| e.to_string())?;
 
     if agent.cwd.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        let installed_ides = tokio::task::spawn_blocking(focus::detect_installed_ides)
+            .await
+            .unwrap_or_default();
+        let preferred_ide = state.preferred_ide();
+        let active_ide_name = preferred_ide
+            .as_deref()
+            .and_then(|pref| installed_ides.iter().find(|i| i.path == pref))
+            .or_else(|| installed_ides.first())
+            .map(|i| i.name.clone());
+        let open_ide_label = active_ide_name
+            .map(|name| format!("用 {name} 開啟此專案"))
+            .unwrap_or_else(|| "用 IDE 開啟".to_string());
+
         let ide_item = MenuItem::with_id(
             &app,
             format!("ctx:{pid}:open_ide"),
-            "用 IDE 開啟",
+            open_ide_label,
             true,
             None::<&str>,
         )
         .map_err(|e| e.to_string())?;
         menu.append(&ide_item).map_err(|e| e.to_string())?;
+
+        if !installed_ides.is_empty() {
+            let ide_submenu =
+                Submenu::new(&app, "選擇指定 IDE 開啟", true).map_err(|e| e.to_string())?;
+            for ide in &installed_ides {
+                let checked = preferred_ide
+                    .as_deref()
+                    .map(|p| p.eq_ignore_ascii_case(&ide.path))
+                    .unwrap_or(false);
+                let item = CheckMenuItem::with_id(
+                    &app,
+                    format!("ctx:{pid}:ide_path:{}", ide.path),
+                    &ide.name,
+                    true,
+                    checked,
+                    None::<&str>,
+                )
+                .map_err(|e| e.to_string())?;
+                ide_submenu.append(&item).map_err(|e| e.to_string())?;
+            }
+            menu.append(&ide_submenu).map_err(|e| e.to_string())?;
+        }
     }
 
     if agent.is_structured_worker {
@@ -617,6 +654,22 @@ pub fn handle_agent_context_menu_event(app: &AppHandle, raw_id: &str) {
         return;
     }
 
+    if let Some(ide_path) = action.strip_prefix("ide_path:") {
+        let ide_owned = ide_path.to_string();
+        state.set_preferred_ide(Some(ide_owned.clone()));
+        if let Some((agent, _)) = state.find_agent_instance(pid) {
+            if let Some(cwd) = agent.cwd {
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        focus::open_project_in_specific_ide(&cwd, &ide_owned)
+                    })
+                    .await;
+                });
+            }
+        }
+        return;
+    }
+
     match action {
         "mark_read" => {
             if let Some((agent, _)) = state.find_agent_instance(pid) {
@@ -631,9 +684,10 @@ pub fn handle_agent_context_menu_event(app: &AppHandle, raw_id: &str) {
         }
         "focus" => {
             if let Some((agent, is_structured)) = state.find_agent_instance(pid) {
+                let pref = state.preferred_ide();
                 tauri::async_runtime::spawn(async move {
                     let _ = tokio::task::spawn_blocking(move || {
-                        focus::focus_agent(&agent, is_structured)
+                        focus::focus_agent(&agent, is_structured, pref.as_deref())
                     })
                     .await;
                 });
@@ -642,9 +696,10 @@ pub fn handle_agent_context_menu_event(app: &AppHandle, raw_id: &str) {
         "open_ide" => {
             if let Some((agent, _)) = state.find_agent_instance(pid) {
                 if let Some(cwd) = agent.cwd {
+                    let pref = state.preferred_ide();
                     tauri::async_runtime::spawn(async move {
                         let _ = tokio::task::spawn_blocking(move || {
-                            focus::open_project_in_ide(&cwd)
+                            focus::open_project_in_ide(&cwd, pref.as_deref())
                         })
                         .await;
                     });

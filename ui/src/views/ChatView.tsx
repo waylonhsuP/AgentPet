@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import {
   closeCurrentWindow,
   focusAgentWindow,
@@ -18,14 +27,14 @@ import {
   sendWorkerMessage,
   setActiveChatPid,
   setWorkerPermissionMode,
+  spawnStructuredWorker,
   startDockDrag,
   startFreshWorkerSession,
   switchWorkerModel,
-  terminateAgent,
 } from "../api";
 import { MarkdownText } from "../components/MarkdownText";
 import { PixelBuddy } from "../pixel/PixelBuddy";
-import { pickAvatarForAgent } from "../pixel/palettes";
+import { AGENT_THEMES, hexAlpha, pickAvatarForAgent } from "../pixel/palettes";
 import type {
   AgentDetail,
   AgentModelOption,
@@ -44,17 +53,57 @@ const DEFAULT_PREFS: UiPreferences = {
   platform: "macos",
 };
 
-function permissionLabel(mode: AgentPermissionMode): string {
-  switch (mode) {
-    case "ask":
-      return "每次確認 (ask)";
-    case "acceptEdits":
-      return "自動同意編輯 (acceptEdits)";
-    case "auto":
-      return "Auto 模式 (auto)";
-    case "bypassAll":
-      return "全部自動同意 (bypassAll)";
-  }
+interface PermissionMeta {
+  shortLabel: string;
+  detailLabel: string;
+  tint: string;
+  icon: string;
+}
+
+const PERMISSION_META: Record<AgentPermissionMode, PermissionMeta> = {
+  ask: {
+    shortLabel: "預設詢問",
+    detailLabel: "每次執行指令或改檔前詢問",
+    tint: "#73D9FF",
+    icon: "✋",
+  },
+  acceptEdits: {
+    shortLabel: "自動編輯",
+    detailLabel: "自動同意改檔，執行指令仍詢問",
+    tint: "#59E099",
+    icon: "✎",
+  },
+  auto: {
+    shortLabel: "Auto 模式",
+    detailLabel: "Claude 自行判斷風險，擋下危險操作",
+    tint: "#B794FF",
+    icon: "✦",
+  },
+  bypassAll: {
+    shortLabel: "全部自動同意",
+    detailLabel: "自動同意工具與指令（仍保留問答）",
+    tint: "#FFB84D",
+    icon: "⚡",
+  },
+};
+
+function permissionOptionsForProvider(providerId: string): AgentPermissionMode[] {
+  return providerId.toLowerCase() === "claude"
+    ? ["ask", "acceptEdits", "auto", "bypassAll"]
+    : ["ask", "acceptEdits", "bypassAll"];
+}
+
+function relativeAgeLabel(isoDate: string): string {
+  const ts = Date.parse(isoDate);
+  if (Number.isNaN(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "剛剛";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m 前`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h 前`;
+  const days = Math.floor(hours / 24);
+  return `${days}d 前`;
 }
 
 function ToolActivityRow({ message }: { message: ChatMessage }) {
@@ -150,6 +199,9 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [switching, setSwitching] = useState(false);
 
+  // Custom glass dropdown state
+  const [openMenu, setOpenMenu] = useState<"model" | "permission" | null>(null);
+
   // History / Resume drawer state
   const [showHistory, setShowHistory] = useState(false);
   const [sessions, setSessions] = useState<ResumableSessionSummary[]>([]);
@@ -162,6 +214,7 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const customModelInputRef = useRef<HTMLInputElement | null>(null);
   const lastAgentSigRef = useRef<string | null>(null);
 
   const buildAgentSignature = (a: {
@@ -230,6 +283,9 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
       setPid(nextPid);
       setError(null);
       setShowHistory(false);
+      setSessionFilter("");
+      setShowCustomModel(false);
+      setOpenMenu(null);
     }).then((fn) => {
       unlistenOpen = fn;
     });
@@ -239,6 +295,34 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
       unlistenOpen?.();
     };
   }, []);
+
+  // Close glass popover menus on outside click
+  useEffect(() => {
+    if (!openMenu) return;
+    const close = () => setOpenMenu(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [openMenu]);
+
+  // Esc key handler: close popover -> custom model -> history drawer -> chat window
+  useEffect(() => {
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      if (openMenu) {
+        setOpenMenu(null);
+      } else if (showCustomModel) {
+        setShowCustomModel(false);
+      } else if (showHistory) {
+        setShowHistory(false);
+        setSessionFilter("");
+      } else {
+        closeCurrentWindow().catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [openMenu, showCustomModel, showHistory]);
 
   useEffect(() => {
     lastAgentSigRef.current = null;
@@ -278,16 +362,13 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
     };
   }, [pid, loadDetail]);
 
-  // Auto-scroll to bottom on new messages or streaming text
+  // Auto-scroll to bottom on new messages, streaming text, or thinking indicator
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
-  }, [detail?.messages.length, streamingText]);
+  }, [detail?.messages.length, streamingText, detail?.agent.state]);
 
-  const openHistoryDrawer = async () => {
+  const fetchSessions = useCallback(async () => {
     if (!detail?.agent.cwd) return;
-    const nextOpen = !showHistory;
-    setShowHistory(nextOpen);
-    if (!nextOpen) return;
     setLoadingSessions(true);
     try {
       const list = await listResumableSessions(
@@ -302,6 +383,18 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
     } finally {
       setLoadingSessions(false);
     }
+  }, [detail?.agent.cwd, detail?.agent.providerId, detail?.agent.pid, detail?.sessionId]);
+
+  const toggleHistoryDrawer = async () => {
+    if (!detail?.agent.cwd) return;
+    setOpenMenu(null);
+    const nextOpen = !showHistory;
+    setShowHistory(nextOpen);
+    if (!nextOpen) {
+      setSessionFilter("");
+      return;
+    }
+    await fetchSessions();
   };
 
   const filteredSessions = useMemo(() => {
@@ -325,7 +418,10 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
       const outcome = await sendWorkerMessage(pid, text);
       setInput("");
       if (outcome === "__OPEN_HISTORY__") {
-        await openHistoryDrawer();
+        if (!showHistory) {
+          setShowHistory(true);
+          await fetchSessions();
+        }
       } else if (outcome.startsWith("__SWITCH_MODEL__:")) {
         const modelId = outcome.slice("__SWITCH_MODEL__:".length).trim();
         if (modelId) {
@@ -371,6 +467,7 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
 
   const handlePermissionChange = async (mode: AgentPermissionMode) => {
     if (pid == null) return;
+    setOpenMenu(null);
     setError(null);
     try {
       await setWorkerPermissionMode(pid, mode);
@@ -381,7 +478,8 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
   };
 
   const handleSwitchModel = async (modelId: string) => {
-    if (pid == null || !modelId.trim()) return;
+    if (pid == null) return;
+    setOpenMenu(null);
     setSwitching(true);
     setError(null);
     try {
@@ -397,13 +495,35 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
   };
 
   const handleResumeSession = async (sessionId: string) => {
-    if (pid == null) return;
+    const trimmedSid = sessionId.trim();
+    if (!detail || pid == null || !trimmedSid) return;
     setSwitching(true);
     setError(null);
     try {
-      const updated = await resumeWorkerSession(pid, sessionId);
-      setShowHistory(false);
-      setPid(updated.pid);
+      if (detail.agent.isStructuredWorker) {
+        const updated = await resumeWorkerSession(pid, trimmedSid);
+        setShowHistory(false);
+        setSessionFilter("");
+        setPid(updated.pid);
+      } else {
+        // External terminal: spawn a brand-new structured worker resuming the chosen session
+        // without interrupting the original terminal window.
+        const cwd = detail.agent.cwd?.trim();
+        if (!cwd) {
+          throw new Error("找不到專案工作目錄，無法接續歷史對話。");
+        }
+        const spawned = await spawnStructuredWorker({
+          providerId: detail.agent.providerId,
+          directoryPath: cwd,
+          model: null,
+          initialPrompt: null,
+          resumeSessionId: trimmedSid,
+          permissionMode: "ask",
+        });
+        setShowHistory(false);
+        setSessionFilter("");
+        setPid(spawned.pid);
+      }
     } catch (err) {
       setError(String(err));
     } finally {
@@ -418,6 +538,7 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
     try {
       const updated = await startFreshWorkerSession(pid);
       setShowHistory(false);
+      setSessionFilter("");
       setPid(updated.pid);
     } catch (err) {
       setError(String(err));
@@ -451,11 +572,35 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
   const isMcpWorker = agent.ownerPid != null;
   const activeApproval = pendingApprovals[0] ?? null;
   const avatar = pickAvatarForAgent(agent.id, prefs.avatarStyleMode, prefs.rerollNonce);
-  const currentModelDisplay = detail.currentModel || agent.model || "預設模型";
+  const rawCurrentModel = (detail.currentModel || agent.model || "").trim();
+  const currentModelDisplay = rawCurrentModel || "預設";
+  const themeColors = AGENT_THEMES[agent.theme] ?? AGENT_THEMES.generic;
+  const isThinkingOnly =
+    agent.state === "working" && !streamingText && !activeApproval?.isInteractive;
+
+  const effectivePermission: AgentPermissionMode =
+    agent.providerId.toLowerCase() !== "claude" && agent.permissionMode === "auto"
+      ? "ask"
+      : agent.permissionMode;
+  const permMeta = PERMISSION_META[effectivePermission];
+  const permOptions = permissionOptionsForProvider(agent.providerId);
+  const trimmedSearch = sessionFilter.trim();
+
+  const panelStyle = {
+    "--chat-accent": themeColors.accentColor,
+    "--chat-accent-border": hexAlpha(themeColors.accentColor, 0.42),
+    "--chat-accent-strong": hexAlpha(themeColors.accentColor, 0.72),
+    "--chat-accent-soft": hexAlpha(themeColors.accentColor, 0.16),
+    "--chat-primary": themeColors.bodyPrimary,
+    "--chat-primary-soft": hexAlpha(themeColors.bodyPrimary, 0.34),
+  } as CSSProperties;
+
+  const canSend =
+    !sending && !switching && Boolean(input.trim()) && !Boolean(activeApproval?.isInteractive);
 
   return (
-    <div className="glass-panel">
-      {/* Header */}
+    <div className="glass-panel chat-panel" style={panelStyle}>
+      {/* Streamlined Swift-parity Header */}
       <div className="chat-header" onMouseDown={handleHeaderDrag}>
         <div className="chat-header-left">
           <PixelBuddy
@@ -464,19 +609,16 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
             state={agent.state}
             hasUnread={false}
             seed={agent.pid}
-            size={36}
+            size={34}
           />
           <div className="chat-title-wrap">
             <div className="chat-title-row">
               <span className="chat-title">{agent.projectLabel}</span>
-              <span className={`pill ${isStructured ? "pill-structured" : "pill-readonly"}`}>
-                {isStructured ? `Structured · ${agent.providerId}` : `外部終端 · ${agent.providerId}`}
-              </span>
+              <span className={`state-dot ${agent.state}`} title={agent.statusDetail} />
             </div>
             <div className="chat-subtitle">
-              <span className={`state-dot ${agent.state}`} />
-              <span>{agent.statusDetail}</span>
-              <span>· PID {agent.pid}</span>
+              <span className="chat-provider-name">{agent.cliDisplayName}</span>
+              <span className="chat-pid-label">· PID {agent.pid}</span>
             </div>
           </div>
         </div>
@@ -484,37 +626,27 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
         <div className="chat-header-actions">
           <button
             type="button"
-            className="btn btn-icon"
-            title={isStructured ? "開啟專案視窗" : "跳轉原終端"}
+            className="header-jump-pill"
+            title={isStructured ? "開啟專案視窗" : "跳轉至所屬 Terminal / IDE 視窗"}
             onClick={() => focusAgentWindow(agent.pid).catch(() => {})}
           >
-            ↗
+            <span>↗</span>
+            <span>跳轉</span>
           </button>
           {agent.cwd ? (
             <button
               type="button"
-              className="btn btn-icon"
-              title="用 IDE 開啟"
+              className="header-circle-btn"
+              title="用 IDE 開啟 / 聚焦此專案"
               onClick={() => openProjectInIde(agent.cwd!).catch(() => {})}
             >
-              ⌘
+              &lt;/&gt;
             </button>
           ) : null}
           <button
             type="button"
-            className="btn btn-icon"
-            title="關閉 Agent"
-            onClick={async () => {
-              await terminateAgent(agent.pid, false).catch(() => {});
-              await closeCurrentWindow().catch(() => {});
-            }}
-          >
-            ⏹
-          </button>
-          <button
-            type="button"
-            className="btn btn-icon"
-            title="關閉視窗"
+            className="header-circle-btn"
+            title="關閉對話視窗 (Esc)"
             onClick={() => closeCurrentWindow().catch(() => {})}
           >
             ✕
@@ -522,78 +654,150 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
         </div>
       </div>
 
-      {/* Model, Permission & History Bar */}
+      {/* Glass Controls Bar (Model Pill + History Pill + Permission Pill) */}
       <div className="chat-controls-bar">
         {isStructured ? (
-          <>
-            <select
-              className="control-select"
-              disabled={switching}
-              value={models.some((m) => m.id === currentModelDisplay) ? currentModelDisplay : "__current__"}
-              onChange={(e) => {
-                if (e.target.value === "__custom__") {
-                  setShowCustomModel(true);
-                } else if (e.target.value !== "__current__") {
-                  handleSwitchModel(e.target.value);
-                }
-              }}
-              title="切換模型（保留原對話續聊）"
-            >
-              {!models.some((m) => m.id === currentModelDisplay) ? (
-                <option value="__current__">Model: {currentModelDisplay}</option>
-              ) : null}
-              {models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  Model: {m.label}
-                </option>
-              ))}
-              <option value="__custom__">自訂 Model ID...</option>
-            </select>
-
-            {isMcpWorker ? (
-              <span
-                className="pill pill-locked"
-                title="MCP 派出的 Worker 鎖定人工確認模式（Human-in-the-Loop）"
-              >
-                🔒 MCP · 人工確認
-              </span>
-            ) : (
-              <select
-                className="control-select"
-                value={
-                  agent.providerId.toLowerCase() !== "claude" && agent.permissionMode === "auto"
-                    ? "ask"
-                    : agent.permissionMode
-                }
-                onChange={(e) => handlePermissionChange(e.target.value as AgentPermissionMode)}
-                title="即時切換權限模式"
-              >
-                <option value="ask">{permissionLabel("ask")}</option>
-                <option value="acceptEdits">{permissionLabel("acceptEdits")}</option>
-                {agent.providerId.toLowerCase() === "claude" ? (
-                  <option value="auto">{permissionLabel("auto")}</option>
-                ) : null}
-                <option value="bypassAll">{permissionLabel("bypassAll")}</option>
-              </select>
-            )}
-
+          <div className="glass-dropdown-wrap" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
-              className="btn"
-              style={{ padding: "3px 9px", fontSize: 11.5 }}
-              disabled={switching || !agent.cwd}
-              onClick={openHistoryDrawer}
+              className="glass-pill-btn model-pill"
+              disabled={switching}
+              title="切換此 Agent 使用的模型"
+              onClick={() => setOpenMenu((m) => (m === "model" ? null : "model"))}
             >
-              {showHistory ? "收起歷史" : "歷史對話"}
+              <span className="pill-accent-icon">◈</span>
+              <span className="pill-mono-text">Model: {currentModelDisplay}</span>
+              <span className="pill-caret">{openMenu === "model" ? "▴" : "▾"}</span>
             </button>
-          </>
+
+            {openMenu === "model" ? (
+              <div className="glass-popover">
+                {models.map((m) => {
+                  const isCurrent =
+                    m.id === ""
+                      ? rawCurrentModel === ""
+                      : rawCurrentModel.toLowerCase() === m.id.toLowerCase();
+                  return (
+                    <button
+                      key={m.id || "__default__"}
+                      type="button"
+                      className={`glass-popover-item ${isCurrent ? "active" : ""}`}
+                      onClick={() => handleSwitchModel(m.id)}
+                    >
+                      <span className="popover-check">{isCurrent ? "✓" : ""}</span>
+                      <span className="popover-main">
+                        <span>{m.label}</span>
+                        {m.detail ? <span className="popover-sub">{m.detail}</span> : null}
+                      </span>
+                    </button>
+                  );
+                })}
+                <div className="glass-popover-sep" />
+                <button
+                  type="button"
+                  className="glass-popover-item"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setCustomModel(rawCurrentModel);
+                    setShowCustomModel(true);
+                    setTimeout(() => customModelInputRef.current?.focus(), 40);
+                  }}
+                >
+                  <span className="popover-check" />
+                  <span>自訂 Model ID...</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
         ) : (
           <span
-            className="pill pill-readonly"
+            className="glass-pill-btn readonly-pill"
             title="外部終端會話請跳轉回原終端切換模型"
           >
-            Model: {currentModelDisplay}（唯讀）
+            <span className="pill-accent-icon" style={{ opacity: 0.78 }}>
+              ◈
+            </span>
+            <span className="pill-mono-text">Model: {currentModelDisplay}</span>
           </span>
+        )}
+
+        {/* History button available for BOTH structured workers and external terminals */}
+        {agent.cwd ? (
+          <button
+            type="button"
+            className={`glass-pill-btn history-pill ${showHistory ? "active" : ""}`}
+            disabled={switching}
+            title="瀏覽與接續此專案的歷史對話（同輸入 /resume）"
+            onClick={toggleHistoryDrawer}
+          >
+            <span className="pill-accent-icon" style={{ color: showHistory ? "#7FE3FF" : undefined }}>
+              ↺
+            </span>
+            <span>歷史</span>
+            <span className="pill-caret">{showHistory ? "▴" : "▾"}</span>
+          </button>
+        ) : null}
+
+        <div className="controls-spacer" />
+
+        {isStructured ? (
+          isMcpWorker ? (
+            <span
+              className="glass-pill-btn mcp-lock-pill"
+              title="由 MCP 主管派出的 Worker 固定維持人工確認安全原則"
+            >
+              <span>🔒</span>
+              <span>MCP · 人工確認</span>
+            </span>
+          ) : (
+            <div className="glass-dropdown-wrap" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="glass-pill-btn perm-pill"
+                style={
+                  {
+                    "--perm-tint": permMeta.tint,
+                    "--perm-bg": hexAlpha(permMeta.tint, 0.16),
+                    "--perm-border": hexAlpha(permMeta.tint, 0.48),
+                  } as CSSProperties
+                }
+                title="即時切換權限模式（僅影響手動啟動的 Agent；MCP Worker 固定維持人工確認）"
+                onClick={() => setOpenMenu((m) => (m === "permission" ? null : "permission"))}
+              >
+                <span style={{ color: permMeta.tint }}>{permMeta.icon}</span>
+                <span>{permMeta.shortLabel}</span>
+                <span className="pill-caret">{openMenu === "permission" ? "▴" : "▾"}</span>
+              </button>
+
+              {openMenu === "permission" ? (
+                <div className="glass-popover align-right">
+                  {permOptions.map((opt) => {
+                    const meta = PERMISSION_META[opt];
+                    const isCurrent = opt === effectivePermission;
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        className={`glass-popover-item ${isCurrent ? "active" : ""}`}
+                        onClick={() => handlePermissionChange(opt)}
+                      >
+                        <span className="popover-check">{isCurrent ? "✓" : ""}</span>
+                        <span className="popover-main">
+                          <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                            <span style={{ color: meta.tint }}>{meta.icon}</span>
+                            <span>{meta.shortLabel}</span>
+                          </span>
+                          <span className="popover-sub">{meta.detailLabel}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          )
+        ) : (
+          <span className="controls-muted-label">外部終端 · 唯讀監控</span>
         )}
       </div>
 
@@ -601,98 +805,168 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
       {showCustomModel && isStructured ? (
         <div className="chat-controls-bar" style={{ gap: 6 }}>
           <input
+            ref={customModelInputRef}
             type="text"
-            className="text-input"
+            className="text-input chat-accent-input"
             style={{ flex: 1, padding: "4px 8px" }}
-            placeholder="輸入自訂 Model ID（例如 claude-sonnet-4-6）"
+            placeholder="輸入 Model ID（如 opus / gpt-5.4）"
             value={customModel}
             onChange={(e) => setCustomModel(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") handleSwitchModel(customModel);
+              if (e.key === "Enter" && customModel.trim()) handleSwitchModel(customModel);
             }}
           />
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn chat-accent-btn"
             disabled={!customModel.trim() || switching}
             onClick={() => handleSwitchModel(customModel)}
           >
-            切換
+            套用
           </button>
-          <button type="button" className="btn" onClick={() => setShowCustomModel(false)}>
-            取消
+          <button type="button" className="btn btn-icon" onClick={() => setShowCustomModel(false)}>
+            ✕
           </button>
         </div>
       ) : null}
 
-      {/* History & Resume Sheet */}
-      {showHistory && isStructured ? (
+      {/* History & Resume Drawer (Structured + External Terminal) */}
+      {showHistory ? (
         <div className="drawer-sheet">
-          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <div className="drawer-header">
+            <div className="drawer-title">
+              <span style={{ color: "#7FE3FF" }}>↺</span>
+              <span>歷史對話（{agent.projectLabel}）</span>
+            </div>
+            <div className="drawer-actions">
+              {isStructured ? (
+                <button
+                  type="button"
+                  className="drawer-new-pill"
+                  disabled={switching}
+                  title="以全新空對話重啟此結構化 Agent"
+                  onClick={handleStartFresh}
+                >
+                  + 新對話
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="drawer-icon-btn"
+                disabled={loadingSessions}
+                title="重新掃描此資料夾的歷史對話"
+                onClick={fetchSessions}
+              >
+                ↻
+              </button>
+              <button
+                type="button"
+                className="drawer-icon-btn"
+                title="關閉歷史對話清單 (Esc)"
+                onClick={() => {
+                  setShowHistory(false);
+                  setSessionFilter("");
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+
+          <div className="drawer-search-box">
+            <span className="drawer-search-icon">⌕</span>
             <input
               type="text"
-              className="text-input"
-              placeholder="搜尋歷史對話..."
+              className="drawer-search-input"
+              placeholder="搜尋對話內容或貼上 Session ID..."
               value={sessionFilter}
               onChange={(e) => setSessionFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  if (filteredSessions.length === 0 && trimmedSearch) {
+                    handleResumeSession(trimmedSearch);
+                  } else if (filteredSessions.length === 1) {
+                    handleResumeSession(filteredSessions[0].id);
+                  }
+                }
+              }}
             />
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={switching}
-              onClick={handleStartFresh}
-              style={{ flexShrink: 0 }}
-            >
-              開啟新對話
-            </button>
+            {sessionFilter ? (
+              <button
+                type="button"
+                className="drawer-icon-btn"
+                title="清除搜尋"
+                onClick={() => setSessionFilter("")}
+              >
+                ✕
+              </button>
+            ) : null}
           </div>
+
           <div className="session-list">
             {loadingSessions ? (
-              <div style={{ color: "var(--text-muted)", fontSize: 11.5 }}>載入歷史會話中...</div>
+              <div className="drawer-empty">正在掃描此專案的歷史對話...</div>
             ) : filteredSessions.length === 0 ? (
-              <div style={{ color: "var(--text-muted)", fontSize: 11.5 }}>此資料夾尚無可接續的歷史對話</div>
+              <div className="drawer-empty">
+                <div>
+                  {sessions.length === 0
+                    ? "此資料夾尚無可接續的歷史對話"
+                    : `找不到符合「${trimmedSearch}」的歷史對話`}
+                </div>
+                {trimmedSearch ? (
+                  <button
+                    type="button"
+                    className="drawer-direct-resume"
+                    disabled={switching}
+                    onClick={() => handleResumeSession(trimmedSearch)}
+                  >
+                    直接以 Session ID「{trimmedSearch.slice(0, 16)}」接續
+                  </button>
+                ) : null}
+              </div>
             ) : (
               filteredSessions.map((s) => (
                 <button
                   key={s.id}
                   type="button"
-                  className="session-item"
-                  disabled={switching || s.isCurrentSession || s.isActiveInOtherAgent}
+                  className={`session-item ${s.isCurrentSession ? "current" : ""}`}
+                  disabled={switching}
                   onClick={() => handleResumeSession(s.id)}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ fontWeight: 600, fontSize: 12 }}>{s.title}</span>
-                    <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                      {s.isCurrentSession
-                        ? "目前會話"
-                        : s.isActiveInOtherAgent
-                        ? "其他視窗使用中"
-                        : s.id.slice(0, 8)}
+                  <div className="session-row-top">
+                    <span className="session-row-title">
+                      {s.isCurrentSession ? <span style={{ color: "#47E68F" }}>✓ </span> : null}
+                      {s.title}
                     </span>
+                    <span className="session-row-age">{relativeAgeLabel(s.updatedAt)}</span>
                   </div>
-                  {s.lastMessagePreview ? (
-                    <div
-                      style={{
-                        fontSize: 11,
-                        color: "var(--text-secondary)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {s.lastMessagePreview}
-                    </div>
-                  ) : null}
+                  <div className="session-row-meta">
+                    <span className="session-short-id">{s.id.slice(0, 8)}</span>
+                    {s.isCurrentSession ? (
+                      <span className="session-badge current">目前對話</span>
+                    ) : s.isActiveInOtherAgent ? (
+                      <span className="session-badge other">其他視窗使用中</span>
+                    ) : null}
+                    {s.lastMessagePreview ? (
+                      <span className="session-preview">· {s.lastMessagePreview}</span>
+                    ) : null}
+                  </div>
                 </button>
               ))
             )}
           </div>
+
+          {!isStructured ? (
+            <div className="drawer-external-hint">
+              提示：目前檢視外部終端紀錄；點選歷史對話會新開一隻結構化小人接續，不中斷原終端視窗。
+            </div>
+          ) : null}
         </div>
       ) : null}
 
       {/* Messages Stream */}
       <div className="chat-messages">
-        {messages.length === 0 && !streamingText ? (
+        {messages.length === 0 && !streamingText && !isThinkingOnly ? (
           <div style={{ margin: "auto", textAlign: "center", color: "var(--text-muted)", fontSize: 12 }}>
             {isStructured ? "輸入訊息開始與 Worker 對話" : "尚無可顯示的對話紀錄"}
           </div>
@@ -715,6 +989,17 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
             <div className="msg-bubble">
               <MarkdownText text={streamingText} />
               <span className="streaming-indicator" />
+            </div>
+          </div>
+        ) : isThinkingOnly ? (
+          <div className="msg-row assistant">
+            <div className="msg-bubble thinking-bubble">
+              <span className="thinking-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span>思考回覆中...</span>
             </div>
           </div>
         ) : null}
@@ -747,7 +1032,7 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
         />
       ) : null}
 
-      {/* Footer: Composer (Structured) OR Read-only Jump Bar (External Terminal) */}
+      {/* Footer: Composer with circular ↑ button (Structured) OR Read-only Jump Bar (External Terminal) */}
       {isStructured ? (
         <div className="chat-composer">
           <div className="chat-input-row">
@@ -756,7 +1041,7 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
               className="chat-textarea"
               rows={2}
               placeholder={
-                activeApproval
+                activeApproval?.isInteractive
                   ? "請先回應上方的權限核准卡片..."
                   : "輸入指令（Enter 送出，Shift+Enter 換行，支援 /model、/resume、/clear）"
               }
@@ -767,12 +1052,12 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
             />
             <button
               type="button"
-              className="btn btn-primary"
-              style={{ height: 36 }}
-              disabled={sending || switching || !input.trim() || Boolean(activeApproval?.isInteractive)}
+              className="chat-send-circle"
+              title="送出訊息 (Enter)"
+              disabled={!canSend}
               onClick={handleSend}
             >
-              {sending ? "送出中" : "送出"}
+              ↑
             </button>
           </div>
         </div>
@@ -781,7 +1066,7 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
           <span>外部終端會話目前為唯讀檢視模式</span>
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn chat-accent-btn"
             onClick={() => focusAgentWindow(agent.pid).catch(() => {})}
           >
             跳轉原終端繼續操作

@@ -123,28 +123,160 @@ pub fn sync_dock_auto_hide(app: &AppHandle, state: &AppState, agent_count: usize
     }
 }
 
+const CHAT_DEFAULT_WIDTH: f64 = 500.0;
+const CHAT_DEFAULT_HEIGHT: f64 = 620.0;
+const NEW_AGENT_WIDTH: f64 = 460.0;
+const NEW_AGENT_HEIGHT: f64 = 580.0;
+
+/// Pure geometry helper: anchors a panel `(win_w, win_h)` above the Dock right-aligned
+/// (falling back below Dock if above has insufficient space), then clamps within the
+/// monitor's work area `[area_x..area_x+area_w, area_y..area_y+area_h]`.
+pub fn anchor_rect_in_work_area(
+    dock_x: f64,
+    dock_y: f64,
+    dock_w: f64,
+    dock_h: f64,
+    win_w: f64,
+    win_h: f64,
+    area_x: f64,
+    area_y: f64,
+    area_w: f64,
+    area_h: f64,
+) -> (f64, f64) {
+    const GAP: f64 = 10.0;
+    const MARGIN: f64 = 8.0;
+
+    let min_x = area_x + MARGIN;
+    let min_y = area_y + MARGIN;
+    let max_x = (area_x + area_w - win_w - MARGIN).max(min_x);
+    let max_y = (area_y + area_h - win_h - MARGIN).max(min_y);
+
+    let desired_x = dock_x + dock_w - win_w;
+    let above_y = dock_y - win_h - GAP;
+    let desired_y = if above_y >= min_y {
+        above_y
+    } else {
+        dock_y + dock_h + GAP
+    };
+
+    (desired_x.clamp(min_x, max_x), desired_y.clamp(min_y, max_y))
+}
+
+/// Computes an anchor logical position near the `dock` window on the Dock's current monitor.
+pub fn compute_anchor_position_near_dock(
+    app: &AppHandle,
+    width: f64,
+    height: f64,
+) -> Option<LogicalPosition<f64>> {
+    let dock = app.get_webview_window(DOCK_LABEL)?;
+    let monitor = dock
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| dock.primary_monitor().ok().flatten())?;
+    let scale = monitor.scale_factor().max(0.5);
+
+    let dock_pos = dock.outer_position().ok()?;
+    let dock_size = dock.outer_size().ok()?;
+    let area = monitor.work_area();
+
+    let (x, y) = anchor_rect_in_work_area(
+        dock_pos.x as f64 / scale,
+        dock_pos.y as f64 / scale,
+        dock_size.width as f64 / scale,
+        dock_size.height as f64 / scale,
+        width,
+        height,
+        area.position.x as f64 / scale,
+        area.position.y as f64 / scale,
+        area.size.width as f64 / scale,
+        area.size.height as f64 / scale,
+    );
+    Some(LogicalPosition::new(x, y))
+}
+
+fn is_window_on_dock_monitor(app: &AppHandle, win: &WebviewWindow) -> bool {
+    let Some(dock) = app.get_webview_window(DOCK_LABEL) else {
+        return true;
+    };
+    let Ok(Some(dock_mon)) = dock.current_monitor() else {
+        return true;
+    };
+    let Ok(Some(win_mon)) = win.current_monitor() else {
+        return false;
+    };
+    let d_area = dock_mon.work_area();
+    let w_area = win_mon.work_area();
+    if d_area.position.x != w_area.position.x
+        || d_area.position.y != w_area.position.y
+        || d_area.size.width != w_area.size.width
+        || d_area.size.height != w_area.size.height
+    {
+        return false;
+    }
+    // Also ensure window isn't lost completely off-screen
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+        let right = pos.x + size.width as i32;
+        let bottom = pos.y + size.height as i32;
+        let area_right = d_area.position.x + d_area.size.width as i32;
+        let area_bottom = d_area.position.y + d_area.size.height as i32;
+        if right < d_area.position.x + 40
+            || pos.x > area_right - 40
+            || bottom < d_area.position.y + 40
+            || pos.y > area_bottom - 40
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn reposition_if_outside_dock_monitor(app: &AppHandle, win: &WebviewWindow, fallback_w: f64, fallback_h: f64) {
+    if !is_window_on_dock_monitor(app, win) {
+        let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+        let (w, h) = win
+            .outer_size()
+            .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
+            .unwrap_or((fallback_w, fallback_h));
+        if let Some(pos) = compute_anchor_position_near_dock(app, w, h) {
+            let _ = win.set_position(pos);
+        }
+    }
+}
+
 pub fn open_or_focus_chat_window(app: &AppHandle, pid: i32) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(CHAT_LABEL) {
         let _ = win.emit("open-chat-pid", pid);
+        reposition_if_outside_dock_monitor(app, &win, CHAT_DEFAULT_WIDTH, CHAT_DEFAULT_HEIGHT);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         return Ok(());
     }
 
+    let anchor = compute_anchor_position_near_dock(app, CHAT_DEFAULT_WIDTH, CHAT_DEFAULT_HEIGHT);
     let url = WebviewUrl::App(format!("index.html#/chat?pid={pid}").into());
-    let win = WebviewWindowBuilder::new(app, CHAT_LABEL, url)
+    let mut builder = WebviewWindowBuilder::new(app, CHAT_LABEL, url)
         .title("AgentPet Chat")
-        .inner_size(500.0, 620.0)
+        .inner_size(CHAT_DEFAULT_WIDTH, CHAT_DEFAULT_HEIGHT)
         .min_inner_size(380.0, 420.0)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
         .resizable(true)
-        .focused(true)
-        .center()
+        .focused(true);
+
+    if let Some(pos) = anchor {
+        builder = builder.position(pos.x, pos.y);
+    }
+
+    let win = builder
         .build()
         .map_err(|e| format!("無法建立對話視窗：{e}"))?;
+
+    if let Some(pos) = anchor {
+        let _ = win.set_position(pos);
+    }
 
     let app_for_close = app.clone();
     win.on_window_event(move |event| {
@@ -165,24 +297,35 @@ pub fn open_or_focus_chat_window(app: &AppHandle, pid: i32) -> Result<(), String
 
 pub fn open_or_focus_new_agent_window(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(NEW_AGENT_LABEL) {
+        reposition_if_outside_dock_monitor(app, &win, NEW_AGENT_WIDTH, NEW_AGENT_HEIGHT);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         return Ok(());
     }
 
+    let anchor = compute_anchor_position_near_dock(app, NEW_AGENT_WIDTH, NEW_AGENT_HEIGHT);
     let url = WebviewUrl::App("index.html#/new-agent".into());
-    let win = WebviewWindowBuilder::new(app, NEW_AGENT_LABEL, url)
+    let mut builder = WebviewWindowBuilder::new(app, NEW_AGENT_LABEL, url)
         .title("新增 Agent")
-        .inner_size(460.0, 580.0)
+        .inner_size(NEW_AGENT_WIDTH, NEW_AGENT_HEIGHT)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
         .resizable(false)
-        .focused(true)
-        .center()
+        .focused(true);
+
+    if let Some(pos) = anchor {
+        builder = builder.position(pos.x, pos.y);
+    }
+
+    let win = builder
         .build()
         .map_err(|e| format!("無法建立新增 Agent 視窗：{e}"))?;
+
+    if let Some(pos) = anchor {
+        let _ = win.set_position(pos);
+    }
 
     apply_platform_panel_style(&win);
     let _ = win.set_focus();

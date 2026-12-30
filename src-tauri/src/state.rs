@@ -47,6 +47,8 @@ pub struct PersistedUiState {
     pub dock_y: Option<f64>,
     #[serde(default)]
     pub recent_folders: Vec<String>,
+    #[serde(default)]
+    pub preferred_ide: Option<String>,
 }
 
 fn default_avatar_style() -> String {
@@ -67,6 +69,7 @@ impl Default for PersistedUiState {
             dock_x: None,
             dock_y: None,
             recent_folders: Vec::new(),
+            preferred_ide: None,
         }
     }
 }
@@ -638,6 +641,18 @@ impl AppState {
         if guard.recent_folders.len() > MAX_RECENT_FOLDERS {
             guard.recent_folders.truncate(MAX_RECENT_FOLDERS);
         }
+        guard.save(&self.persisted_path);
+    }
+
+    pub fn preferred_ide(&self) -> Option<String> {
+        self.persisted.lock().unwrap().preferred_ide.clone()
+    }
+
+    pub fn set_preferred_ide(&self, ide_path: Option<String>) {
+        let mut guard = self.persisted.lock().unwrap();
+        guard.preferred_ide = ide_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         guard.save(&self.persisted_path);
     }
 

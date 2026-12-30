@@ -238,6 +238,7 @@ mod tests {
         state.record_recent_folder("/tmp/project-a");
         state.record_recent_folder("/tmp/project-b");
         state.record_recent_folder("/tmp/project-a");
+        state.set_preferred_ide(Some("/Applications/Cursor.app".to_string()));
 
         let reloaded = PersistedUiState::load(&path);
         assert_eq!(reloaded.avatar_style_mode, "animeOnly");
@@ -250,6 +251,30 @@ mod tests {
             reloaded.recent_folders,
             vec!["/tmp/project-a".to_string(), "/tmp/project-b".to_string()]
         );
+        assert_eq!(
+            reloaded.preferred_ide.as_deref(),
+            Some("/Applications/Cursor.app")
+        );
+    }
+
+    #[test]
+    fn anchor_rect_stays_on_secondary_monitor_and_flips_below_when_top_is_tight() {
+        use super::window::anchor_rect_in_work_area;
+
+        // Secondary monitor to the right (x: 1920..3840, y: 0..1080), Dock near bottom-right
+        let (x, y) = anchor_rect_in_work_area(
+            3500.0, 880.0, 300.0, 140.0, 500.0, 620.0, 1920.0, 0.0, 1920.0, 1080.0,
+        );
+        // Right-aligned to dock: 3500 + 300 - 500 = 3300; above dock: 880 - 620 - 10 = 250
+        assert_eq!(x, 3300.0);
+        assert_eq!(y, 250.0);
+
+        // Secondary monitor on the left (x: -1920..0, y: 0..1080), Dock near top-left -> flips below Dock and clamps x
+        let (x2, y2) = anchor_rect_in_work_area(
+            -1900.0, 40.0, 220.0, 120.0, 500.0, 620.0, -1920.0, 0.0, 1920.0, 1080.0,
+        );
+        assert_eq!(x2, -1912.0); // min_x = -1920 + 8
+        assert_eq!(y2, 170.0); // below dock: 40 + 120 + 10
     }
 
     #[test]
