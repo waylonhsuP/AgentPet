@@ -256,8 +256,8 @@ public enum TerminalInputInjector {
             return "目標 tmux pane (\(paneId)) 已結束，訊息未送出"
         }
 
-        let isSlash = singleLine.hasPrefix("/")
-        if isSlash {
+        let isLongOrBracketed = singleLine.count > 300
+        if !isLongOrBracketed {
             if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", singleLine]) {
                 return err
             }
@@ -272,8 +272,8 @@ public enum TerminalInputInjector {
             }
         }
 
-        Thread.sleep(forTimeInterval: (singleLine.count > 180 || isSlash) ? 0.16 : 0.08)
-        return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+        Thread.sleep(forTimeInterval: isLongOrBracketed ? 0.32 : 0.18)
+        return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Enter"])
     }
 
     private static func sendQuickKeyToTmux(paneId: String, key: QuickTerminalKey) -> String? {
@@ -286,19 +286,19 @@ public enum TerminalInputInjector {
 
         switch key {
         case .enter:
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Enter"])
         case .yes:
             if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", "y"]) {
                 return err
             }
-            Thread.sleep(forTimeInterval: 0.06)
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+            Thread.sleep(forTimeInterval: 0.10)
+            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Enter"])
         case .no:
             if let err = runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "-l", "--", "n"]) {
                 return err
             }
-            Thread.sleep(forTimeInterval: 0.06)
-            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "C-m"])
+            Thread.sleep(forTimeInterval: 0.10)
+            return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Enter"])
         case .escape:
             return runTmux(tmuxURL, args: ["send-keys", "-t", paneId, "Escape"])
         case .ctrlC:
@@ -307,6 +307,10 @@ public enum TerminalInputInjector {
     }
 
     private static func sendToITerm2(tty: String, text: String) -> String? {
+        guard !text.isEmpty else {
+            return sendToITerm2RawByte(tty: tty, asciiCode: 13)
+        }
+
         let script = """
         on run argv
             set targetTty to item 1 of argv
@@ -315,7 +319,7 @@ public enum TerminalInputInjector {
                     repeat with t in tabs of w
                         repeat with s in sessions of t
                             if tty of s is targetTty then
-                                tell s to write text (item 2 of argv)
+                                tell s to write text (item 2 of argv) newline NO
                                 return "ok"
                             end if
                         end repeat
@@ -325,7 +329,11 @@ public enum TerminalInputInjector {
             return "not_found"
         end run
         """
-        return ShellRunner.runAppleScript(script, arguments: [tty, text], appLabel: "iTerm2")
+        if let err = ShellRunner.runAppleScript(script, arguments: [tty, text], appLabel: "iTerm2") {
+            return err
+        }
+        Thread.sleep(forTimeInterval: 0.18)
+        return sendToITerm2RawByte(tty: tty, asciiCode: 13)
     }
 
     private static func sendToITerm2RawByte(tty: String, asciiCode: Int) -> String? {

@@ -639,10 +639,16 @@ struct AgentChatView: View {
     }
 
     private var externalQuickKeysRow: some View {
-        HStack(spacing: 5) {
+        let isAppleTerminal: Bool = {
+            if case .appleTerminal = store.deliveryChannel { return true }
+            return false
+        }()
+
+        return HStack(spacing: 5) {
             ForEach(QuickTerminalKey.allCases, id: \.self) { key in
                 let isDanger = (key == .escape || key == .ctrlC)
                 let isConfirm = (key == .enter || key == .yes)
+                let isUnsupported = isAppleTerminal && (key == .escape || key == .ctrlC)
                 Button(action: { store.sendQuickKey(key) }) {
                     Text(key.label)
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -663,8 +669,9 @@ struct AgentChatView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isSendingExternalInput)
-                .help(key.helpText)
+                .opacity(isUnsupported ? 0.35 : 1.0)
+                .disabled(store.isSendingExternalInput || isUnsupported)
+                .help(isUnsupported ? "Terminal.app 不支援背景送出此按鍵" : key.helpText)
             }
 
             Spacer(minLength: 4)
