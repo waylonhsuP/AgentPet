@@ -93,6 +93,8 @@ public enum AgentPermissionMode: String, CaseIterable, Codable, Equatable, Senda
     case ask
     /// Auto-approve file edits (`acceptEdits`), while still prompting for shell/other risky tools.
     case acceptEdits
+    /// Claude Code auto mode (`--permission-mode auto`): a classifier vets each action. Claude only.
+    case auto
     /// Auto-approve all tool calls (`bypassPermissions` / automatic allow on structured transports).
     case bypassAll
 
@@ -100,6 +102,7 @@ public enum AgentPermissionMode: String, CaseIterable, Codable, Equatable, Senda
         switch self {
         case .ask: return "預設詢問"
         case .acceptEdits: return "自動編輯"
+        case .auto: return "Auto 模式"
         case .bypassAll: return "全部自動同意"
         }
     }
@@ -108,14 +111,21 @@ public enum AgentPermissionMode: String, CaseIterable, Codable, Equatable, Senda
         switch self {
         case .ask: return "每次執行指令或改檔前詢問"
         case .acceptEdits: return "自動同意改檔，執行指令仍詢問"
+        case .auto: return "Claude 自行判斷風險，擋下危險操作"
         case .bypassAll: return "自動同意工具與指令（仍保留問答）"
         }
+    }
+
+    /// Modes offered for `providerId`; `.auto` has no Codex / agy equivalent.
+    public static func options(for providerId: String) -> [AgentPermissionMode] {
+        providerId.lowercased() == "claude" ? allCases : allCases.filter { $0 != .auto }
     }
 
     public var claudePermissionModeValue: String {
         switch self {
         case .ask: return "default"
         case .acceptEdits: return "acceptEdits"
+        case .auto: return "auto"
         case .bypassAll: return "bypassPermissions"
         }
     }
