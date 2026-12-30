@@ -20,6 +20,8 @@ struct AgentDockView: View {
     let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
     let onTerminateAgent: (AgentInstance, Bool) -> Void
     let onOpenNewAgent: (NSRect) -> Void
+    let onNotificationTap: () -> Void
+    let onSwitchToMessenger: () -> Void
     let onDragEnd: () -> Void
 
     private static let gridCellWidth: CGFloat = 100
@@ -42,7 +44,15 @@ struct AgentDockView: View {
                             }
                         }
                     }
-                    AddAgentButton(compactPill: true, onClick: onOpenNewAgent, onDragStart: { onHoverAgent(nil, nil) }, onDragEnd: onDragEnd)
+                    HStack(spacing: 5) {
+                        AddAgentButton(compactPill: true, onClick: onOpenNewAgent, onDragStart: { onHoverAgent(nil, nil) }, onDragEnd: onDragEnd)
+                        NotificationIconButton(
+                            summary: monitor.notificationSummary,
+                            style: .floatingPill,
+                            onTap: onNotificationTap
+                        )
+                        SwitchToMessengerPillButton(onTap: onSwitchToMessenger)
+                    }
                 }
             } else {
                 HStack(alignment: .bottom, spacing: 6) {
@@ -51,7 +61,17 @@ struct AgentDockView: View {
                     } else {
                         ForEach(monitor.agents) { agent in buddyCard(for: agent) }
                     }
-                    AddAgentButton(compactPill: false, onClick: onOpenNewAgent, onDragStart: { onHoverAgent(nil, nil) }, onDragEnd: onDragEnd)
+                    VStack(spacing: 4) {
+                        HStack(spacing: 4) {
+                            NotificationIconButton(
+                                summary: monitor.notificationSummary,
+                                style: .floatingPill,
+                                onTap: onNotificationTap
+                            )
+                            SwitchToMessengerPillButton(onTap: onSwitchToMessenger)
+                        }
+                        AddAgentButton(compactPill: false, onClick: onOpenNewAgent, onDragStart: { onHoverAgent(nil, nil) }, onDragEnd: onDragEnd)
+                    }
                 }
             }
         }
@@ -74,10 +94,34 @@ struct AgentDockView: View {
             onMarkAsRead: onMarkAsRead,
             onRerollAvatar: onRerollAgent,
             onSelectAvatar: onSelectAvatar,
+            onSwitchToMessenger: onSwitchToMessenger,
             onTerminateAgent: onTerminateAgent,
             onDragStart: { onHoverAgent(nil, nil) },
             onDragEnd: onDragEnd
         )
+    }
+}
+
+private struct SwitchToMessengerPillButton: View {
+    let onTap: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: onTap) {
+            Image(systemName: "bubble.left.and.text.bubble.right.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.white.opacity(isHovered ? 0.96 : 0.68))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .glassPill(
+                    fill: Color.black.opacity(isHovered ? 0.78 : 0.46),
+                    stroke: isHovered ? Color(hex: 0x58B4FF, opacity: 0.85) : Color.white.opacity(0.20),
+                    lineWidth: 1
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("切換為通訊模式 (Messenger)")
     }
 }
 

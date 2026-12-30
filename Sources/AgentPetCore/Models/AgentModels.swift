@@ -115,19 +115,23 @@ public struct AgentInstance: Identifiable, Equatable, Hashable, Sendable {
     public let startedAt: Date?
     public let launchArgs: String
     public var hasUnread: Bool
+    public var hasError: Bool
+    public var pendingApprovalCount: Int
+    public var lastMessagePreview: String?
 
     public init(
         pid: Int32, providerId: String, cliDisplayName: String, theme: AgentTheme,
         avatar: PetAvatar = .anime(.gojo), cwd: String?, projectLabel: String,
         state: AgentState, statusDetail: String, statusSource: String,
         lastActivity: Date?, startedAt: Date? = nil, launchArgs: String = "",
-        hasUnread: Bool = false
+        hasUnread: Bool = false, hasError: Bool = false, pendingApprovalCount: Int = 0, lastMessagePreview: String? = nil
     ) {
         self.pid = pid; self.providerId = providerId; self.cliDisplayName = cliDisplayName
         self.theme = theme; self.avatar = avatar; self.cwd = cwd; self.projectLabel = projectLabel
         self.state = state; self.statusDetail = statusDetail; self.statusSource = statusSource
         self.lastActivity = lastActivity; self.startedAt = startedAt; self.launchArgs = launchArgs
-        self.hasUnread = hasUnread
+        self.hasUnread = hasUnread; self.hasError = hasError; self.pendingApprovalCount = pendingApprovalCount
+        self.lastMessagePreview = lastMessagePreview
     }
 }
 

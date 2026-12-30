@@ -16,6 +16,20 @@ public final class AgentMonitor: ObservableObject {
     @Published public var dockLayoutMode: DockLayoutMode {
         didSet { UserDefaults.standard.set(dockLayoutMode.rawValue, forKey: Self.dockLayoutModeKey) }
     }
+    @Published public var launcherMode: LauncherMode {
+        didSet { launcherMode.save() }
+    }
+    @Published public var messengerLayout: MessengerLayout {
+        didSet { messengerLayout.save() }
+    }
+
+    public var notificationSummary: NotificationSummary {
+        MessengerAggregator.summarizeNotifications(from: agents)
+    }
+
+    public func messengerContacts(searchQuery: String = "") -> [MessengerContactSummary] {
+        MessengerAggregator.buildContacts(from: agents, searchQuery: searchQuery)
+    }
 
     public var activeViewingAgentId: String? {
         didSet { if let id = activeViewingAgentId { markAsRead(agentId: id) } }
@@ -75,6 +89,8 @@ public final class AgentMonitor: ObservableObject {
         self.pollInterval = pollInterval
         self.avatarStyleMode = UserDefaults.standard.string(forKey: Self.avatarStyleModeKey).flatMap(AvatarStyleMode.init(rawValue:)) ?? .mixed
         self.dockLayoutMode = UserDefaults.standard.string(forKey: Self.dockLayoutModeKey).flatMap(DockLayoutMode.init(rawValue:)) ?? .grid3
+        self.launcherMode = LauncherMode.load()
+        self.messengerLayout = MessengerLayout.load()
         let token = StructuredWorkerRegistry.shared.addChangeObserver { [weak self] in
             Task { @MainActor [weak self] in
                 self?.refreshDisplayList()

@@ -17,6 +17,7 @@ struct AgentBuddyCard: View {
     let onMarkAsRead: (AgentInstance) -> Void
     let onRerollAvatar: (AgentInstance) -> Void
     let onSelectAvatar: (AgentInstance, PetAvatar) -> Void
+    let onSwitchToMessenger: () -> Void
     let onTerminateAgent: (AgentInstance, Bool) -> Void
     let onDragStart: () -> Void
     let onDragEnd: () -> Void
@@ -132,6 +133,9 @@ struct AgentBuddyCard: View {
                 sub.addItem(ActionMenuItem(title: ch.menuTitle, isChecked: agent.avatar == target) { onSelectAvatar(agent, target) })
             }
         }
+
+        menu.addItem(.separator())
+        menu.addItem(ActionMenuItem(title: "切換為通訊模式 (Messenger)") { onSwitchToMessenger() })
 
         menu.addItem(.separator())
         menu.addItem(ActionMenuItem(title: "關閉此進程 (PID \(agent.pid))") { onTerminateAgent(agent, false) })
