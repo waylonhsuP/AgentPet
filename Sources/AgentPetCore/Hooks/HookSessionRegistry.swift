@@ -349,6 +349,23 @@ public final class HookSessionRegistry: @unchecked Sendable {
         return "\(providerId.lowercased())|\(trimmed)"
     }
 
+    /// Explicit Claude Code `Notification` hook `notification_type` values mapped to `.waiting` / `.idle`.
+    public static let claudePermissionNotificationTypes: Set<String> = [
+        "permission_prompt",
+        "permission_request",
+        "approval_request"
+    ]
+
+    public static let claudeElicitationNotificationTypes: Set<String> = [
+        "elicitation_dialog",
+        "ask_user_question"
+    ]
+
+    public static let claudeIdleNotificationTypes: Set<String> = [
+        "idle_prompt",
+        "idle"
+    ]
+
     // MARK: - Event Translation
 
     private func makeClaudeHookEvent(
@@ -381,17 +398,14 @@ public final class HookSessionRegistry: @unchecked Sendable {
             return HookEvent(pid: pid, providerId: "claude", cwd: cwd, state: .waiting, detail: detail, ttlSeconds: 180)
 
         case "notification":
-            let notifLower = (notificationType ?? "").lowercased()
-            let msgLower = (message ?? "").lowercased()
-            if notifLower.contains("permission") || notifLower.contains("approval")
-                || msgLower.contains("permission") || msgLower.contains("approve") {
+            let notifLower = (notificationType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if Self.claudePermissionNotificationTypes.contains(notifLower) {
                 return HookEvent(pid: pid, providerId: "claude", cwd: cwd, state: .waiting, detail: message ?? "等待確認指令", ttlSeconds: 180)
             }
-            if notifLower.contains("elicitation") || notifLower.contains("question")
-                || notifLower.contains("input") || msgLower.contains("question") {
+            if Self.claudeElicitationNotificationTypes.contains(notifLower) {
                 return HookEvent(pid: pid, providerId: "claude", cwd: cwd, state: .waiting, detail: message ?? "等待使用者回答", ttlSeconds: 180)
             }
-            if notifLower.contains("idle") {
+            if Self.claudeIdleNotificationTypes.contains(notifLower) {
                 return HookEvent(pid: pid, providerId: "claude", cwd: cwd, state: .idle, detail: message ?? "回合完成，等待輸入", ttlSeconds: 30)
             }
             return nil

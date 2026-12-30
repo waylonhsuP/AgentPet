@@ -8,6 +8,9 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
     private struct PendingControlRequest: @unchecked Sendable {
         let input: [String: Any]
         let toolName: String?
+        let kind: ApprovalKind
+        let questionText: String?
+        let options: [ApprovalOption]
     }
 
     private let executableURLOverride: URL?
@@ -202,12 +205,64 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         throw WorkerTransportError.approvalNotPending(requestId)
     }
 
+    public func respondApproval(requestId: String, optionId: String) async throws {
+        let trimmedOption = optionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOption.isEmpty else {
+            throw WorkerTransportError.protocolError("選項 ID 不可為空")
+        }
+
+        let lookup: (controlReq: PendingControlRequest?, resultDenial: String?) = try lock.withLock {
+            if let req = pendingControlRequests[requestId] {
+                if !req.options.isEmpty && !req.options.contains(where: { $0.id == trimmedOption }) {
+                    throw WorkerTransportError.protocolError("無效的選項 ID：\(trimmedOption)")
+                }
+                pendingControlRequests.removeValue(forKey: requestId)
+                return (req, nil)
+            }
+            if let denial = pendingResultDenials.removeValue(forKey: requestId) {
+                return (nil, denial)
+            }
+            return (nil, nil)
+        }
+
+        if let pendingReq = lookup.controlReq {
+            if let selected = pendingReq.options.first(where: { $0.id == trimmedOption }) {
+                var updatedInput = pendingReq.input
+                if pendingReq.kind == .choice {
+                    if let question = pendingReq.questionText, !question.isEmpty {
+                        var answers = (updatedInput["answers"] as? [String: String]) ?? [:]
+                        answers[question] = selected.label
+                        updatedInput["answers"] = answers
+                    }
+                    updatedInput["selectedOptionId"] = selected.id
+                    updatedInput["answer"] = selected.label
+                }
+                let allowDecision = pendingReq.kind == .choice ? true : !selected.isDestructive
+                try writeControlDecision(requestId: requestId, input: updatedInput, allow: allowDecision)
+            } else {
+                let normalized = trimmedOption.lowercased()
+                let isDeny = normalized == "deny" || normalized == "reject" || normalized == "cancel"
+                try writeControlDecision(requestId: requestId, input: pendingReq.input, allow: !isDeny)
+            }
+            continuation.yield(.stateChanged(.working))
+            return
+        }
+
+        if lookup.resultDenial != nil {
+            continuation.yield(.stateChanged(.idle))
+            return
+        }
+
+        throw WorkerTransportError.approvalNotPending(requestId)
+    }
+
     public func setPermissionMode(_ mode: AgentPermissionMode) async throws {
         let (isActive, autoApproveBatch): (Bool, [(id: String, req: PendingControlRequest)]) = lock.withLock {
             _permissionMode = mode
             let running = _started && !_stopped && subprocess.isRunning
             var matched: [(String, PendingControlRequest)] = []
-            for (reqId, pending) in pendingControlRequests where Self.shouldAutoApprove(toolName: pending.toolName, mode: mode) {
+            for (reqId, pending) in pendingControlRequests
+            where pending.kind != .choice && Self.shouldAutoApprove(toolName: pending.toolName, mode: mode) {
                 matched.append((reqId, pending))
             }
             for (reqId, _) in matched {
@@ -261,7 +316,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
 
     private static func shouldAutoApprove(toolName: String?, mode: AgentPermissionMode) -> Bool {
         let lower = (toolName ?? "").lowercased()
-        if lower == "askuserquestion" || lower.contains("question") {
+        if lower == "askuserquestion" || lower == "ask_user_question" {
             return false
         }
         switch mode {
@@ -286,6 +341,16 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
 
     // MARK: - NDJSON Event Handling & Parsing
 
+    /// Explicit Claude `control_request` subtypes that map to user-facing approval or choice requests.
+    public static let explicitControlRequestSubtypes: Set<String> = [
+        "can_use_tool",
+        "permission_request",
+        "approval_request",
+        "elicitation",
+        "elicitation_request",
+        "ask_user_question"
+    ]
+
     private func handleNDJSONLine(_ line: String) {
         let parsed = Self.parseNDJSONLine(line)
 
@@ -295,7 +360,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
                return nil
            }).first {
             let mode = lock.withLock { _permissionMode }
-            if Self.shouldAutoApprove(toolName: approvalReq.toolName, mode: mode) {
+            if approvalReq.kind != .choice && Self.shouldAutoApprove(toolName: approvalReq.toolName, mode: mode) {
                 try? writeControlDecision(requestId: approvalReq.id, input: controlInput, allow: true)
                 continuation.yield(.toolActivity(
                     name: approvalReq.toolName ?? "Tool",
@@ -313,7 +378,14 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             if case .approvalRequired(let req) = event {
                 lock.withLock {
                     if let controlInput = parsed.controlRequestInput {
-                        pendingControlRequests[req.id] = PendingControlRequest(input: controlInput, toolName: req.toolName)
+                        let questionText = Self.extractPrimaryQuestionText(from: controlInput)
+                        pendingControlRequests[req.id] = PendingControlRequest(
+                            input: controlInput,
+                            toolName: req.toolName,
+                            kind: req.kind,
+                            questionText: questionText,
+                            options: req.options
+                        )
                     } else {
                         pendingResultDenials[req.id] = req.detail
                     }
@@ -386,24 +458,49 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             return (emitted, nil)
 
         case "control_request":
-            let reqId = (json["request_id"] as? String) ?? UUID().uuidString
-            let request = (json["request"] as? [String: Any]) ?? [:]
-            let subtype = ((request["subtype"] as? String) ?? (json["subtype"] as? String) ?? "").lowercased()
-            let isPermissionSubtype = subtype == "can_use_tool"
-                || subtype.contains("permission")
-                || subtype.contains("approval")
-                || subtype.contains("elicitation")
-                || subtype.contains("question")
-            guard isPermissionSubtype else {
+            guard let rawReqId = (json["request_id"] as? String) ?? (json["requestId"] as? String) else {
                 return ([], nil)
             }
+            let reqId = rawReqId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !reqId.isEmpty else {
+                return ([], nil)
+            }
+            let request = (json["request"] as? [String: Any]) ?? [:]
+            let subtype = ((request["subtype"] as? String) ?? (json["subtype"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard Self.explicitControlRequestSubtypes.contains(subtype) else {
+                return ([], nil)
+            }
+
             let toolName = (request["tool_name"] as? String) ?? (request["toolName"] as? String)
             let input = (request["input"] as? [String: Any]) ?? [:]
+
+            if let choice = parseStructuredChoice(toolName: toolName, subtype: subtype, request: request, input: input) {
+                emitted.append(.stateChanged(.waiting))
+                emitted.append(.approvalRequired(ApprovalRequest(
+                    id: reqId,
+                    title: choice.title,
+                    toolName: toolName,
+                    detail: choice.detail,
+                    kind: .choice,
+                    options: choice.options
+                )))
+                return (emitted, input)
+            }
+
             let detail = toolName.map { summarizeToolInput(name: $0, input: input) }
                 ?? ((request["message"] as? String) ?? "Claude 請求權限確認")
             let title = toolName.map { "請求執行 \($0)" } ?? "等待權限確認"
             emitted.append(.stateChanged(.waiting))
-            emitted.append(.approvalRequired(ApprovalRequest(id: reqId, title: title, toolName: toolName, detail: detail)))
+            emitted.append(.approvalRequired(ApprovalRequest(
+                id: reqId,
+                title: title,
+                toolName: toolName,
+                detail: detail,
+                kind: .permission,
+                options: []
+            )))
             return (emitted, input)
 
         case "result":
@@ -464,6 +561,102 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
         default:
             return ([], nil)
         }
+    }
+
+    private static func parseStructuredChoice(
+        toolName: String?,
+        subtype: String,
+        request: [String: Any],
+        input: [String: Any]
+    ) -> (title: String, detail: String, options: [ApprovalOption])? {
+        let lowerTool = (toolName ?? "").lowercased()
+        let isChoiceContext = lowerTool == "askuserquestion"
+            || lowerTool == "ask_user_question"
+            || subtype == "ask_user_question"
+            || subtype == "elicitation"
+            || subtype == "elicitation_request"
+
+        guard isChoiceContext || request["options"] != nil else {
+            return nil
+        }
+
+        var header: String?
+        var questionText: String?
+        var rawOptions: [[String: Any]]?
+
+        if let questions = input["questions"] as? [[String: Any]],
+           let firstQ = questions.first(where: { (($0["options"] as? [[String: Any]])?.isEmpty == false) }) ?? questions.first {
+            header = (firstQ["header"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            questionText = (firstQ["question"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            rawOptions = firstQ["options"] as? [[String: Any]]
+        }
+
+        if rawOptions == nil {
+            rawOptions = (isChoiceContext ? (input["options"] as? [[String: Any]]) : nil)
+                ?? (request["options"] as? [[String: Any]])
+        }
+        if questionText == nil || questionText?.isEmpty == true {
+            questionText = ((input["question"] as? String) ?? (request["question"] as? String) ?? (request["message"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if header == nil || header?.isEmpty == true {
+            header = ((input["header"] as? String) ?? (request["title"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        guard let optionDicts = rawOptions, !optionDicts.isEmpty else {
+            return nil
+        }
+
+        var mapped: [ApprovalOption] = []
+        var seenIds = Set<String>()
+        for opt in optionDicts {
+            let rawLabel = (opt["label"] as? String)
+                ?? (opt["name"] as? String)
+                ?? (opt["title"] as? String)
+                ?? (opt["id"] as? String)
+                ?? ""
+            let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawId = (opt["id"] as? String)
+                ?? (opt["optionId"] as? String)
+                ?? (opt["value"] as? String)
+                ?? label
+            let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, !label.isEmpty, seenIds.insert(id).inserted else { continue }
+
+            let rawDesc = (opt["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let description = (rawDesc?.isEmpty == false) ? rawDesc : nil
+            let isDestructive = (opt["isDestructive"] as? Bool) ?? (opt["destructive"] as? Bool) ?? false
+            mapped.append(ApprovalOption(
+                id: id,
+                label: label,
+                description: description,
+                isDestructive: isDestructive
+            ))
+        }
+        guard !mapped.isEmpty else { return nil }
+
+        let title: String
+        if let header, !header.isEmpty {
+            title = "Claude 詢問：\(header)"
+        } else {
+            title = "Claude 詢問選項"
+        }
+        let detail = (questionText?.isEmpty == false) ? questionText! : "請選擇一個選項"
+        return (title, detail, mapped)
+    }
+
+    private static func extractPrimaryQuestionText(from input: [String: Any]) -> String? {
+        if let questions = input["questions"] as? [[String: Any]],
+           let firstQ = questions.first(where: { (($0["options"] as? [[String: Any]])?.isEmpty == false) }) ?? questions.first,
+           let q = (firstQ["question"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !q.isEmpty {
+            return q
+        }
+        if let q = (input["question"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+            return q
+        }
+        return nil
     }
 
     private static func summarizeToolInput(name: String, input: [String: Any]?) -> String {

@@ -125,6 +125,16 @@ public struct AgyAgentProvider: AgentProvider {
 
     // MARK: - Transcript State Evaluation
 
+    /// Explicit Antigravity transcript event types that represent an approval or question prompt.
+    public static let explicitWaitingEventTypes: Set<String> = [
+        "ask_question",
+        "ask_user_question",
+        "approval",
+        "approval_request",
+        "permission_request",
+        "request_permission"
+    ]
+
     public static func evaluateTranscript(lines: [String], mtime: Date, now: Date = Date()) -> AgentStatusSnapshot {
         let age = max(0, now.timeIntervalSince(mtime))
         let waitTurn = LogTailReader.waitingAfterTurnSeconds
@@ -146,7 +156,7 @@ public struct AgyAgentProvider: AgentProvider {
             }
 
             if ["waiting_for_input", "waiting"].contains(stateHint)
-                || type.contains("ask_question") || type.contains("approval")
+                || Self.explicitWaitingEventTypes.contains(type)
                 || (json["request_feedback"] as? Bool) == true || (json["requestFeedback"] as? Bool) == true {
                 return timed(0, "", waitApproval, "等待確認或回覆")
             }

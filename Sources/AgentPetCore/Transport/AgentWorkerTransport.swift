@@ -1,7 +1,45 @@
 import Foundation
 import Darwin
 
-/// Represents a structured tool/permission approval request emitted by a worker transport
+/// Distinguishes tool permission prompts from structured multi-choice questions.
+public enum ApprovalKind: String, Equatable, Hashable, Codable, Sendable {
+    case permission
+    case choice
+}
+
+/// A concrete selectable option provided by a structured protocol request (e.g. ACP `options` or Claude `AskUserQuestion`).
+public struct ApprovalOption: Identifiable, Equatable, Hashable, Codable, Sendable {
+    public let id: String
+    public let label: String
+    public let description: String?
+    public let isDestructive: Bool
+
+    public init(
+        id: String,
+        label: String,
+        description: String? = nil,
+        isDestructive: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.description = description
+        self.isDestructive = isDestructive
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, description, isDestructive
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.label = try container.decode(String.self, forKey: .label)
+        self.description = try container.decodeIfPresent(String.self, forKey: .description)
+        self.isDestructive = try container.decodeIfPresent(Bool.self, forKey: .isDestructive) ?? false
+    }
+}
+
+/// Represents a structured tool/permission approval or choice request emitted by a worker transport
 /// and surfaced to the human user in AgentPet's desktop UI.
 public struct ApprovalRequest: Identifiable, Equatable, Hashable, Codable, Sendable {
     public let id: String
@@ -10,6 +48,8 @@ public struct ApprovalRequest: Identifiable, Equatable, Hashable, Codable, Senda
     public let detail: String
     public let isInteractive: Bool
     public let createdAt: Date
+    public let kind: ApprovalKind
+    public let options: [ApprovalOption]
 
     public init(
         id: String,
@@ -17,7 +57,9 @@ public struct ApprovalRequest: Identifiable, Equatable, Hashable, Codable, Senda
         toolName: String? = nil,
         detail: String,
         isInteractive: Bool = true,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        kind: ApprovalKind = .permission,
+        options: [ApprovalOption] = []
     ) {
         self.id = id
         self.title = title
@@ -25,10 +67,12 @@ public struct ApprovalRequest: Identifiable, Equatable, Hashable, Codable, Senda
         self.detail = detail
         self.isInteractive = isInteractive
         self.createdAt = createdAt
+        self.kind = kind
+        self.options = options
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, toolName, detail, isInteractive, createdAt
+        case id, title, toolName, detail, isInteractive, createdAt, kind, options
     }
 
     public init(from decoder: Decoder) throws {
@@ -39,6 +83,8 @@ public struct ApprovalRequest: Identifiable, Equatable, Hashable, Codable, Senda
         self.detail = try container.decode(String.self, forKey: .detail)
         self.isInteractive = try container.decodeIfPresent(Bool.self, forKey: .isInteractive) ?? true
         self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.kind = try container.decodeIfPresent(ApprovalKind.self, forKey: .kind) ?? .permission
+        self.options = try container.decodeIfPresent([ApprovalOption].self, forKey: .options) ?? []
     }
 }
 
@@ -174,12 +220,20 @@ public protocol AgentWorkerTransport: Sendable {
     func start(cwd: String, model: String?, initialPrompt: String?) async throws
     func send(prompt: String) async throws
     func respondApproval(requestId: String, allow: Bool) async throws
+    func respondApproval(requestId: String, optionId: String) async throws
     func setPermissionMode(_ mode: AgentPermissionMode) async throws
     func stop(force: Bool) async throws
 }
 
 public extension AgentWorkerTransport {
     func setPermissionMode(_ mode: AgentPermissionMode) async throws {}
+
+    func respondApproval(requestId: String, optionId: String) async throws {
+        let normalized = optionId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isDeny = normalized == "deny" || normalized == "reject" || normalized == "cancel"
+            || normalized.hasPrefix("deny_") || normalized.hasPrefix("reject_")
+        try await respondApproval(requestId: requestId, allow: !isDeny)
+    }
 }
 
 /// Guaranteed process-tree termination helper shared by structured transports so neither
