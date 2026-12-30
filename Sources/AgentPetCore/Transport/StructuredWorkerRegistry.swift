@@ -32,7 +32,7 @@ public struct StructuredWorkerSnapshot: Identifiable, Equatable, Sendable {
     }
 
     public var isWaitingApproval: Bool {
-        !pendingApprovals.isEmpty || state == .waiting
+        !pendingApprovals.isEmpty
     }
 
     public var cliDisplayName: String {
@@ -351,6 +351,8 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
             if entry.messages.count > 200 {
                 entry.messages.removeFirst(entry.messages.count - 200)
             }
+            // Clear stale non-interactive denial banners when user explicitly sends a new turn.
+            entry.pendingApprovals.removeAll { !$0.isInteractive }
             entry.streamingText = ""
             entry.state = .working
             entry.statusDetail = "思考回覆中"
@@ -422,6 +424,71 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         notifyObservers()
     }
 
+    public func respondApproval(pid: Int32, requestId: String, optionId: String) async throws {
+        let (entry, transport): (Entry, any AgentWorkerTransport) = try lock.withLock {
+            guard let entry = entriesByPid[pid], !entry.exited else {
+                throw WorkerTransportError.alreadyStopped
+            }
+            if !entry.pendingApprovals.isEmpty && !entry.pendingApprovals.contains(where: { $0.id == requestId }) {
+                throw WorkerTransportError.approvalNotPending(requestId)
+            }
+            return (entry, entry.transport)
+        }
+
+        try await transport.respondApproval(requestId: requestId, optionId: optionId)
+
+        lock.withLock {
+            var removedItem: ApprovalRequest?
+            if let idx = entry.pendingApprovals.firstIndex(where: { $0.id == requestId }) {
+                removedItem = entry.pendingApprovals.remove(at: idx)
+            }
+            let selectedLabel = removedItem?.options.first(where: { $0.id == optionId })?.label
+            if let nextPending = entry.pendingApprovals.first {
+                entry.state = .waiting
+                entry.statusDetail = "等待確認：\(nextPending.title)"
+            } else if removedItem?.isInteractive == false {
+                entry.state = .idle
+                entry.statusDetail = "回合完成，等待輸入"
+            } else if entry.state == .waiting {
+                entry.state = .working
+                entry.statusDetail = selectedLabel.map { "已選擇「\($0)」，繼續執行中" } ?? "已送出選項，繼續執行中"
+            }
+            entry.lastActivity = Date()
+        }
+
+        notifyObservers()
+    }
+
+    /// Dismisses a pending approval card locally so a stale or ignored prompt never blocks the user.
+    public func dismissPendingApproval(pid: Int32, requestId: String? = nil) {
+        let didChange: Bool = lock.withLock {
+            guard let entry = entriesByPid[pid], !entry.exited, !entry.pendingApprovals.isEmpty else {
+                return false
+            }
+            if let requestId {
+                guard let idx = entry.pendingApprovals.firstIndex(where: { $0.id == requestId }) else {
+                    return false
+                }
+                entry.pendingApprovals.remove(at: idx)
+            } else {
+                entry.pendingApprovals.removeFirst()
+            }
+            if let nextPending = entry.pendingApprovals.first {
+                entry.state = .waiting
+                entry.statusDetail = "等待確認：\(nextPending.title)"
+            } else if entry.state == .waiting {
+                let streaming = !entry.streamingText.isEmpty
+                entry.state = streaming ? .working : .idle
+                entry.statusDetail = streaming ? "串流輸出回覆中" : "已忽略提示，等待輸入"
+            }
+            entry.lastActivity = Date()
+            return true
+        }
+        if didChange {
+            notifyObservers()
+        }
+    }
+
     public func setPermissionMode(pid: Int32, mode: AgentPermissionMode) async throws {
         let (entry, transport): (Entry, any AgentWorkerTransport) = try lock.withLock {
             guard let entry = entriesByPid[pid], !entry.exited else {
@@ -438,9 +505,9 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
         lock.withLock {
             entry.permissionMode = mode
             entry.pendingApprovals.removeAll { pending in
-                guard pending.isInteractive else { return false }
+                guard pending.isInteractive, pending.kind != .choice else { return false }
                 let toolLower = (pending.toolName ?? "").lowercased()
-                let isQuestion = toolLower == "askuserquestion" || toolLower.contains("question")
+                let isQuestion = toolLower == "askuserquestion" || toolLower == "ask_user_question"
                 if mode == .bypassAll && !isQuestion {
                     return true
                 }
@@ -538,6 +605,14 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
     public func respondApprovalSync(pid: Int32, requestId: String, allow: Bool) -> String? {
         let res: Result<Void, Error> = runBlocking {
             try await self.respondApproval(pid: pid, requestId: requestId, allow: allow)
+        }
+        if case .failure(let error) = res { return error.localizedDescription }
+        return nil
+    }
+
+    public func respondApprovalSync(pid: Int32, requestId: String, optionId: String) -> String? {
+        let res: Result<Void, Error> = runBlocking {
+            try await self.respondApproval(pid: pid, requestId: requestId, optionId: optionId)
         }
         if case .failure(let error) = res { return error.localizedDescription }
         return nil
@@ -645,13 +720,17 @@ public final class StructuredWorkerRegistry: @unchecked Sendable {
             }
 
         case .assistantDelta(let delta):
+            let hadStaleNonInteractive = entry.pendingApprovals.contains { !$0.isInteractive }
+            if hadStaleNonInteractive {
+                entry.pendingApprovals.removeAll { !$0.isInteractive }
+            }
             entry.streamingText.append(delta)
-            let transitionedToWorking = (entry.state != .working && entry.state != .waiting && entry.pendingApprovals.isEmpty)
-            if entry.state != .waiting && entry.pendingApprovals.isEmpty {
+            let transitionedToWorking = (entry.state != .working && entry.pendingApprovals.isEmpty)
+            if entry.pendingApprovals.isEmpty {
                 entry.state = .working
                 entry.statusDetail = "串流輸出回覆中"
             }
-            shouldNotifyChange = transitionedToWorking
+            shouldNotifyChange = transitionedToWorking || hadStaleNonInteractive
             shouldScheduleStream = true
 
         case .assistantMessage(let text):

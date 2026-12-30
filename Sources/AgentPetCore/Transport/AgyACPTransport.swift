@@ -10,6 +10,8 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
         let rpcId: JSONValueBox
         let allowOptionId: String?
         let rejectOptionId: String?
+        let validOptionIds: Set<String>
+        let kind: ApprovalKind
         let toolKind: String?
         let toolTitle: String?
     }
@@ -260,13 +262,39 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
         continuation.yield(.stateChanged(.working))
     }
 
+    public func respondApproval(requestId: String, optionId: String) async throws {
+        let trimmedOption = optionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOption.isEmpty else {
+            throw WorkerTransportError.protocolError("ACP 選項 ID 不可為空")
+        }
+
+        let pending: PendingPermission = try lock.withLock {
+            guard let item = pendingPermissions[requestId] else {
+                throw WorkerTransportError.approvalNotPending(requestId)
+            }
+            if !item.validOptionIds.isEmpty && !item.validOptionIds.contains(trimmedOption) {
+                throw WorkerTransportError.protocolError("無效的 ACP 選項 ID：\(trimmedOption)")
+            }
+            pendingPermissions.removeValue(forKey: requestId)
+            return item
+        }
+
+        let outcome: [String: Any] = [
+            "outcome": "selected",
+            "optionId": trimmedOption
+        ]
+        try client.sendResultResponse(id: pending.rpcId, result: ["outcome": outcome] as [String: Any])
+        continuation.yield(.stateChanged(.working))
+    }
+
     public func setPermissionMode(_ mode: AgentPermissionMode) async throws {
         let autoApproved: [(rpcId: JSONValueBox, allowId: String)] = lock.withLock {
             _permissionMode = mode
             var matched: [(JSONValueBox, String)] = []
             var keysToRemove: [String] = []
             for (key, item) in pendingPermissions {
-                guard Self.shouldAutoApprove(toolKind: item.toolKind, toolTitle: item.toolTitle, mode: mode),
+                guard item.kind != .choice,
+                      Self.shouldAutoApprove(toolKind: item.toolKind, toolTitle: item.toolTitle, mode: mode),
                       let allowId = item.allowOptionId else { continue }
                 matched.append((item.rpcId, allowId))
                 keysToRemove.append(key)
@@ -330,7 +358,7 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
             return
         }
 
-        let parsed = Self.parsePermissionRequest(params: dict)
+        let parsed = Self.parsePermissionRequest(params: dict, fallbackRequestId: "rpc-\(rpcId.idKey)")
         let reqId = parsed.request.id
         let rawToolCall = (dict["toolCall"] as? [String: Any]) ?? [:]
         let rawTitle = (rawToolCall["title"] as? String) ?? (rawToolCall["name"] as? String)
@@ -338,7 +366,8 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
 
         lock.lock()
         let mode = _permissionMode
-        if Self.shouldAutoApprove(toolKind: rawKind ?? parsed.request.toolName, toolTitle: rawTitle, mode: mode),
+        if parsed.request.kind != .choice,
+           Self.shouldAutoApprove(toolKind: rawKind ?? parsed.request.toolName, toolTitle: rawTitle, mode: mode),
            let allowId = parsed.allowOptionId {
             lock.unlock()
             let outcome: [String: Any] = ["outcome": "selected", "optionId": allowId]
@@ -351,6 +380,8 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
             rpcId: rpcId,
             allowOptionId: parsed.allowOptionId,
             rejectOptionId: parsed.rejectOptionId,
+            validOptionIds: Set(parsed.request.options.map(\.id)),
+            kind: parsed.request.kind,
             toolKind: rawKind ?? parsed.request.toolName,
             toolTitle: rawTitle
         )
@@ -387,18 +418,30 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
         }
     }
 
-    /// Pure parser extracting an `ApprovalRequest` and Allow/Reject option IDs from ACP `session/request_permission`.
+    /// Pure parser extracting an `ApprovalRequest` (with native `ApprovalOption`s) and Allow/Reject option IDs
+    /// from ACP `session/request_permission`.
     public static func parsePermissionRequest(
-        params: [String: Any]
+        params: [String: Any],
+        fallbackRequestId: String? = nil
     ) -> (request: ApprovalRequest, allowOptionId: String?, rejectOptionId: String?) {
         let toolCall = (params["toolCall"] as? [String: Any]) ?? [:]
-        let toolId = (toolCall["toolCallId"] as? String) ?? UUID().uuidString
+        let rawToolId = (toolCall["toolCallId"] as? String)
+            ?? (params["requestId"] as? String)
+            ?? (params["request_id"] as? String)
+            ?? fallbackRequestId
+        let trimmedToolId = rawToolId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let toolId = (trimmedToolId?.isEmpty == false) ? trimmedToolId! : UUID().uuidString
         let toolTitle = (toolCall["title"] as? String) ?? (toolCall["name"] as? String) ?? "工具操作"
         let kind = toolCall["kind"] as? String
 
-        var detail = toolTitle
+        var detail = (params["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if detail.isEmpty {
+            detail = toolTitle
+        }
         if let rawInput = toolCall["rawInput"] as? [String: Any] {
-            if let cmd = (rawInput["command"] as? String) ?? (rawInput["cmd"] as? String), !cmd.isEmpty {
+            if let question = rawInput["question"] as? String, !question.isEmpty {
+                detail = question
+            } else if let cmd = (rawInput["command"] as? String) ?? (rawInput["cmd"] as? String), !cmd.isEmpty {
                 detail = "\(toolTitle): \(cmd)"
             } else if let path = (rawInput["path"] as? String) ?? (rawInput["file_path"] as? String), !path.isEmpty {
                 detail = "\(toolTitle): \(path)"
@@ -409,26 +452,60 @@ public final class AgyACPTransport: AgentWorkerTransport, @unchecked Sendable {
         var allowAny: String?
         var rejectOnce: String?
         var rejectAny: String?
+        var mappedOptions: [ApprovalOption] = []
+        var seenOptionIds = Set<String>()
+        var hasPermissionKind = false
 
         if let options = params["options"] as? [[String: Any]] {
             for opt in options {
-                guard let optId = (opt["optionId"] as? String) ?? (opt["id"] as? String), !optId.isEmpty else { continue }
-                let optKind = ((opt["kind"] as? String) ?? "").lowercased()
-                let optName = ((opt["name"] as? String) ?? "").lowercased()
+                guard let rawOptId = (opt["optionId"] as? String) ?? (opt["id"] as? String) else { continue }
+                let optId = rawOptId.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !optId.isEmpty, seenOptionIds.insert(optId).inserted else { continue }
+
+                let optKind = ((opt["kind"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let rawLabel = (opt["name"] as? String) ?? (opt["label"] as? String) ?? (opt["title"] as? String) ?? optId
+                let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                let optNameLower = label.lowercased()
+                let rawDesc = (opt["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let description = (rawDesc?.isEmpty == false) ? rawDesc : nil
+
+                let isReject = optKind == "reject_once"
+                    || optKind.hasPrefix("reject")
+                    || optKind.hasPrefix("deny")
+                    || optKind == "cancel"
+                let isAllow = optKind == "allow_once" || optKind.hasPrefix("allow")
+                if isAllow || isReject {
+                    hasPermissionKind = true
+                }
+
                 if optKind == "allow_once" { allowOnce = optId }
-                else if optKind.hasPrefix("allow") || optName.contains("allow") { allowAny = allowAny ?? optId }
+                else if isAllow || optNameLower.contains("allow") { allowAny = allowAny ?? optId }
                 else if optKind == "reject_once" { rejectOnce = optId }
-                else if optKind.hasPrefix("reject") || optKind.hasPrefix("deny") || optName.contains("reject") || optName.contains("deny") {
+                else if isReject || optNameLower.contains("reject") || optNameLower.contains("deny") {
                     rejectAny = rejectAny ?? optId
                 }
+
+                let explicitDestructive = (opt["isDestructive"] as? Bool) ?? (opt["destructive"] as? Bool)
+                mappedOptions.append(ApprovalOption(
+                    id: optId,
+                    label: label.isEmpty ? optId : label,
+                    description: description,
+                    isDestructive: explicitDestructive ?? isReject
+                ))
             }
         }
 
+        let approvalKind: ApprovalKind = (!mappedOptions.isEmpty && !hasPermissionKind) ? .choice : .permission
+        let title = approvalKind == .choice
+            ? "Antigravity 詢問：\(toolTitle)"
+            : "Antigravity 請求權限：\(toolTitle)"
         let request = ApprovalRequest(
             id: toolId,
-            title: "Antigravity 請求權限：\(toolTitle)",
+            title: title,
             toolName: kind ?? toolTitle,
-            detail: detail
+            detail: detail,
+            kind: approvalKind,
+            options: mappedOptions
         )
         return (request, allowOnce ?? allowAny, rejectOnce ?? rejectAny)
     }

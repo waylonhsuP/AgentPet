@@ -500,10 +500,14 @@ struct AgentChatView: View {
                             pendingCount: store.pendingApprovalCount,
                             isSubmitting: store.isSubmittingApproval,
                             onAllow: { store.respondApproval(allow: true) },
-                            onDeny: { store.respondApproval(allow: false) }
+                            onDeny: { store.respondApproval(allow: false) },
+                            onSelectOption: { option in store.respondApproval(optionId: option.id) },
+                            onDismiss: { store.dismissPendingApproval() }
                         )
                         .id("agent-structured-approval-bubble")
-                    } else if store.isAgentReplying {
+                    }
+
+                    if store.isAgentReplying {
                         AgentReplyingBubble(statusText: store.replyingStatusText, streamingText: store.streamingReply, startedAt: store.replyStartedAt)
                             .id("agent-replying-bubble")
                     }

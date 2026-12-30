@@ -184,7 +184,8 @@ public final class AgentControlService: @unchecked Sendable {
                 )
             }
 
-            let waitingApproval = (agent.state == .waiting && Self.isApprovalStatusDetail(agent.statusDetail))
+            let waitingApproval = (agent.pendingApprovalCount > 0)
+                || (agent.state == .waiting && Self.isApprovalStatusDetail(agent.statusDetail))
             return AgentDTO(
                 pid: agent.pid,
                 providerId: agent.providerId,
@@ -397,7 +398,8 @@ public final class AgentControlService: @unchecked Sendable {
                 timestamp: msg.timestamp.map(Self.formatISO8601)
             )
         }
-        let waitingApproval = (agent.state == .waiting && Self.isApprovalStatusDetail(agent.statusDetail))
+        let waitingApproval = (agent.pendingApprovalCount > 0)
+            || (agent.state == .waiting && Self.isApprovalStatusDetail(agent.statusDetail))
         let response = AgentOutputResponse(
             ok: true,
             pid: agent.pid,
@@ -653,7 +655,8 @@ public final class AgentControlService: @unchecked Sendable {
             )
         }
 
-        let waitingApproval = (agent?.state == .waiting && Self.isApprovalStatusDetail(agent?.statusDetail ?? ""))
+        let waitingApproval = ((agent?.pendingApprovalCount ?? 0) > 0)
+            || (agent?.state == .waiting && Self.isApprovalStatusDetail(agent?.statusDetail ?? ""))
         if waitingApproval {
             return WaitEvaluation(
                 pid: pid,
@@ -707,13 +710,19 @@ public final class AgentControlService: @unchecked Sendable {
         return list.sorted { $0.providerId != $1.providerId ? $0.providerId < $1.providerId : $0.pid < $1.pid }
     }
 
-    public static func isApprovalStatusDetail(_ detail: String) -> Bool {
-        let lower = detail.lowercased()
-        let cues = [
-            "等待確認", "等待權限", "等待信任", "等待使用者回答", "提問",
-            "waiting_approval", "approval", "permission", "confirm", "folder trust", "login"
-        ]
-        return cues.contains { lower.contains($0) }
+    /// Canonical status labels explicitly produced by structured hooks (never loose prose matching).
+    public static let explicitApprovalStatusDetails: Set<String> = [
+        "waiting_approval",
+        "等待確認指令",
+        "等待使用者回答"
+    ]
+
+    public static func isApprovalStatusDetail(_ detail: String, pendingApproval: ApprovalRequest? = nil) -> Bool {
+        if pendingApproval != nil { return true }
+        let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return explicitApprovalStatusDetails.contains(trimmed.lowercased())
+            || trimmed.hasPrefix("等待確認指令（")
     }
 
     private func lastAssistantExcerpt(for agent: AgentInstance, maxLength: Int = 2000) -> String? {

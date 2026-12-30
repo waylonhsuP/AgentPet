@@ -45,8 +45,11 @@ public final class AgentChatSessionStore: ObservableObject {
     public var effectiveModelDisplay: String { AgentModelCatalog.shortDisplayName(for: effectiveModel) ?? "預設" }
 
     public var isWaitingApproval: Bool {
-        pendingApproval != nil
-            || (agent.state == .waiting && (agent.statusDetail.contains("等待確認") || agent.statusDetail.contains("等待使用者回答")))
+        if isStructuredWorker {
+            return pendingApproval != nil
+        }
+        return pendingApproval != nil
+            || (agent.state == .waiting && AgentControlService.isApprovalStatusDetail(agent.statusDetail))
     }
 
     public var replyingStatusText: String {
@@ -61,24 +64,31 @@ public final class AgentChatSessionStore: ObservableObject {
     /// Parameters: (cwd, providerId, model, expectedNewPid)
     public var onBackgroundRelaunched: ((String, String, String?, Int32?) -> Void)?
 
+    private let structuredRegistry: StructuredWorkerRegistry
     private var refreshTimer: Timer?
     private var isRefreshingHistory = false
+    private var dismissedApprovalIds: Set<String> = []
     private let structuredObserverBox = ObserverTokenBox()
     private let streamingObserverBox = ObserverTokenBox()
 
-    public init(agent: AgentInstance) {
+    public init(
+        agent: AgentInstance,
+        structuredRegistry: StructuredWorkerRegistry = .shared,
+        enableAutoRefresh: Bool = true
+    ) {
         self.agent = agent
+        self.structuredRegistry = structuredRegistry
         self.selectedModelOverride = AgentModelOverrideStore.shared.model(for: agent.id)
-        if StructuredWorkerRegistry.shared.isStructuredWorker(pid: agent.pid) {
+        if structuredRegistry.isStructuredWorker(pid: agent.pid) {
             self.isStructuredWorker = true
             let watchedPid = agent.pid
-            let token = StructuredWorkerRegistry.shared.addChangeObserver { [weak self] in
+            let token = structuredRegistry.addChangeObserver { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.syncFromStructuredWorker()
                 }
             }
             self.structuredObserverBox.set(token)
-            let streamToken = StructuredWorkerRegistry.shared.addStreamingObserver { [weak self] pid in
+            let streamToken = structuredRegistry.addStreamingObserver { [weak self] pid in
                 guard pid == watchedPid else { return }
                 Task { @MainActor [weak self] in
                     self?.syncStreamingDeltaFromStructuredWorker()
@@ -91,15 +101,17 @@ public final class AgentChatSessionStore: ObservableObject {
             refreshHistory()
         }
         syncReplyingState()
-        startAutoRefresh()
+        if enableAutoRefresh {
+            startAutoRefresh()
+        }
     }
 
     deinit {
         if let token = structuredObserverBox.take() {
-            StructuredWorkerRegistry.shared.removeChangeObserver(token)
+            structuredRegistry.removeChangeObserver(token)
         }
         if let token = streamingObserverBox.take() {
-            StructuredWorkerRegistry.shared.removeStreamingObserver(token)
+            structuredRegistry.removeStreamingObserver(token)
         }
     }
 
@@ -118,36 +130,54 @@ public final class AgentChatSessionStore: ObservableObject {
         refreshTimer?.invalidate()
         refreshTimer = nil
         if let token = structuredObserverBox.take() {
-            StructuredWorkerRegistry.shared.removeChangeObserver(token)
+            structuredRegistry.removeChangeObserver(token)
         }
         if let token = streamingObserverBox.take() {
-            StructuredWorkerRegistry.shared.removeStreamingObserver(token)
+            structuredRegistry.removeStreamingObserver(token)
         }
     }
 
     // MARK: - Structured Worker Sync & Controls
 
-    private func syncStreamingDeltaFromStructuredWorker() {
+    public func syncStreamingDeltaFromStructuredWorker() {
         guard isStructuredWorker else { return }
-        let latestText = StructuredWorkerRegistry.shared.streamingText(for: agent.pid)
+        let latestText = structuredRegistry.streamingText(for: agent.pid)
+        let receivedNewStreaming = !latestText.isEmpty && latestText != self.streamingReply
         if self.streamingReply != latestText {
             self.streamingReply = latestText
         }
-        if !latestText.isEmpty && pendingApproval == nil && !isAgentReplying {
+        if receivedNewStreaming, let current = pendingApproval {
+            let activeIds = Set(structuredRegistry.snapshot(for: agent.pid)?.pendingApprovals.map(\.id) ?? [])
+            if !activeIds.contains(current.id) {
+                pendingApproval = nil
+                pendingApprovalCount = activeIds.count
+            } else if !current.isInteractive {
+                dismissedApprovalIds.insert(current.id)
+                structuredRegistry.dismissPendingApproval(pid: agent.pid, requestId: current.id)
+                pendingApproval = nil
+                pendingApprovalCount = max(0, activeIds.count - 1)
+            }
+        }
+        if !latestText.isEmpty && !isAgentReplying {
             isAgentReplying = true
             replyStartedAt = Date()
         }
     }
 
-    private func syncFromStructuredWorker() {
+    public func syncFromStructuredWorker() {
         guard isStructuredWorker else { return }
-        guard let snap = StructuredWorkerRegistry.shared.snapshot(for: agent.pid) else {
+        guard let snap = structuredRegistry.snapshot(for: agent.pid) else {
             pendingApproval = nil
             pendingApprovalCount = 0
+            dismissedApprovalIds.removeAll()
             streamingReply = ""
             isAgentReplying = false
             return
         }
+        applyStructuredSnapshot(snap)
+    }
+
+    internal func applyStructuredSnapshot(_ snap: StructuredWorkerSnapshot) {
         if let sid = snap.cliSessionId ?? Optional(snap.sessionId), self.sessionId != sid {
             self.sessionId = sid
         }
@@ -164,23 +194,66 @@ public final class AgentChatSessionStore: ObservableObject {
         if self.messages != snap.messages {
             self.messages = snap.messages
         }
+        let receivedNewStreaming = !snap.streamingText.isEmpty && snap.streamingText != self.streamingReply
         if self.streamingReply != snap.streamingText {
             self.streamingReply = snap.streamingText
         }
-        if self.pendingApproval != snap.pendingApproval {
-            self.pendingApproval = snap.pendingApproval
+
+        let liveIds = Set(snap.pendingApprovals.map(\.id))
+        dismissedApprovalIds = dismissedApprovalIds.intersection(liveIds)
+        var activeApprovals = snap.pendingApprovals.filter { !dismissedApprovalIds.contains($0.id) }
+
+        // Auto-clean stale non-interactive approvals once new streaming text arrives,
+        // while preserving any genuinely active interactive requestId.
+        if receivedNewStreaming || !snap.streamingText.isEmpty {
+            let staleNonInteractive = activeApprovals.filter { !$0.isInteractive }
+            for stale in staleNonInteractive {
+                dismissedApprovalIds.insert(stale.id)
+                structuredRegistry.dismissPendingApproval(pid: agent.pid, requestId: stale.id)
+            }
+            if !staleNonInteractive.isEmpty {
+                activeApprovals.removeAll { !$0.isInteractive }
+            }
         }
-        if self.pendingApprovalCount != snap.pendingApprovalCount {
-            self.pendingApprovalCount = snap.pendingApprovalCount
+
+        // If the turn is back to `.idle` with no active requestId, ensure any residual approval card is cleared.
+        let resolvedPending: ApprovalRequest?
+        let resolvedCount: Int
+        if snap.state == .idle && activeApprovals.isEmpty {
+            resolvedPending = nil
+            resolvedCount = 0
+        } else {
+            resolvedPending = activeApprovals.first
+            resolvedCount = activeApprovals.count
+        }
+
+        if self.pendingApproval != resolvedPending {
+            self.pendingApproval = resolvedPending
+        }
+        if self.pendingApprovalCount != resolvedCount {
+            self.pendingApprovalCount = resolvedCount
         }
         if !self.hasLoadedInitialHistory {
             self.hasLoadedInitialHistory = true
         }
-        let busy = !snap.exited && !snap.isWaitingApproval && (snap.state == .working || !snap.streamingText.isEmpty)
+        let busy = !snap.exited && (snap.state == .working || !snap.streamingText.isEmpty)
         if busy != isAgentReplying {
             isAgentReplying = busy
             replyStartedAt = busy ? Date() : nil
         }
+    }
+
+    /// Dismisses the currently displayed pending approval / option card without blocking further chat.
+    public func dismissPendingApproval() {
+        guard let req = pendingApproval else { return }
+        dismissedApprovalIds.insert(req.id)
+        pendingApproval = nil
+        pendingApprovalCount = max(0, pendingApprovalCount - 1)
+        if isStructuredWorker {
+            structuredRegistry.dismissPendingApproval(pid: agent.pid, requestId: req.id)
+            syncFromStructuredWorker()
+        }
+        showQuickFeedback("已忽略此提示")
     }
 
     /// Updates the tool approval policy for a GUI-launched structured worker in real time.
@@ -190,10 +263,11 @@ public final class AgentChatSessionStore: ObservableObject {
         errorMessage = nil
         isUpdatingPermissionMode = true
         let targetPid = agent.pid
+        let registry = structuredRegistry
 
         Task { [weak self] in
             do {
-                try await StructuredWorkerRegistry.shared.setPermissionMode(pid: targetPid, mode: mode)
+                try await registry.setPermissionMode(pid: targetPid, mode: mode)
                 guard let self else { return }
                 self.isUpdatingPermissionMode = false
                 self.permissionMode = mode
@@ -216,10 +290,11 @@ public final class AgentChatSessionStore: ObservableObject {
         let targetPid = agent.pid
         let requestId = req.id
         let isInteractive = req.isInteractive
+        let registry = structuredRegistry
 
         Task { [weak self] in
             do {
-                try await StructuredWorkerRegistry.shared.respondApproval(
+                try await registry.respondApproval(
                     pid: targetPid,
                     requestId: requestId,
                     allow: allow
@@ -231,6 +306,38 @@ public final class AgentChatSessionStore: ObservableObject {
                 } else {
                     self.showQuickFeedback(allow ? "已允許該操作，Worker 繼續執行中" : "已拒絕該操作，等待 Agent 收尾")
                 }
+                self.syncFromStructuredWorker()
+                self.onTurnActivity?()
+            } catch {
+                guard let self else { return }
+                self.isSubmittingApproval = false
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Responds to a structured worker's pending `ApprovalRequest` with a specific protocol `optionId`.
+    public func respondApproval(optionId: String) {
+        guard isStructuredWorker, let req = pendingApproval, !isSubmittingApproval else { return }
+        let trimmed = optionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        errorMessage = nil
+        isSubmittingApproval = true
+        let targetPid = agent.pid
+        let requestId = req.id
+        let selectedLabel = req.options.first(where: { $0.id == trimmed })?.label
+        let registry = structuredRegistry
+
+        Task { [weak self] in
+            do {
+                try await registry.respondApproval(
+                    pid: targetPid,
+                    requestId: requestId,
+                    optionId: trimmed
+                )
+                guard let self else { return }
+                self.isSubmittingApproval = false
+                self.showQuickFeedback(selectedLabel.map { "已選擇「\($0)」" } ?? "已送出選項")
                 self.syncFromStructuredWorker()
                 self.onTurnActivity?()
             } catch {
@@ -295,17 +402,15 @@ public final class AgentChatSessionStore: ObservableObject {
             return
         }
 
-        if let pending = pendingApproval {
-            errorMessage = pending.isInteractive
-                ? "Worker 正在等待權限確認，請先點擊上方「允許」或「拒絕」。"
-                : "請先關閉上方的權限受阻提示，再送出新訊息。"
-            return
+        if pendingApproval?.kind == .choice || pendingApproval?.isInteractive == false {
+            dismissPendingApproval()
         }
 
         let targetPid = agent.pid
+        let registry = structuredRegistry
         Task { [weak self] in
             do {
-                try await StructuredWorkerRegistry.shared.send(pid: targetPid, prompt: prompt)
+                try await registry.send(pid: targetPid, prompt: prompt)
                 guard let self else { return }
                 self.showQuickFeedback("已透過結構化協定送出")
                 self.syncFromStructuredWorker()
