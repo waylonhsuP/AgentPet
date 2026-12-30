@@ -50,6 +50,8 @@ function permissionLabel(mode: AgentPermissionMode): string {
       return "每次確認 (ask)";
     case "acceptEdits":
       return "自動同意編輯 (acceptEdits)";
+    case "auto":
+      return "Auto 模式 (auto)";
     case "bypassAll":
       return "全部自動同意 (bypassAll)";
   }
@@ -558,12 +560,19 @@ export function ChatView({ initialPid }: { initialPid: number | null }) {
             ) : (
               <select
                 className="control-select"
-                value={agent.permissionMode}
+                value={
+                  agent.providerId.toLowerCase() !== "claude" && agent.permissionMode === "auto"
+                    ? "ask"
+                    : agent.permissionMode
+                }
                 onChange={(e) => handlePermissionChange(e.target.value as AgentPermissionMode)}
                 title="即時切換權限模式"
               >
                 <option value="ask">{permissionLabel("ask")}</option>
                 <option value="acceptEdits">{permissionLabel("acceptEdits")}</option>
+                {agent.providerId.toLowerCase() === "claude" ? (
+                  <option value="auto">{permissionLabel("auto")}</option>
+                ) : null}
                 <option value="bypassAll">{permissionLabel("bypassAll")}</option>
               </select>
             )}

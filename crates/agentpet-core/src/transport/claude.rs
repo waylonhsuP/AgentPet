@@ -101,6 +101,10 @@ impl ClaudeStreamJsonTransport {
                 args.push("--permission-mode".to_string());
                 args.push("acceptEdits".to_string());
             }
+            AgentPermissionMode::Auto => {
+                args.push("--permission-mode".to_string());
+                args.push("auto".to_string());
+            }
             AgentPermissionMode::BypassAll => {
                 args.push("--permission-mode".to_string());
                 args.push("bypassPermissions".to_string());
@@ -129,7 +133,7 @@ impl ClaudeStreamJsonTransport {
             return false;
         }
         match mode {
-            AgentPermissionMode::Ask => false,
+            AgentPermissionMode::Ask | AgentPermissionMode::Auto => false,
             AgentPermissionMode::AcceptEdits => AgentPermissionMode::is_edit_only_tool(tool_name),
             AgentPermissionMode::BypassAll => true,
         }

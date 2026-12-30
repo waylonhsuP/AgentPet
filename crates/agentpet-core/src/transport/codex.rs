@@ -64,7 +64,7 @@ impl CodexAppServerTransport {
     pub fn should_auto_approve(method: &str, mode: AgentPermissionMode) -> bool {
         let lower = method.to_lowercase();
         match mode {
-            AgentPermissionMode::Ask => false,
+            AgentPermissionMode::Ask | AgentPermissionMode::Auto => false,
             AgentPermissionMode::AcceptEdits => {
                 lower.contains("filechange") || lower.contains("file_change")
             }

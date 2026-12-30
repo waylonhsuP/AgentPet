@@ -243,14 +243,37 @@ pub enum AgentPermissionMode {
     #[default]
     Ask,
     AcceptEdits,
+    /// Claude Code auto mode (`--permission-mode auto`): a classifier vets each action. Claude only.
+    Auto,
     BypassAll,
 }
 
 impl AgentPermissionMode {
+    pub const ALL: &'static [AgentPermissionMode] = &[
+        AgentPermissionMode::Ask,
+        AgentPermissionMode::AcceptEdits,
+        AgentPermissionMode::Auto,
+        AgentPermissionMode::BypassAll,
+    ];
+
+    /// Permission modes offered for `provider_id`; `Auto` has no Codex / agy equivalent.
+    pub fn options_for_provider(provider_id: &str) -> Vec<AgentPermissionMode> {
+        if provider_id.eq_ignore_ascii_case("claude") {
+            Self::ALL.to_vec()
+        } else {
+            Self::ALL
+                .iter()
+                .copied()
+                .filter(|m| *m != AgentPermissionMode::Auto)
+                .collect()
+        }
+    }
+
     pub fn claude_permission_mode_value(&self) -> &'static str {
         match self {
             AgentPermissionMode::Ask => "default",
             AgentPermissionMode::AcceptEdits => "acceptEdits",
+            AgentPermissionMode::Auto => "auto",
             AgentPermissionMode::BypassAll => "bypassPermissions",
         }
     }

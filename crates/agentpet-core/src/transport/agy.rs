@@ -74,7 +74,7 @@ impl AgyAcpTransport {
         mode: AgentPermissionMode,
     ) -> bool {
         match mode {
-            AgentPermissionMode::Ask => false,
+            AgentPermissionMode::Ask | AgentPermissionMode::Auto => false,
             AgentPermissionMode::AcceptEdits => {
                 let kind_lower = tool_kind.unwrap_or("").to_lowercase();
                 let title_lower = tool_title.unwrap_or("").to_lowercase();

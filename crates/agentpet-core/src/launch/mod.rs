@@ -58,13 +58,16 @@ impl AgentLauncher {
                 AgentPermissionMode::AcceptEdits => {
                     vec!["--permission-mode".to_string(), "acceptEdits".to_string()]
                 }
+                AgentPermissionMode::Auto => {
+                    vec!["--permission-mode".to_string(), "auto".to_string()]
+                }
                 AgentPermissionMode::BypassAll => vec![
                     "--permission-mode".to_string(),
                     "bypassPermissions".to_string(),
                 ],
             },
             "codex" => match mode {
-                AgentPermissionMode::Ask => Vec::new(),
+                AgentPermissionMode::Ask | AgentPermissionMode::Auto => Vec::new(),
                 AgentPermissionMode::AcceptEdits => vec![
                     "--sandbox".to_string(),
                     "workspace-write".to_string(),

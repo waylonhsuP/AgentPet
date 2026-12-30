@@ -243,8 +243,11 @@ impl StructuredWorkerRegistry {
         permission_mode: AgentPermissionMode,
     ) -> Result<StructuredWorkerSnapshot, WorkerTransportError> {
         let normalized_provider = provider_id.trim().to_lowercase();
-        // Enforce Human-in-the-Loop for MCP orchestrator workers (`owner_pid.is_some()`).
-        let effective_mode = if owner_pid.is_some() {
+        // Enforce Human-in-the-Loop for MCP orchestrator workers (`owner_pid.is_some()`),
+        // and restrict `Auto` mode to Claude Code (falling back to `Ask` for other providers).
+        let effective_mode = if owner_pid.is_some()
+            || (permission_mode == AgentPermissionMode::Auto && normalized_provider != "claude")
+        {
             AgentPermissionMode::Ask
         } else {
             permission_mode
@@ -480,6 +483,11 @@ impl StructuredWorkerRegistry {
                     "由 MCP 主管派出的 Worker 必須維持人工確認模式，不可切換自動同意。".to_string(),
                 ));
             }
+            if mode == AgentPermissionMode::Auto && entry.provider_id != "claude" {
+                return Err(WorkerTransportError::UnsupportedOperation(
+                    "Auto 模式僅支援 Claude Code。".to_string(),
+                ));
+            }
             Arc::clone(&entry.transport)
         };
 
@@ -489,7 +497,7 @@ impl StructuredWorkerRegistry {
             let mut map = self.entries.lock().unwrap();
             if let Some(entry) = map.get_mut(&pid) {
                 entry.permission_mode = mode;
-                if mode != AgentPermissionMode::Ask {
+                if !matches!(mode, AgentPermissionMode::Ask | AgentPermissionMode::Auto) {
                     entry.pending_approvals.retain(|pending| {
                         if !pending.is_interactive {
                             return true;
@@ -501,7 +509,7 @@ impl StructuredWorkerRegistry {
                             return true;
                         }
                         let should_clear = match mode {
-                            AgentPermissionMode::Ask => false,
+                            AgentPermissionMode::Ask | AgentPermissionMode::Auto => false,
                             AgentPermissionMode::BypassAll => true,
                             AgentPermissionMode::AcceptEdits => {
                                 AgentPermissionMode::is_edit_only_tool(pending.tool_name.as_deref())

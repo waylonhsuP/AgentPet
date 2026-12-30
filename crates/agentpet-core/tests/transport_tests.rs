@@ -730,3 +730,51 @@ fn windows_fallback_search_dirs_include_common_cli_locations_and_deduplicate() {
     assert_eq!(partial.len(), 2);
 }
 
+#[test]
+fn claude_auto_permission_mode_flags_and_provider_filtering() {
+    use agentpet_core::launch::AgentLauncher;
+
+    let auto_args = ClaudeStreamJsonTransport::build_arguments(
+        None,
+        Some("s1"),
+        None,
+        AgentPermissionMode::Auto,
+        &[],
+    );
+    let idx = auto_args
+        .iter()
+        .position(|a| a == "--permission-mode")
+        .expect("--permission-mode should be present for Auto");
+    assert_eq!(auto_args.get(idx + 1).map(String::as_str), Some("auto"));
+
+    assert_eq!(
+        AgentPermissionMode::Auto.claude_permission_mode_value(),
+        "auto"
+    );
+    assert_eq!(
+        AgentLauncher::permission_mode_arguments("claude", AgentPermissionMode::Auto),
+        vec!["--permission-mode".to_string(), "auto".to_string()]
+    );
+    assert!(AgentLauncher::permission_mode_arguments("codex", AgentPermissionMode::Auto).is_empty());
+    assert!(AgentLauncher::permission_mode_arguments("agy", AgentPermissionMode::Auto).is_empty());
+
+    assert!(AgentPermissionMode::options_for_provider("claude").contains(&AgentPermissionMode::Auto));
+    assert!(!AgentPermissionMode::options_for_provider("codex").contains(&AgentPermissionMode::Auto));
+    assert!(!AgentPermissionMode::options_for_provider("agy").contains(&AgentPermissionMode::Auto));
+
+    assert!(!ClaudeStreamJsonTransport::should_auto_approve(
+        Some("Bash"),
+        AgentPermissionMode::Auto
+    ));
+    assert!(!CodexAppServerTransport::should_auto_approve(
+        "item/fileChange/requestApproval",
+        AgentPermissionMode::Auto
+    ));
+    assert!(!AgyAcpTransport::should_auto_approve(
+        Some("edit"),
+        Some("edit_file"),
+        AgentPermissionMode::Auto
+    ));
+}
+
+

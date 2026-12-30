@@ -78,6 +78,9 @@ export function NewAgentView() {
   }, [providerId, directoryPath]);
 
   const effectiveModel = (customModel.trim() || selectedModel.trim()) || null;
+  const isClaude = providerId === "claude";
+  const effectivePermissionMode: AgentPermissionMode =
+    !isClaude && permissionMode === "auto" ? "ask" : permissionMode;
 
   const handlePickFolder = async () => {
     try {
@@ -105,7 +108,7 @@ export function NewAgentView() {
         model: effectiveModel,
         initialPrompt: initialPrompt.trim() || null,
         resumeSessionId: resumeSessionId || null,
-        permissionMode,
+        permissionMode: effectivePermissionMode,
       });
       await openChatWindow(spawned.pid);
       await closeCurrentWindow();
@@ -129,7 +132,7 @@ export function NewAgentView() {
         directoryPath: directoryPath.trim(),
         model: effectiveModel,
         resumeSessionId: resumeSessionId || null,
-        permissionMode,
+        permissionMode: effectivePermissionMode,
       });
       await closeCurrentWindow();
     } catch (err) {
@@ -261,11 +264,14 @@ export function NewAgentView() {
           <select
             className="control-select"
             style={{ height: 32 }}
-            value={permissionMode}
+            value={effectivePermissionMode}
             onChange={(e) => setPermissionMode(e.target.value as AgentPermissionMode)}
           >
             <option value="ask">每次確認（ask，預設最安全）</option>
             <option value="acceptEdits">自動同意檔案編輯（acceptEdits）</option>
+            {isClaude ? (
+              <option value="auto">Auto 模式（Claude 自行判斷風險，擋下危險操作）</option>
+            ) : null}
             <option value="bypassAll">全部自動同意（bypassAll）</option>
           </select>
         </div>

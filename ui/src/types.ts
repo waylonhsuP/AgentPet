@@ -1,6 +1,6 @@
 export type AgentState = "working" | "waiting" | "idle";
 export type AgentThemeId = "claude" | "codex" | "agy" | "generic";
-export type AgentPermissionMode = "ask" | "acceptEdits" | "bypassAll";
+export type AgentPermissionMode = "ask" | "acceptEdits" | "auto" | "bypassAll";
 export type AvatarStyleMode = "mixed" | "animeOnly" | "minecraftOnly";
 export type DockLayoutMode = "grid3" | "grid4" | "horizontal";
 
