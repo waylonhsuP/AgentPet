@@ -81,6 +81,8 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             break
         case .acceptEdits:
             args.append(contentsOf: ["--permission-mode", "acceptEdits"])
+        case .auto:
+            args.append(contentsOf: ["--permission-mode", "auto"])
         case .bypassAll:
             args.append(contentsOf: ["--permission-mode", "bypassPermissions"])
         }
@@ -263,7 +265,7 @@ public final class ClaudeStreamJSONTransport: AgentWorkerTransport, @unchecked S
             return false
         }
         switch mode {
-        case .ask:
+        case .ask, .auto:
             return false
         case .acceptEdits:
             return AgentPermissionMode.isEditOnlyTool(toolName)

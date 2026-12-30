@@ -619,6 +619,12 @@ final class TransportTests: XCTestCase {
         let bypassIdx = try XCTUnwrap(bypassArgs.firstIndex(of: "--permission-mode"))
         XCTAssertEqual(bypassArgs[bypassArgs.index(after: bypassIdx)], "bypassPermissions")
 
+        let autoArgs = ClaudeStreamJSONTransport.buildArguments(model: nil, sessionId: "s1", resumeSessionId: nil, permissionMode: .auto)
+        XCTAssertEqual(Array(autoArgs.drop { $0 != "--permission-mode" }.prefix(2)), ["--permission-mode", "auto"])
+        XCTAssertEqual(AgentLauncher.permissionModeArguments(for: "claude", mode: .auto), ["--permission-mode", "auto"])
+        XCTAssertEqual(AgentLauncher.permissionModeArguments(for: "codex", mode: .auto), [])
+        XCTAssertFalse(AgentPermissionMode.options(for: "codex").contains(.auto))
+
         // 2. AgentLaunchRequest preserves requested permissionMode for external Terminal.app launches
         //    and AgentLauncher maps permission modes to CLI flags accurately.
         let terminalReq = AgentLaunchRequest(providerId: "claude", directoryPath: "/tmp", permissionMode: .bypassAll)

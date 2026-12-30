@@ -241,6 +241,7 @@ struct AgentChatView: View {
             switch mode {
             case .ask: return Color(hex: 0x73D9FF)
             case .acceptEdits: return Color(hex: 0x59E099)
+            case .auto: return Color(hex: 0xB794FF)
             case .bypassAll: return Color(hex: 0xFFB84D)
             }
         }()
@@ -248,11 +249,12 @@ struct AgentChatView: View {
             switch mode {
             case .ask: return "hand.raised.fill"
             case .acceptEdits: return "pencil.and.outline"
+            case .auto: return "wand.and.stars"
             case .bypassAll: return "bolt.shield.fill"
             }
         }()
         return Menu {
-            ForEach(AgentPermissionMode.allCases, id: \.self) { option in
+            ForEach(AgentPermissionMode.options(for: store.agent.providerId), id: \.self) { option in
                 Button(action: { store.setPermissionMode(option) }) {
                     Text((option == mode ? "✓ " : "") + "\(option.shortLabel) — \(option.detailLabel)")
                 }

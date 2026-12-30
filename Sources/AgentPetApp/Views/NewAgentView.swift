@@ -393,19 +393,23 @@ struct NewAgentView: View {
         }
     }
 
+    private var effectivePermissionMode: AgentPermissionMode {
+        AgentPermissionMode.options(for: selectedProviderId).contains(selectedPermissionMode) ? selectedPermissionMode : .ask
+    }
+
     private var permissionModeSelector: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 sectionLabel("權限與自動同意模式")
                 Spacer()
-                Text(selectedPermissionMode.detailLabel)
+                Text(effectivePermissionMode.detailLabel)
                     .font(.system(size: 9))
                     .foregroundColor(.white.opacity(0.50))
                     .lineLimit(1)
             }
             HStack(spacing: 6) {
-                ForEach(AgentPermissionMode.allCases, id: \.self) { mode in
-                    let chosen = (selectedPermissionMode == mode)
+                ForEach(AgentPermissionMode.options(for: selectedProviderId), id: \.self) { mode in
+                    let chosen = (effectivePermissionMode == mode)
                     let tint = permissionTint(for: mode)
                     Button(action: { selectedPermissionMode = mode }) {
                         HStack(spacing: 4) {
@@ -437,6 +441,7 @@ struct NewAgentView: View {
         switch mode {
         case .ask: return "hand.raised.fill"
         case .acceptEdits: return "pencil.and.outline"
+        case .auto: return "wand.and.stars"
         case .bypassAll: return "bolt.shield.fill"
         }
     }
@@ -445,6 +450,7 @@ struct NewAgentView: View {
         switch mode {
         case .ask: return Color(hex: 0x73D9FF)
         case .acceptEdits: return Color(hex: 0x59E099)
+        case .auto: return Color(hex: 0xB794FF)
         case .bypassAll: return Color(hex: 0xFFB84D)
         }
     }
@@ -598,7 +604,7 @@ struct NewAgentView: View {
         let providerId = selectedProviderId
         let model = effectiveLaunchModel
         let resumeSessionId = selectedResumeSessionId
-        let permissionMode = selectedPermissionMode
+        let permissionMode = effectivePermissionMode
 
         switch target {
         case .structured:
