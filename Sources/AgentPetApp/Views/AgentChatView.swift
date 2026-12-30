@@ -62,9 +62,17 @@ struct AgentChatView: View {
             ChatResizeGrip(onResizeFinished: onResizeFinished, onResetSize: onResetSize).padding(3)
         }
         .onAppear {
-            if store.isStructuredWorker {
+            if store.isStructuredWorker || store.canInjectExternalInput {
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 80_000_000)
+                    isInputFocused = true
+                }
+            }
+        }
+        .onChange(of: store.canInjectExternalInput) { available in
+            if available {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 40_000_000)
                     isInputFocused = true
                 }
             }
@@ -205,8 +213,9 @@ struct AgentChatView: View {
                     .glassPill(fill: Color(hex: 0x453210, opacity: 0.45), stroke: Color(hex: 0xFFC738, opacity: 0.45), lineWidth: 0.8)
                     .help("由 MCP 主管派出的 Worker 固定維持人工確認安全原則")
                 } else {
-                    Text(store.isStructuredWorker ? "結構化協定連線中" : "外部終端 · 唯讀監控")
-                        .font(.system(size: 9.5, design: .rounded)).foregroundColor(.white.opacity(0.45))
+                    Text(store.isStructuredWorker ? "結構化協定連線中" : store.deliveryChannel.badgeLabel)
+                        .font(.system(size: 9.5, design: .rounded))
+                        .foregroundColor(store.canInjectExternalInput ? Color(hex: 0x8AF5B8).opacity(0.82) : .white.opacity(0.45))
                         .lineLimit(1)
                 }
             }
@@ -473,7 +482,9 @@ struct AgentChatView: View {
                             Text("尚無對話紀錄").font(.system(size: 12, weight: .semibold)).foregroundColor(.white.opacity(0.60))
                             Text(store.isStructuredWorker
                                  ? "可直接於下方輸入訊息，透過結構化協定即時串流互動。"
-                                 : "外部終端對話紀錄將自動同步於此（唯讀檢視）。")
+                                 : (store.canInjectExternalInput
+                                    ? "已偵測到 \(store.deliveryChannel.shortChannelName)，可直接於下方送字或按快捷鍵。"
+                                    : "外部終端對話紀錄將自動同步於此（唯讀檢視，可點「歷史」切換為歷史接續）。"))
                                 .font(.system(size: 10.5)).foregroundColor(.white.opacity(0.42)).multilineTextAlignment(.center)
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 44)
@@ -547,23 +558,59 @@ struct AgentChatView: View {
                             .foregroundColor(isEmpty ? .white.opacity(0.25) : accentColor)
                     }.buttonStyle(.plain).disabled(isEmpty).help("送出訊息")
                 }
-            } else {
-                HStack(spacing: 8) {
-                    Image(systemName: "eye.fill").font(.system(size: 10)).foregroundColor(.white.opacity(0.55))
-                    Text("外部終端會話（唯讀監控）")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(.white.opacity(0.72))
-                    Spacer(minLength: 4)
-                    Button(action: { onFocusHost(store.agent) }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.forward.app.fill").font(.system(size: 9.5))
-                            Text("跳轉原終端繼續操作").font(.system(size: 10, weight: .bold))
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .glassPill(fill: primaryColor.opacity(0.35), stroke: accentColor.opacity(0.65))
+            } else if store.canInjectExternalInput {
+                externalQuickKeysRow
+
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField("輸入訊息（Enter 直接送入 \(store.deliveryChannel.shortChannelName)）...", text: $draftText, axis: .vertical)
+                        .textFieldStyle(.plain).font(.system(size: 12)).foregroundColor(.white).lineLimit(1...3)
+                        .focused($isInputFocused).onSubmit(submitDraft)
+                        .padding(.horizontal, 10).padding(.vertical, 6.5)
+                        .glassBox(radius: 9, fill: Color.white.opacity(0.08), stroke: isInputFocused ? accentColor.opacity(0.75) : Color.white.opacity(0.14), lineWidth: 1)
+
+                    let isEmpty = draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Button(action: submitDraft) {
+                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 22))
+                            .foregroundColor((isEmpty || store.isSendingExternalInput) ? .white.opacity(0.25) : accentColor)
                     }
                     .buttonStyle(.plain)
+                    .disabled(isEmpty || store.isSendingExternalInput)
+                    .help("送入原終端（\(store.deliveryChannel.shortChannelName)）")
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "eye.fill").font(.system(size: 10)).foregroundColor(.white.opacity(0.55))
+                        Text("外部終端會話（唯讀監控）")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.white.opacity(0.72))
+                        Spacer(minLength: 4)
+                        Button(action: { onFocusHost(store.agent) }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.forward.app.fill").font(.system(size: 9.5))
+                                Text("跳轉原終端").font(.system(size: 10, weight: .bold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 9).padding(.vertical, 4.5)
+                            .glassPill(fill: primaryColor.opacity(0.35), stroke: accentColor.opacity(0.65))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(spacing: 5) {
+                        Text("若想直接在此對話，可")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.white.opacity(0.48))
+                        Button(action: {
+                            withAnimation(.easeOut(duration: 0.16)) { store.openSessionPicker() }
+                        }) {
+                            Text("切換為歷史接續")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(Color(hex: 0x7FE3FF))
+                        }
+                        .buttonStyle(.plain)
+                        .help("以新結構化小人接續此專案的歷史對話，不中斷原終端")
+                    }
                 }
                 .padding(.vertical, 2)
             }
@@ -572,6 +619,9 @@ struct AgentChatView: View {
                 if store.isStructuredWorker {
                     Circle().fill(Color(hex: 0x5CE1E6)).frame(width: 5.5, height: 5.5)
                     Text("Structured · \(store.agent.providerId)").foregroundColor(Color(hex: 0x8EF2F7))
+                } else if store.canInjectExternalInput {
+                    Circle().fill(Color(hex: 0x47E08A)).frame(width: 5.5, height: 5.5)
+                    Text("Inject · \(store.deliveryChannel.shortChannelName)").foregroundColor(Color(hex: 0x8AF5B8))
                 } else {
                     Circle().fill(Color(hex: 0x9EB3D6)).frame(width: 5.5, height: 5.5)
                     Text("External · \(store.agent.providerId)").foregroundColor(.white.opacity(0.68))
@@ -588,6 +638,58 @@ struct AgentChatView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
         .background(Color.white.opacity(0.02))
+    }
+
+    private var externalQuickKeysRow: some View {
+        let isAppleTerminal: Bool = {
+            if case .appleTerminal = store.deliveryChannel { return true }
+            return false
+        }()
+
+        return HStack(spacing: 5) {
+            ForEach(QuickTerminalKey.allCases, id: \.self) { key in
+                let isDanger = (key == .escape || key == .ctrlC)
+                let isConfirm = (key == .enter || key == .yes)
+                let isUnsupported = isAppleTerminal && (key == .escape || key == .ctrlC)
+                Button(action: { store.sendQuickKey(key) }) {
+                    Text(key.label)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(
+                            isDanger
+                                ? Color(hex: 0xFFB4A8)
+                                : (isConfirm ? Color(hex: 0x9EF5C4) : .white.opacity(0.85))
+                        )
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .glassPill(
+                            fill: isDanger
+                                ? Color(hex: 0x5C2222, opacity: 0.42)
+                                : (isConfirm ? Color(hex: 0x1A4731, opacity: 0.45) : Color.white.opacity(0.08)),
+                            stroke: isDanger
+                                ? Color(hex: 0xFF7A6B, opacity: 0.45)
+                                : (isConfirm ? Color(hex: 0x47E08A, opacity: 0.45) : Color.white.opacity(0.18)),
+                            lineWidth: 0.8
+                        )
+                }
+                .buttonStyle(.plain)
+                .opacity(isUnsupported ? 0.35 : 1.0)
+                .disabled(store.isSendingExternalInput || isUnsupported)
+                .help(isUnsupported ? "Terminal.app 不支援背景送出此按鍵" : key.helpText)
+            }
+
+            Spacer(minLength: 4)
+
+            Button(action: { onFocusHost(store.agent) }) {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.up.forward.app.fill").font(.system(size: 9))
+                    Text("跳轉原終端").font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundColor(.white.opacity(0.90))
+                .padding(.horizontal, 7.5).padding(.vertical, 3)
+                .glassPill(fill: primaryColor.opacity(0.28), stroke: accentColor.opacity(0.55), lineWidth: 0.8)
+            }
+            .buttonStyle(.plain)
+            .help("跳轉至原終端視窗")
+        }
     }
 
     private func submitDraft() {
