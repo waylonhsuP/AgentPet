@@ -7,6 +7,7 @@ import AgentPetCore
 @MainActor
 final class FloatingPanelController: NSObject, NSWindowDelegate {
     let panel: FloatingGlassPanel
+    let messengerController: MessengerPanelController
     let tooltipController = TooltipPanelController()
     let chatController = ChatPanelController()
     let newAgentController = NewAgentPanelController()
@@ -22,15 +23,27 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     private static let originXKey = "agentpet.panel.originX"
     private static let originYKey = "agentpet.panel.originY"
 
+    var activeLauncherFrame: NSRect {
+        monitor.launcherMode == .messenger ? messengerController.frame : panel.frame
+    }
+
+    private var isActiveLauncherVisible: Bool {
+        monitor.launcherMode == .messenger ? messengerController.isVisible : panel.isVisible
+    }
+
     init(monitor: AgentMonitor) {
         self.monitor = monitor
         self.panel = FloatingGlassPanel(size: NSSize(width: 140, height: 96), hasShadow: false)
+        self.messengerController = MessengerPanelController(monitor: monitor)
         super.init()
 
         panel.delegate = self
 
         chatController.onTurnActivity = { [weak monitor] in monitor?.scanOnce() }
-        chatController.onActiveAgentChanged = { [weak monitor] id in monitor?.activeViewingAgentId = id }
+        chatController.onActiveAgentChanged = { [weak self, weak monitor] id in
+            monitor?.activeViewingAgentId = id
+            self?.messengerController.setActiveChatAgentId(id)
+        }
 
         newAgentController.onLaunched = { [weak self] outcome, anchorRect in
             guard let self else { return }
@@ -39,7 +52,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
                 self.monitor.refreshDisplayList()
                 let launchedAgent = self.monitor.agents.first(where: { $0.pid == snapshot.pid })
                     ?? snapshot.toAgentInstance()
-                self.chatController.open(for: launchedAgent, anchorRect: anchorRect ?? self.panel.frame)
+                self.chatController.open(for: launchedAgent, anchorRect: anchorRect ?? self.activeLauncherFrame)
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     self?.monitor.scanOnce()
@@ -54,6 +67,37 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             }
         }
 
+        messengerController.onOpenChat = { [weak self] agent, rect in
+            self?.openSharedChat(for: agent, anchorRect: rect, toggleIfSame: false)
+        }
+        messengerController.onOpenNewAgent = { [weak self] rect in
+            self?.toggleNewAgentPanel(anchorRect: rect)
+        }
+        messengerController.onNotificationTap = { [weak self] in
+            self?.handleNotificationTap()
+        }
+        messengerController.onToggleLayout = { [weak monitor] in
+            guard let monitor else { return }
+            monitor.messengerLayout = monitor.messengerLayout.toggled
+        }
+        messengerController.onSwitchToPet = { [weak monitor] in
+            monitor?.launcherMode = .pet
+        }
+        messengerController.onFocusHost = { [weak self] agent in
+            self?.monitor.markAsRead(agentId: agent.id)
+            WindowFocusService.focus(agent: agent)
+        }
+        messengerController.onOpenInIDE = { [weak self] agent in
+            self?.monitor.markAsRead(agentId: agent.id)
+            IDEService.openOrFocusProjectInIDE(cwd: agent.cwd)
+        }
+        messengerController.onMarkAsRead = { [weak self] agent in
+            self?.monitor.markAsRead(agentId: agent.id)
+        }
+        messengerController.onTerminateAgent = { [weak self] agent, force in
+            self?.terminate(agent: agent, force: force)
+        }
+
         let rootView = AgentDockView(
             monitor: monitor,
             onHoverAgent: { [weak self] agent, rect in
@@ -66,9 +110,7 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             },
             onEndHoverAgent: { [weak self] id in self?.tooltipController.hide(forAgentId: id) },
             onOpenChat: { [weak self] agent, rect in
-                self?.tooltipController.hide(forAgentId: nil)
-                self?.newAgentController.close()
-                self?.chatController.toggle(for: agent, anchorRect: rect)
+                self?.openSharedChat(for: agent, anchorRect: rect, toggleIfSame: true)
             },
             onFocusHost: { [weak self] agent in
                 self?.tooltipController.hide(forAgentId: nil)
@@ -103,11 +145,11 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             onRerollAgent: { [weak self] agent in self?.monitor.rerollAvatar(for: agent.id) },
             onSelectAvatar: { [weak self] agent, avatar in self?.monitor.setAvatar(avatar, for: agent.id) },
             onTerminateAgent: { [weak self] agent, force in
-                self?.tooltipController.hide(forAgentId: nil)
-                if self?.chatController.activeAgentId == agent.id { self?.chatController.close() }
-                self?.monitor.terminateAgent(agent, force: force)
+                self?.terminate(agent: agent, force: force)
             },
             onOpenNewAgent: { [weak self] rect in self?.toggleNewAgentPanel(anchorRect: rect) },
+            onNotificationTap: { [weak self] in self?.handleNotificationTap() },
+            onSwitchToMessenger: { [weak monitor] in monitor?.launcherMode = .messenger },
             onDragEnd: { [weak self] in guard let self else { return }; self.saveOrigin(self.panel.frame.origin) }
         )
 
@@ -123,14 +165,64 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             guard let self else { return }
             self.tooltipController.refreshIfShowing(from: agents)
             self.chatController.syncAgents(agents)
-            DispatchQueue.main.async { self.resizeToFit(preserveOrigin: true); self.updateVisibility() }
+            DispatchQueue.main.async {
+                if self.monitor.launcherMode == .pet {
+                    self.resizeToFit(preserveOrigin: true)
+                }
+                self.updateVisibility()
+            }
         }.store(in: &cancellables)
 
         monitor.$dockLayoutMode.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
             guard let self else { return }
             self.tooltipController.hide(forAgentId: nil)
-            DispatchQueue.main.async { self.resizeToFit(preserveOrigin: true) }
+            if self.monitor.launcherMode == .pet {
+                DispatchQueue.main.async { self.resizeToFit(preserveOrigin: true) }
+            }
         }.store(in: &cancellables)
+
+        monitor.$launcherMode.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            self.tooltipController.hide(forAgentId: nil)
+            if self.monitor.launcherMode == .pet {
+                self.resizeToFit(preserveOrigin: true)
+            }
+            self.updateVisibility()
+        }.store(in: &cancellables)
+
+        monitor.$messengerLayout.dropFirst().receive(on: RunLoop.main).sink { [weak self] layout in
+            self?.messengerController.applyLayout(layout, animate: true)
+        }.store(in: &cancellables)
+    }
+
+    private func openSharedChat(for agent: AgentInstance, anchorRect: NSRect, toggleIfSame: Bool) {
+        tooltipController.hide(forAgentId: nil)
+        newAgentController.close()
+        monitor.markAsRead(agentId: agent.id)
+        if toggleIfSame {
+            chatController.toggle(for: agent, anchorRect: anchorRect)
+        } else {
+            chatController.open(for: agent, anchorRect: anchorRect)
+        }
+    }
+
+    private func terminate(agent: AgentInstance, force: Bool) {
+        tooltipController.hide(forAgentId: nil)
+        if chatController.activeAgentId == agent.id { chatController.close() }
+        monitor.terminateAgent(agent, force: force)
+    }
+
+    /// Click behavior for the Notification Icon (Messenger / Pet / Menu Bar):
+    /// - When pending items exist (waiting permission > error > newest unread), open & focus that agent's shared Chat window.
+    /// - Otherwise, show & focus the currently active launcher window (Pet or Messenger).
+    func handleNotificationTap() {
+        let summary = monitor.notificationSummary
+        if let targetId = summary.targetAgentId,
+           let target = monitor.agents.first(where: { $0.id == targetId }) {
+            openSharedChat(for: target, anchorRect: activeLauncherFrame, toggleIfSame: false)
+            return
+        }
+        show(focus: true)
     }
 
     func switchModel(for agent: AgentInstance, to rawModel: String) {
@@ -192,10 +284,16 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
     func toggleNewAgentPanel(anchorRect: NSRect? = nil) {
         tooltipController.hide(forAgentId: nil)
         chatController.close()
-        newAgentController.toggle(anchorRect: anchorRect, suggestedFolders: monitor.agents.compactMap(\.cwd))
+        newAgentController.toggle(
+            anchorRect: anchorRect ?? activeLauncherFrame,
+            suggestedFolders: monitor.agents.compactMap(\.cwd)
+        )
     }
 
-    func show() { isHiddenByUser = false; updateVisibility() }
+    func show(focus: Bool = false) {
+        isHiddenByUser = false
+        updateVisibility(focus: focus)
+    }
 
     func hide() {
         isHiddenByUser = true
@@ -203,26 +301,43 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         chatController.close()
         newAgentController.close()
         panel.orderOut(nil)
+        messengerController.hide()
         onVisibilityChanged?(false)
     }
 
-    func toggleVisibility() { (isHiddenByUser || !panel.isVisible) ? show() : hide() }
+    func toggleVisibility() {
+        (isHiddenByUser || !isActiveLauncherVisible) ? show() : hide()
+    }
 
     func resetPosition() {
         tooltipController.hide(forAgentId: nil)
+        if monitor.launcherMode == .messenger {
+            messengerController.resetPosition()
+            return
+        }
         let size = currentFittingSize()
         let origin = defaultOrigin(for: size)
         panel.setFrame(NSRect(origin: origin, size: size), display: true, animate: true)
         saveOrigin(origin)
     }
 
-    private func updateVisibility() {
+    private func updateVisibility(focus: Bool = false) {
         let shouldHide = isHiddenByUser || (autoHideWhenEmpty && monitor.agents.isEmpty)
         if shouldHide {
             tooltipController.hide(forAgentId: nil)
             panel.orderOut(nil)
+            messengerController.hide()
         } else {
-            panel.orderFrontRegardless()
+            switch monitor.launcherMode {
+            case .pet:
+                messengerController.hide()
+                if focus { NSApp.activateCompat() }
+                panel.orderFrontRegardless()
+            case .messenger:
+                tooltipController.hide(forAgentId: nil)
+                panel.orderOut(nil)
+                messengerController.show(focus: focus)
+            }
         }
         onVisibilityChanged?(!shouldHide)
     }

@@ -54,7 +54,13 @@ public struct StructuredWorkerSnapshot: Identifiable, Equatable, Sendable {
     }
 
     public func toAgentInstance() -> AgentInstance {
-        AgentInstance(
+        let trimmedStreaming = streamingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let latestMsg = messages.last(where: {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        })?.text
+        let preview = !trimmedStreaming.isEmpty ? trimmedStreaming : latestMsg
+
+        return AgentInstance(
             pid: pid,
             providerId: providerId,
             cliDisplayName: cliDisplayName,
@@ -66,7 +72,9 @@ public struct StructuredWorkerSnapshot: Identifiable, Equatable, Sendable {
             statusSource: "transport-\(providerId)",
             lastActivity: lastActivity,
             startedAt: startedAt,
-            launchArgs: "\(providerId) --structured-transport" + (cliSessionId.map { " --session-id \($0)" } ?? "")
+            launchArgs: "\(providerId) --structured-transport" + (cliSessionId.map { " --session-id \($0)" } ?? ""),
+            pendingApprovalCount: pendingApprovals.count,
+            lastMessagePreview: preview
         )
     }
 
