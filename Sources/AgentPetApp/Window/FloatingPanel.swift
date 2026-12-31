@@ -168,6 +168,8 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
             DispatchQueue.main.async {
                 if self.monitor.launcherMode == .pet {
                     self.resizeToFit(preserveOrigin: true)
+                } else if self.monitor.messengerLayout == .compactRail {
+                    self.messengerController.resizeCompactRailIfNeeded(animate: false)
                 }
                 self.updateVisibility()
             }

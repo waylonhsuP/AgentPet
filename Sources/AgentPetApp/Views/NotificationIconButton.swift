@@ -68,26 +68,31 @@ struct NotificationIconButton: View {
     private var compactRailBody: some View {
         ZStack(alignment: .topTrailing) {
             Image(systemName: symbolName)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundColor(iconColor)
-                .frame(width: 34, height: 30)
+                .frame(width: 36, height: 34)
                 .background(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(
-                            summary.urgency.isHighPriority
-                                ? badgeFill.opacity(isHovered ? 0.28 : 0.18)
-                                : Color.white.opacity(isHovered ? 0.14 : 0.08)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color(hex: 0x151D29, opacity: isHovered ? 0.94 : 0.86))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(
+                                    summary.urgency.isHighPriority
+                                        ? badgeFill.opacity(isHovered ? 0.28 : 0.20)
+                                        : Color.white.opacity(isHovered ? 0.10 : 0.04)
+                                )
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
                                 .strokeBorder(
                                     summary.hasPending
-                                        ? badgeFill.opacity(isHovered ? 0.85 : 0.55)
-                                        : Color.white.opacity(isHovered ? 0.24 : 0.12),
-                                    lineWidth: 0.9
+                                        ? badgeFill.opacity(isHovered ? 0.90 : 0.65)
+                                        : Color.white.opacity(isHovered ? 0.34 : 0.20),
+                                    lineWidth: 1.0
                                 )
                         )
                 )
+                .shadow(color: .black.opacity(0.36), radius: 4, x: 0, y: 2)
 
             if summary.totalPendingCount > 0 {
                 Text(badgeLabel)
