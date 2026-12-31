@@ -9,6 +9,7 @@ import AgentPetCore
 struct MessengerLauncherView: View {
     @ObservedObject var monitor: AgentMonitor
     let activeChatAgentId: String?
+    let compactRailNeedsScroll: Bool
     let minHeight: CGFloat
     let maxHeight: CGFloat
     let onOpenChat: (AgentInstance) -> Void
@@ -36,54 +37,62 @@ struct MessengerLauncherView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            MessengerVerticalResizeHandle(
-                edge: .top,
-                minHeight: minHeight,
-                maxHeight: maxHeight,
-                onResizeFinished: onHeightChanged
-            )
-            .frame(height: 6)
-
-            if isCompactRail {
-                compactRailBody
-            } else {
-                expandedListBody
-            }
-
-            MessengerVerticalResizeHandle(
-                edge: .bottom,
-                minHeight: minHeight,
-                maxHeight: maxHeight,
-                onResizeFinished: onHeightChanged
-            )
-            .frame(height: 8)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: isCompactRail ? 18 : 14, style: .continuous)
-                .fill(Color(hex: 0x131A24, opacity: 0.96))
-                .overlay(
-                    RoundedRectangle(cornerRadius: isCompactRail ? 18 : 14, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+        if isCompactRail {
+            compactRailBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        } else {
+            VStack(spacing: 0) {
+                MessengerVerticalResizeHandle(
+                    edge: .top,
+                    minHeight: minHeight,
+                    maxHeight: maxHeight,
+                    onResizeFinished: onHeightChanged
                 )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: isCompactRail ? 18 : 14, style: .continuous))
+                .frame(height: 6)
+
+                expandedListBody
+
+                MessengerVerticalResizeHandle(
+                    edge: .bottom,
+                    minHeight: minHeight,
+                    maxHeight: maxHeight,
+                    onResizeFinished: onHeightChanged
+                )
+                .frame(height: 8)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color(hex: 0x131A24, opacity: 0.96))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                    )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
     }
 
-    // MARK: - Compact Rail Mode (~68pt vertical circle-avatar column)
+    // MARK: - Compact Rail Mode (~68pt frameless floating vertical circle-avatar column)
 
     private var compactRailBody: some View {
         VStack(spacing: 6) {
-            // Drag grip handle at top of rail
+            // Standalone floating drag grip pill (transparent gaps around it pass clicks through).
             Capsule()
-                .fill(Color.white.opacity(0.24))
-                .frame(width: 24, height: 3.5)
-                .padding(.vertical, 3)
-                .frame(maxWidth: .infinity)
-                .contentShape(Rectangle())
+                .fill(Color(hex: 0x151D29, opacity: 0.84))
+                .overlay(
+                    Capsule()
+                        .fill(Color.white.opacity(0.42))
+                        .frame(width: 18, height: 2.5)
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.8)
+                )
+                .frame(width: 34, height: 14)
+                .shadow(color: .black.opacity(0.32), radius: 3, x: 0, y: 1.5)
                 .overlay(MessengerWindowDragOverlay(onDragEnd: onDragEnd))
-                .help("拖曳上下移動通訊列位置")
+                .help("拖曳移動通訊列位置")
 
             NotificationIconButton(
                 summary: monitor.notificationSummary,
@@ -91,7 +100,7 @@ struct MessengerLauncherView: View {
                 onTap: onNotificationTap
             )
 
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 compactToolButton(
                     symbol: "sidebar.leading",
                     helpText: "展開聯絡人清單"
@@ -106,65 +115,60 @@ struct MessengerLauncherView: View {
                     onSwitchToPet()
                 }
             }
+            .frame(height: 26)
 
-            Divider()
-                .background(Color.white.opacity(0.10))
-                .padding(.horizontal, 10)
-
-            if contacts.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.system(size: 16))
-                        .foregroundColor(.white.opacity(0.28))
-                    Text("待機")
-                        .font(.system(size: 9, weight: .medium, design: .rounded))
-                        .foregroundColor(.white.opacity(0.45))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 10) {
-                        ForEach(contacts) { contact in
-                            CompactRailAvatarItem(
-                                contact: contact,
-                                isSelected: activeChatAgentId == contact.id,
-                                onTap: { onOpenChat(contact.agent) },
-                                onFocusHost: { onFocusHost(contact.agent) },
-                                onOpenInIDE: { onOpenInIDE(contact.agent) },
-                                onMarkAsRead: { onMarkAsRead(contact.agent) },
-                                onExpandList: onToggleLayout,
-                                onSwitchToPet: onSwitchToPet,
-                                onTerminate: { force in onTerminateAgent(contact.agent, force) }
-                            )
-                        }
+            if !contacts.isEmpty {
+                if compactRailNeedsScroll {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        compactRailAvatarStack
                     }
-                    .padding(.vertical, 6)
+                    .padding(.top, 2)
+                } else {
+                    compactRailAvatarStack
+                        .padding(.top, 2)
                 }
             }
-
-            Divider()
-                .background(Color.white.opacity(0.10))
-                .padding(.horizontal, 10)
 
             Button(action: onOpenNewAgent) {
                 Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(.white.opacity(0.84))
-                    .frame(width: 34, height: 26)
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(.white.opacity(0.92))
+                    .frame(width: 36, height: 32)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.white.opacity(0.08))
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color(hex: 0x151D29, opacity: 0.86))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 1.0)
                             )
                     )
+                    .shadow(color: .black.opacity(0.36), radius: 4, x: 0, y: 2)
             }
             .buttonStyle(.plain)
             .help("新增 Agent")
-            .padding(.bottom, 2)
+            .padding(.top, 2)
         }
-        .padding(.horizontal, 6)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    private var compactRailAvatarStack: some View {
+        VStack(spacing: 8) {
+            ForEach(contacts) { contact in
+                CompactRailAvatarItem(
+                    contact: contact,
+                    isSelected: activeChatAgentId == contact.id,
+                    onTap: { onOpenChat(contact.agent) },
+                    onFocusHost: { onFocusHost(contact.agent) },
+                    onOpenInIDE: { onOpenInIDE(contact.agent) },
+                    onMarkAsRead: { onMarkAsRead(contact.agent) },
+                    onExpandList: onToggleLayout,
+                    onSwitchToPet: onSwitchToPet,
+                    onTerminate: { force in onTerminateAgent(contact.agent, force) }
+                )
+            }
+        }
+        .padding(.vertical, 4)
     }
 
     private func compactToolButton(
@@ -174,13 +178,18 @@ struct MessengerLauncherView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.white.opacity(0.74))
-                .frame(width: 24, height: 22)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(.white.opacity(0.88))
+                .frame(width: 26, height: 26)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(0.08))
+                    Circle()
+                        .fill(Color(hex: 0x151D29, opacity: 0.86))
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9)
+                        )
                 )
+                .shadow(color: .black.opacity(0.34), radius: 3.5, x: 0, y: 1.5)
         }
         .buttonStyle(.plain)
         .help(helpText)
@@ -401,22 +410,27 @@ private struct MessengerAvatarBadgeView: View {
     let isSelected: Bool
     let isHovered: Bool
     let showTopRightBadge: Bool
+    var isFloating: Bool = false
 
     private var ringColor: Color {
-        if isSelected { return Color(hex: 0x58B4FF, opacity: 0.90) }
-        if contact.isUrgentBadge { return MessengerPalette.badgeFill(for: contact.status).opacity(0.85) }
-        if isHovered { return contact.agent.theme.accentColor.swiftUIColor.opacity(0.85) }
-        return contact.agent.theme.accentColor.swiftUIColor.opacity(0.32)
+        if isSelected { return Color(hex: 0x58B4FF, opacity: 0.92) }
+        if contact.isUrgentBadge { return MessengerPalette.badgeFill(for: contact.status).opacity(0.88) }
+        if isHovered { return contact.agent.theme.accentColor.swiftUIColor.opacity(0.90) }
+        return contact.agent.theme.accentColor.swiftUIColor.opacity(isFloating ? 0.50 : 0.32)
     }
 
     var body: some View {
         ZStack {
             ZStack(alignment: .bottomTrailing) {
                 ZStack {
+                    if isFloating {
+                        Circle()
+                            .fill(Color(hex: 0x151D29, opacity: 0.90))
+                    }
                     Circle()
                         .fill(contact.agent.theme.bodyPrimary.swiftUIColor.opacity(0.22))
                         .overlay(
-                            Circle().strokeBorder(ringColor, lineWidth: isSelected || contact.isUrgentBadge ? 1.5 : 0.9)
+                            Circle().strokeBorder(ringColor, lineWidth: isSelected || contact.isUrgentBadge ? 1.5 : 1.0)
                         )
 
                     AgentCharacterView(agent: contact.agent)
@@ -425,6 +439,12 @@ private struct MessengerAvatarBadgeView: View {
                         .clipShape(Circle())
                 }
                 .frame(width: diameter, height: diameter)
+                .shadow(
+                    color: isFloating ? .black.opacity(0.38) : .clear,
+                    radius: isFloating ? 4.5 : 0,
+                    x: 0,
+                    y: isFloating ? 2 : 0
+                )
 
                 Circle()
                     .fill(MessengerPalette.statusDotColor(for: contact.status))
@@ -503,11 +523,13 @@ private struct CompactRailAvatarItem: View {
                 diameter: 42,
                 isSelected: isSelected,
                 isHovered: isHovered,
-                showTopRightBadge: true
+                showTopRightBadge: true,
+                isFloating: true
             )
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
             .scaleEffect(isHovered ? 1.07 : 1.0)
             .animation(.easeOut(duration: 0.12), value: isHovered)
-            .padding(.horizontal, 6)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
