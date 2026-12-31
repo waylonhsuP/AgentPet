@@ -39,12 +39,7 @@ final class ChatPanelController: NSObject, NSWindowDelegate {
         hostingView.sizingOptions = []
         panel.contentView = hostingView
         panel.onEscape = { [weak self] in
-            guard let self else { return }
-            if self.store?.showSessionPicker == true {
-                self.store?.showSessionPicker = false
-            } else {
-                self.close()
-            }
+            self?.close()
         }
     }
 
