@@ -225,7 +225,7 @@ final class MessengerPanelController: NSObject, NSWindowDelegate {
         let baseHeight: CGFloat = 144
         let agentsHeight: CGFloat
         if count > 0 {
-            agentsHeight = 8 + CGFloat(count) * 44 + CGFloat(max(0, count - 1)) * 8 + 8
+            agentsHeight = 8 + CGFloat(count) * 76 + CGFloat(max(0, count - 1)) * 8 + 8
         } else {
             agentsHeight = 0
         }

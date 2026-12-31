@@ -62,7 +62,7 @@ public enum MessengerLayout: String, CaseIterable, Codable, Equatable, Hashable,
 
     public var panelWidth: Double {
         switch self {
-        case .compactRail:  return 68
+        case .compactRail:  return 84
         case .expandedList: return 308
         }
     }

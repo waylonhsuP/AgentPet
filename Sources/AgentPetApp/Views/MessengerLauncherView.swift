@@ -516,20 +516,40 @@ private struct CompactRailAvatarItem: View {
         "\(contact.agent.projectLabel) (\(contact.agent.cliDisplayName))\n\(contact.previewText)"
     }
 
-    var body: some View {
+var body: some View {
         Button(action: onTap) {
-            MessengerAvatarBadgeView(
-                contact: contact,
-                diameter: 42,
-                isSelected: isSelected,
-                isHovered: isHovered,
-                showTopRightBadge: true,
-                isFloating: true
-            )
-            .frame(width: 44, height: 44)
-            .contentShape(Circle())
-            .scaleEffect(isHovered ? 1.07 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: isHovered)
+            VStack(spacing: 3) {
+                MessengerAvatarBadgeView(
+                    contact: contact,
+                    diameter: 56,
+                    isSelected: isSelected,
+                    isHovered: isHovered,
+                    showTopRightBadge: true,
+                    isFloating: true
+                )
+                .frame(width: 58, height: 58)
+                .scaleEffect(isHovered ? 1.07 : 1.0)
+                .animation(.easeOut(duration: 0.12), value: isHovered)
+
+                Text(contact.agent.projectLabel)
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 78)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule()
+                            .fill(Color(hex: 0x151D29, opacity: 0.86))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6)
+                            )
+                    )
+                    .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 1)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
