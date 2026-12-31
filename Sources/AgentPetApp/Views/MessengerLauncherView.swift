@@ -73,80 +73,51 @@ struct MessengerLauncherView: View {
         }
     }
 
-    // MARK: - Compact Rail Mode (~68pt frameless floating vertical circle-avatar column)
+    // MARK: - Compact Rail Mode (frameless floating vertical circle-avatar column + bottom '+')
 
     private var compactRailBody: some View {
         VStack(spacing: 6) {
-            // Standalone floating drag grip pill (transparent gaps around it pass clicks through).
-            Capsule()
-                .fill(Color(hex: 0x151D29, opacity: 0.84))
-                .overlay(
-                    Capsule()
-                        .fill(Color.white.opacity(0.42))
-                        .frame(width: 18, height: 2.5)
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.8)
-                )
-                .frame(width: 34, height: 14)
-                .shadow(color: .black.opacity(0.32), radius: 3, x: 0, y: 1.5)
-                .overlay(MessengerWindowDragOverlay(onDragEnd: onDragEnd))
-                .help("拖曳移動通訊列位置")
-
-            NotificationIconButton(
-                summary: monitor.notificationSummary,
-                style: .compactRail,
-                onTap: onNotificationTap
-            )
-
-            HStack(spacing: 6) {
-                compactToolButton(
-                    symbol: "sidebar.leading",
-                    helpText: "展開聯絡人清單"
-                ) {
-                    onToggleLayout()
-                }
-
-                compactToolButton(
-                    symbol: "pawprint.fill",
-                    helpText: "切換回桌寵模式 (Pet)"
-                ) {
-                    onSwitchToPet()
-                }
-            }
-            .frame(height: 26)
-
             if !contacts.isEmpty {
                 if compactRailNeedsScroll {
                     ScrollView(.vertical, showsIndicators: false) {
                         compactRailAvatarStack
                     }
-                    .padding(.top, 2)
                 } else {
                     compactRailAvatarStack
-                        .padding(.top, 2)
                 }
             }
 
-            Button(action: onOpenNewAgent) {
-                Image(systemName: "plus")
-                    .font(.system(size: 12.5, weight: .bold))
-                    .foregroundColor(.white.opacity(0.92))
-                    .frame(width: 36, height: 32)
-                    .background(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(Color(hex: 0x151D29, opacity: 0.86))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 1.0)
-                            )
+            Image(systemName: "plus")
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundColor(.white.opacity(0.92))
+                .frame(width: 36, height: 32)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color(hex: 0x151D29, opacity: 0.86))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 1.0)
+                        )
+                )
+                .shadow(color: .black.opacity(0.36), radius: 4, x: 0, y: 2)
+                .overlay(
+                    AlwaysActiveHoverArea(
+                        onHoverEnter: { _ in },
+                        onHoverExit: {},
+                        onClick: { _ in onOpenNewAgent() },
+                        onDragEnd: onDragEnd,
+                        onRightClick: { event, view in
+                            let menu = NSMenu()
+                            menu.autoenablesItems = false
+                            menu.addItem(ActionMenuItem(title: "新增 Agent") { onOpenNewAgent() })
+                            menu.addItem(.separator())
+                            menu.addItem(ActionMenuItem(title: "展開聯絡人清單") { onToggleLayout() })
+                            menu.addItem(ActionMenuItem(title: "切換為桌寵模式 (Pet)") { onSwitchToPet() })
+                            NSMenu.popUpContextMenu(menu, with: event, for: view)
+                        }
                     )
-                    .shadow(color: .black.opacity(0.36), radius: 4, x: 0, y: 2)
-            }
-            .buttonStyle(.plain)
-            .help("新增 Agent")
-            .padding(.top, 2)
+                )
+                .help("新增 Agent（按住可拖曳移動）")
         }
         .padding(.top, 8)
         .padding(.bottom, 10)
@@ -159,6 +130,7 @@ struct MessengerLauncherView: View {
                     contact: contact,
                     isSelected: activeChatAgentId == contact.id,
                     onTap: { onOpenChat(contact.agent) },
+                    onDragEnd: onDragEnd,
                     onFocusHost: { onFocusHost(contact.agent) },
                     onOpenInIDE: { onOpenInIDE(contact.agent) },
                     onMarkAsRead: { onMarkAsRead(contact.agent) },
@@ -169,30 +141,6 @@ struct MessengerLauncherView: View {
             }
         }
         .padding(.vertical, 4)
-    }
-
-    private func compactToolButton(
-        symbol: String,
-        helpText: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundColor(.white.opacity(0.88))
-                .frame(width: 26, height: 26)
-                .background(
-                    Circle()
-                        .fill(Color(hex: 0x151D29, opacity: 0.86))
-                        .overlay(
-                            Circle()
-                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.9)
-                        )
-                )
-                .shadow(color: .black.opacity(0.34), radius: 3.5, x: 0, y: 1.5)
-        }
-        .buttonStyle(.plain)
-        .help(helpText)
     }
 
     // MARK: - Expanded Contact List Mode (~308pt Telegram Desktop sidebar)
@@ -503,6 +451,7 @@ private struct CompactRailAvatarItem: View {
     let contact: MessengerContactSummary
     let isSelected: Bool
     let onTap: () -> Void
+    let onDragEnd: () -> Void
     let onFocusHost: () -> Void
     let onOpenInIDE: () -> Void
     let onMarkAsRead: () -> Void
@@ -516,57 +465,70 @@ private struct CompactRailAvatarItem: View {
         "\(contact.agent.projectLabel) (\(contact.agent.cliDisplayName))\n\(contact.previewText)"
     }
 
-var body: some View {
-        Button(action: onTap) {
-            VStack(spacing: 3) {
-                MessengerAvatarBadgeView(
-                    contact: contact,
-                    diameter: 56,
-                    isSelected: isSelected,
-                    isHovered: isHovered,
-                    showTopRightBadge: true,
-                    isFloating: true
-                )
-                .frame(width: 58, height: 58)
-                .scaleEffect(isHovered ? 1.07 : 1.0)
-                .animation(.easeOut(duration: 0.12), value: isHovered)
-
-                Text(contact.agent.projectLabel)
-                    .font(.system(size: 9, weight: .semibold, design: .rounded))
-                    .foregroundColor(.white.opacity(0.92))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: 78)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        Capsule()
-                            .fill(Color(hex: 0x151D29, opacity: 0.86))
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6)
-                            )
-                    )
-                    .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 1)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(tooltipText)
-        .contextMenu {
-            MessengerContactContextMenu(
+    var body: some View {
+        VStack(spacing: 3) {
+            MessengerAvatarBadgeView(
                 contact: contact,
-                toggleLayoutTitle: "展開聯絡人清單",
-                onOpenChat: onTap,
-                onFocusHost: onFocusHost,
-                onOpenInIDE: onOpenInIDE,
-                onMarkAsRead: onMarkAsRead,
-                onToggleLayout: onExpandList,
-                onSwitchToPet: onSwitchToPet,
-                onTerminate: onTerminate
+                diameter: 56,
+                isSelected: isSelected,
+                isHovered: isHovered,
+                showTopRightBadge: true,
+                isFloating: true
             )
+            .frame(width: 58, height: 58)
+            .scaleEffect(isHovered ? 1.07 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+
+            Text(contact.agent.projectLabel)
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                .foregroundColor(.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 78)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    Capsule()
+                        .fill(Color(hex: 0x151D29, opacity: 0.86))
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6)
+                        )
+                )
+                .shadow(color: .black.opacity(0.32), radius: 2, x: 0, y: 1)
         }
+        .contentShape(Rectangle())
+        .overlay(
+            AlwaysActiveHoverArea(
+                onHoverEnter: { _ in isHovered = true },
+                onHoverExit: { isHovered = false },
+                onClick: { _ in onTap() },
+                onDragStart: { isHovered = false },
+                onDragEnd: onDragEnd,
+                onRightClick: { event, view in showContextMenu(event: event, in: view) }
+            )
+        )
+        .help(tooltipText)
+    }
+
+    @MainActor
+    private func showContextMenu(event: NSEvent, in view: NSView) {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        if contact.agent.hasUnread {
+            menu.addItem(ActionMenuItem(title: "標記為已讀") { onMarkAsRead() })
+            menu.addItem(.separator())
+        }
+        menu.addItem(ActionMenuItem(title: "開啟對話框") { onTap() })
+        menu.addItem(ActionMenuItem(title: "聚焦所屬視窗 (Terminal / IDE)") { onFocusHost() })
+        menu.addItem(ActionMenuItem(title: "用 IDE 開啟此專案") { onOpenInIDE() })
+        menu.addItem(.separator())
+        menu.addItem(ActionMenuItem(title: "展開聯絡人清單") { onExpandList() })
+        menu.addItem(ActionMenuItem(title: "切換為桌寵模式 (Pet)") { onSwitchToPet() })
+        menu.addItem(.separator())
+        menu.addItem(ActionMenuItem(title: "關閉此進程 (PID \(contact.agent.pid))") { onTerminate(false) })
+        menu.addItem(ActionMenuItem(title: "強制結束進程 (SIGKILL)") { onTerminate(true) })
+        NSMenu.popUpContextMenu(menu, with: event, for: view)
     }
 }
 

@@ -206,7 +206,7 @@ final class MessengerPanelController: NSObject, NSWindowDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = !isCompact
-        // Keep transparent gaps in compactRail click-through; dragging uses the explicit top grip handle.
+        // Keep transparent gaps in compactRail click-through; dragging is handled directly by rail items.
         panel.isMovableByWindowBackground = !isCompact
         panel.invalidateShadow()
     }
@@ -220,12 +220,12 @@ final class MessengerPanelController: NSObject, NSWindowDelegate {
     /// Computes tight vertical height for frameless `compactRail`, enabling scroll only when
     /// the avatar stack exceeds the screen's visible height.
     private static func compactRailMetrics(forAgentCount count: Int, in visible: NSRect) -> (height: CGFloat, needsScroll: Bool) {
-        // Top/bottom shadow-safe padding (8 + 10) + drag grip (14) + spacing (6) + bell (34) + spacing (6)
-        // + compact tools row (26) + footer spacing (8) + '+' button (32) = 144pt base height.
-        let baseHeight: CGFloat = 144
+        // Top/bottom shadow-safe padding (8 + 10) + bottom '+' button (32) = 50pt base height.
+        let baseHeight: CGFloat = 50
         let agentsHeight: CGFloat
         if count > 0 {
-            agentsHeight = 8 + CGFloat(count) * 76 + CGFloat(max(0, count - 1)) * 8 + 8
+            // Stack spacing to '+' (6) + avatar items (76 each) + inter-item spacing (8) + stack vertical padding (8).
+            agentsHeight = 6 + CGFloat(count) * 76 + CGFloat(max(0, count - 1)) * 8 + 8
         } else {
             agentsHeight = 0
         }
