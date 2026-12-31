@@ -4,7 +4,7 @@ import Combine
 /// Observable store powering the floating mini chat drawer for a selected agent.
 /// Supports two clean paths:
 /// 1. Structured Worker (`StructuredWorkerRegistry`): live streaming, sending prompts,
-///    switching permission modes, answering `ApprovalRequest`, switching models, and resuming history.
+///    switching permission modes, answering `ApprovalRequest`, and switching models.
 /// 2. External Terminal Agent (`ChatTranscriptReader` + `HookSessionRegistry` + thin `TerminalInputInjector`):
 ///    live transcript inspection, optional thin text/quick-key input injection (tmux / iTerm2 / Terminal.app),
 ///    and jumping back to the original terminal/IDE window.
@@ -21,10 +21,6 @@ public final class AgentChatSessionStore: ObservableObject {
     @Published public private(set) var streamingReply: String = ""
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var quickActionFeedback: String?
-    @Published public private(set) var availableSessions: [ResumableSessionSummary] = []
-    @Published public private(set) var isLoadingSessions: Bool = false
-    @Published public private(set) var isSwitchingSession: Bool = false
-    @Published public var showSessionPicker: Bool = false
     @Published public private(set) var isStructuredWorker: Bool = false
     @Published public private(set) var isOrchestratorWorker: Bool = false
     @Published public private(set) var permissionMode: AgentPermissionMode = .ask
@@ -358,12 +354,8 @@ public final class AgentChatSessionStore: ObservableObject {
             if let targetModel, !targetModel.isEmpty { switchModel(to: targetModel) }
             else { errorMessage = "請直接點上方「Model」選單切換模型，不要直接送出 /model。" }
             return
-        case .routeToSessionResume(let targetSessionId):
-            if let targetSessionId, !targetSessionId.isEmpty {
-                resumeSession(sessionId: targetSessionId)
-            } else {
-                openSessionPicker()
-            }
+        case .routeToSessionResume:
+            errorMessage = "接續歷史對話已統一移至「+ 新增 Agent」面板，請點選 + 選擇歷史紀錄啟動。"
             return
         case .blockInteractiveTUI(let cmd):
             errorMessage = "「\(cmd)」屬於終端全螢幕互動面板指令，請透過「+ 新增 Agent → 外部 Terminal.app」或在原終端執行。"
@@ -374,7 +366,7 @@ public final class AgentChatSessionStore: ObservableObject {
 
         if !isStructuredWorker {
             guard deliveryChannel.isAvailable else {
-                errorMessage = "此為外部終端監控會話（未偵測到可用輸入通道）；請點「跳轉」回到原終端，或點「歷史」切換為歷史接續。"
+                errorMessage = "此為外部終端監控會話（未偵測到可用輸入通道）；請點「跳轉」回到原終端，或透過「+ 新增 Agent」接續歷史對話。"
                 return
             }
             guard !isSendingExternalInput else { return }
@@ -517,7 +509,7 @@ public final class AgentChatSessionStore: ObservableObject {
         }
     }
 
-    // MARK: - Model Switching & Historical Session Resume (Structured Workers)
+    // MARK: - Model Switching (Structured Workers)
 
     public func switchModel(to rawModel: String) {
         errorMessage = nil
@@ -537,7 +529,6 @@ public final class AgentChatSessionStore: ObservableObject {
         let providerId = agent.providerId
         let currentSid = StructuredWorkerRegistry.shared.snapshot(for: oldPid)?.cliSessionId ?? sessionId
         let preservedMode = permissionMode
-        isSwitchingSession = true
         showQuickFeedback("正以 \(display) 重啟結構化會話...")
 
         Task { [weak self] in
@@ -553,153 +544,11 @@ public final class AgentChatSessionStore: ObservableObject {
                 )
                 _ = await StructuredWorkerRegistry.shared.stop(pid: oldPid, force: false)
                 guard let self else { return }
-                self.isSwitchingSession = false
                 self.showQuickFeedback("已切換至 \(display)（接續對話中）")
                 self.onBackgroundRelaunched?(cwd, providerId, normalized, newSnap.pid)
                 self.onTurnActivity?()
             } catch {
                 guard let self else { return }
-                self.isSwitchingSession = false
-                self.errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    public func openSessionPicker() {
-        showSessionPicker = true
-        loadResumableSessions()
-    }
-
-    public func toggleSessionPicker() {
-        showSessionPicker.toggle()
-        if showSessionPicker {
-            loadResumableSessions()
-        }
-    }
-
-    public func loadResumableSessions() {
-        guard let cwd = agent.cwd, !cwd.isEmpty else {
-            availableSessions = []
-            isLoadingSessions = false
-            return
-        }
-
-        isLoadingSessions = true
-        let providerId = agent.providerId
-        let currentPid = agent.pid
-        let currentSid = sessionId
-
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let activeIds = SessionHistoryCatalog.activeManagedSessionIds(excludingPid: currentPid)
-            let list = SessionHistoryCatalog.listSessions(
-                providerId: providerId,
-                cwd: cwd,
-                limit: 20,
-                currentSessionId: currentSid,
-                activeSessionIds: activeIds
-            )
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.availableSessions = list
-                self.isLoadingSessions = false
-            }
-        }
-    }
-
-    public func resumeSession(sessionId rawSessionId: String) {
-        let targetId = rawSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !targetId.isEmpty else {
-            openSessionPicker()
-            return
-        }
-        guard !isSwitchingSession else { return }
-        errorMessage = nil
-
-        if let currentSid = sessionId, currentSid == targetId, isStructuredWorker {
-            showSessionPicker = false
-            showQuickFeedback("目前就是這則對話")
-            return
-        }
-
-        guard let cwd = agent.cwd, !cwd.isEmpty else {
-            errorMessage = "無法取得專案資料夾路徑，無法接續歷史對話。"
-            return
-        }
-
-        let oldPid = agent.pid
-        let replaceOldStructured = isStructuredWorker
-        let providerId = agent.providerId
-        let preservedModel = selectedModelOverride
-        let preservedMode = isStructuredWorker ? permissionMode : AgentPermissionMode.loadSavedDefault()
-
-        isSwitchingSession = true
-        showSessionPicker = false
-        showQuickFeedback(replaceOldStructured ? "正在接續歷史對話 \(String(targetId.prefix(8)))..." : "正以新結構化小人接續 \(String(targetId.prefix(8)))...")
-
-        Task { [weak self] in
-            do {
-                let newSnap = try await StructuredWorkerRegistry.shared.spawn(
-                    providerId: providerId,
-                    directoryPath: cwd,
-                    model: preservedModel,
-                    initialPrompt: nil,
-                    ownerPid: nil,
-                    resumeSessionId: targetId,
-                    permissionMode: preservedMode
-                )
-                if replaceOldStructured {
-                    _ = await StructuredWorkerRegistry.shared.stop(pid: oldPid, force: false)
-                }
-                guard let self else { return }
-                self.isSwitchingSession = false
-                self.showQuickFeedback(replaceOldStructured ? "已切換至歷史對話" : "已新開結構化小人接續對話（原外部終端不受影響）")
-                self.onBackgroundRelaunched?(cwd, providerId, preservedModel, newSnap.pid)
-                self.onTurnActivity?()
-            } catch {
-                guard let self else { return }
-                self.isSwitchingSession = false
-                self.errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    public func startFreshSession() {
-        guard isStructuredWorker, !isSwitchingSession else { return }
-        errorMessage = nil
-
-        guard let cwd = agent.cwd, !cwd.isEmpty else {
-            errorMessage = "無法取得專案資料夾路徑，無法開啟新對話。"
-            return
-        }
-
-        let oldPid = agent.pid
-        let providerId = agent.providerId
-        let preservedModel = selectedModelOverride
-        let preservedMode = permissionMode
-        isSwitchingSession = true
-        showSessionPicker = false
-        showQuickFeedback("正在開啟全新對話...")
-
-        Task { [weak self] in
-            do {
-                let newSnap = try await StructuredWorkerRegistry.shared.spawn(
-                    providerId: providerId,
-                    directoryPath: cwd,
-                    model: preservedModel,
-                    initialPrompt: nil,
-                    ownerPid: nil,
-                    resumeSessionId: nil,
-                    permissionMode: preservedMode
-                )
-                _ = await StructuredWorkerRegistry.shared.stop(pid: oldPid, force: false)
-                guard let self else { return }
-                self.isSwitchingSession = false
-                self.showQuickFeedback("已開啟全新對話")
-                self.onBackgroundRelaunched?(cwd, providerId, preservedModel, newSnap.pid)
-                self.onTurnActivity?()
-            } catch {
-                guard let self else { return }
-                self.isSwitchingSession = false
                 self.errorMessage = error.localizedDescription
             }
         }

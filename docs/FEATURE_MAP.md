@@ -70,11 +70,11 @@
 - **角色卡片右鍵選單（`AgentBuddyCard.swift`）**：
   - 標記為已讀、聚焦所屬視窗（Terminal / IDE）、用 IDE 開啟／選擇指定 IDE／選擇其他應用程式（記憶 `IDEService.preferredBundleId`）、切換 Model（預設清單＋自訂 Model ID）、隨機換一張臉、指定 15 位動漫角色、切換為通訊模式（Messenger）、關閉進程（`SIGTERM`）與強制結束（`SIGKILL`）。
 - **共用迷你對話視窗（`ChatPanel.swift`、`AgentChatView.swift`、`Views/Chat/`）**：
-  - 結構化 Worker：即時串流 Markdown、可折疊工具卡片、FIFO 平行核准卡片（`StructuredApprovalCard`：允許 / 拒絕或非互動受阻關閉）、頂部 Model 切換選單、權限模式即時切換（MCP Worker 顯示鎖定徽章）、歷史對話搜尋與接續（`/resume` 或頂部「歷史」面板）、`SlashCommandGuard` 攔截全螢幕 TUI 指令。
-  - 外部終端：有注入通道時顯示輕量輸入框＋快捷鍵列＋「跳轉原終端」；無通道時顯示唯讀監控列＋「跳轉原終端」＋「切換為歷史接續」。
+  - 結構化 Worker：即時串流 Markdown、可折疊工具卡片、FIFO 平行核准／結構化選項卡片（`StructuredApprovalCard`：允許／拒絕、原生多選按鈕、非互動提示與一鍵忽略）、非阻塞輸入框、頂部 Model 切換選單、權限模式即時切換（MCP Worker 顯示鎖定徽章）、`SlashCommandGuard` 攔截全螢幕 TUI 指令（`/resume` 引導至 `+ 新增 Agent` 面板）。
+  - 外部終端：有注入通道時顯示輕量輸入框＋快捷鍵列＋「跳轉原終端」；無通道時顯示唯讀監控列＋「跳轉原終端」。
   - 支援右下角 `ChatResizeGrip` 拖曳調整大小、雙擊恢復預設尺寸、`Esc` / `⌘W` 關閉，以及 `⌘C/V/X/A/Z` 編輯快捷鍵（`AppDelegate.swift`）。
 - **新增 Agent 面板（`NewAgentPanel.swift`、`NewAgentView.swift`）**：
-  - 選擇 Provider（自動偵測 CLI 是否安裝，未安裝時提供一鍵複製安裝指令）、Model、專案資料夾（最近資料夾＋系統選擇器）、歷史對話接續、權限模式（記住預設值）；主按鈕以結構化協定啟動並自動開聊天視窗，次按鈕另開外部 `Terminal.app`。
+  - 選擇 Provider（自動偵測 CLI 是否安裝，未安裝時提供一鍵複製安裝指令）、Model、專案資料夾（最近資料夾＋系統選擇器）、**統一的歷史對話接續清單**（已被其他執行中 Worker 佔用的 session 標示「執行中」並禁止重複選取啟動）、權限模式（記住預設值）；主按鈕以結構化協定啟動並自動開聊天視窗，次按鈕另開外部 `Terminal.app`。
 - **選單列圖示（`StatusBarController.swift`）**：
   - 同步通知 Icon 狀態與待辦計數、快速處理待辦通知項目、啟動模式切換（Pet / Messenger）、通訊列寬度切換（圓形頭像列 / 展開聯絡人清單）、新增 Agent（`⌘N`）、顯示／隱藏入口視窗、無 Agent 時自動隱藏、全部標記已讀、角色風格、桌寵排列方式、隨機換臉、重置視窗位置、結束 AgentPet（`⌘Q`；若有存活結構化 Worker 彈出確認視窗，結束時清理 Worker 與 token 檔）。
 

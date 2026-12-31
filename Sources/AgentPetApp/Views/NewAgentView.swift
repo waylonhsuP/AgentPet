@@ -347,27 +347,31 @@ struct NewAgentView: View {
                         .buttonStyle(.plain)
 
                         ForEach(resumableSessions) { item in
-                            let chosen = (selectedResumeSessionId == item.id)
-                            Button(action: { selectedResumeSessionId = item.id }) {
+                            let isOccupied = item.isActiveInOtherAgent
+                            let chosen = (!isOccupied && selectedResumeSessionId == item.id)
+                            Button(action: {
+                                guard !isOccupied else { return }
+                                selectedResumeSessionId = item.id
+                            }) {
                                 HStack(spacing: 6) {
-                                    Image(systemName: chosen ? "checkmark.circle.fill" : "clock.arrow.circlepath")
+                                    Image(systemName: isOccupied ? "play.circle.fill" : (chosen ? "checkmark.circle.fill" : "clock.arrow.circlepath"))
                                         .font(.system(size: 10))
-                                        .foregroundColor(chosen ? activeAccent : .white.opacity(0.50))
+                                        .foregroundColor(isOccupied ? Color(hex: 0xFFD066) : (chosen ? activeAccent : .white.opacity(0.50)))
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(item.title)
                                             .font(.system(size: 10, weight: chosen ? .bold : .medium))
-                                            .foregroundColor(.white.opacity(chosen ? 0.98 : 0.82))
+                                            .foregroundColor(.white.opacity(isOccupied ? 0.55 : (chosen ? 0.98 : 0.82)))
                                             .lineLimit(1)
                                         HStack(spacing: 4) {
                                             Text(item.shortId)
                                                 .font(.system(size: 8.5, design: .monospaced))
                                                 .foregroundColor(.white.opacity(0.45))
-                                            if item.isActiveInOtherAgent {
-                                                Text("使用中")
+                                            if isOccupied {
+                                                Text("執行中")
                                                     .font(.system(size: 8, weight: .bold))
                                                     .foregroundColor(Color(hex: 0xFFD066))
-                                                    .padding(.horizontal, 4).padding(.vertical, 0.5)
-                                                    .background(Capsule().fill(Color(hex: 0xFFC738, opacity: 0.20)))
+                                                    .padding(.horizontal, 4.5).padding(.vertical, 0.5)
+                                                    .background(Capsule().fill(Color(hex: 0xFFC738, opacity: 0.22)))
                                             }
                                         }
                                     }
@@ -379,12 +383,15 @@ struct NewAgentView: View {
                                 .padding(.horizontal, 8).padding(.vertical, 5)
                                 .glassBox(
                                     radius: 7,
-                                    fill: chosen ? activeAccent.opacity(0.22) : Color.white.opacity(0.04),
-                                    stroke: chosen ? activeAccent.opacity(0.85) : Color.white.opacity(0.10),
+                                    fill: chosen ? activeAccent.opacity(0.22) : Color.white.opacity(isOccupied ? 0.025 : 0.04),
+                                    stroke: chosen ? activeAccent.opacity(0.85) : (isOccupied ? Color(hex: 0xFFC738, opacity: 0.28) : Color.white.opacity(0.10)),
                                     lineWidth: chosen ? 1.0 : 0.7
                                 )
                             }
                             .buttonStyle(.plain)
+                            .disabled(isOccupied)
+                            .opacity(isOccupied ? 0.65 : 1.0)
+                            .help(isOccupied ? "此歷史對話正由其他執行中的 Worker 使用，無法重複開啟" : item.title)
                         }
                     }
                 }
@@ -580,6 +587,10 @@ struct NewAgentView: View {
                 guard selectedFolderPath.trimmingCharacters(in: .whitespacesAndNewlines) == folder,
                       selectedProviderId == providerId else { return }
                 resumableSessions = list
+                if let currentSelected = selectedResumeSessionId,
+                   list.contains(where: { $0.id == currentSelected && $0.isActiveInOtherAgent }) {
+                    selectedResumeSessionId = nil
+                }
                 isLoadingSessions = false
             }
         }
@@ -598,6 +609,12 @@ struct NewAgentView: View {
     private func launchAgent(via target: LaunchTarget) {
         let folder = selectedFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !folder.isEmpty, !isLaunching else { return }
+        if let sid = selectedResumeSessionId,
+           resumableSessions.contains(where: { $0.id == sid && $0.isActiveInOtherAgent }) {
+            selectedResumeSessionId = nil
+            errorMessage = "此歷史對話目前正由其他 Worker 執行中，請改選其他紀錄或開新對話。"
+            return
+        }
         launchingTarget = target
         errorMessage = nil
 
