@@ -48,11 +48,8 @@ final class FloatingPanelController: NSObject, NSWindowDelegate {
         newAgentController.onLaunched = { [weak self] outcome, anchorRect in
             guard let self else { return }
             switch outcome {
-            case .structured(let snapshot):
+            case .structured:
                 self.monitor.refreshDisplayList()
-                let launchedAgent = self.monitor.agents.first(where: { $0.pid == snapshot.pid })
-                    ?? snapshot.toAgentInstance()
-                self.chatController.open(for: launchedAgent, anchorRect: anchorRect ?? self.activeLauncherFrame)
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     self?.monitor.scanOnce()
